@@ -32,6 +32,9 @@ class NativeCaptureScreenController(
     /** Rawr 17U fork: the last lens of each mode (Photo, Video), restored when the mode changes. */
     private val modeLens: (CaptureMode) -> String? = { null },
     private val rememberModeLens: (CaptureMode, String) -> Unit = { _, _ -> },
+    /** A continuous-AF tap was accepted / ended (FramingChangeWatcher releases it when the framing changes). */
+    private val onTapFocusStarted: () -> Unit = {},
+    private val onTapFocusEnded: () -> Unit = {},
     dispatcher: CoroutineDispatcher = Dispatchers.Default,
     private val foregroundToken: () -> Any?
 ) : CaptureScreenController {
@@ -506,6 +509,7 @@ class NativeCaptureScreenController(
         // Invalidate pending gestures and acknowledge their clear before the
         // new lens is selected. Older tap snapshots cannot reopen its box.
         coordinator.clearFocus(focusRequestIds.incrementAndGet())
+        onTapFocusEnded()
         selfTimer.cancel()
         update { current ->
             val pending = CaptureTransitions.applyCameraCapabilities(
@@ -537,6 +541,8 @@ class NativeCaptureScreenController(
         update { CaptureTransitions.beginAutofocus(it, p) }
         overlayTriggers.autofocusStart()
         coordinator.focusAt(p.x, p.y, requestId)
+        // Continuous AF holds the tap until the framing changes; a locked AF tap holds regardless.
+        if (state.value.focus.mode == FocusMode.Af) onTapFocusStarted() else onTapFocusEnded()
     }
 
     /**
@@ -549,6 +555,7 @@ class NativeCaptureScreenController(
         update(CaptureTransitions::clearAutofocus)
         overlayTriggers.autofocusCancel()
         coordinator.clearFocus(requestId)
+        onTapFocusEnded()
     }
 
     /** Face boxes are ephemeral display data: replace when changed, never accumulate. */
@@ -571,6 +578,7 @@ class NativeCaptureScreenController(
             }
         val target = state.focus.target.clamped(0f)
         coordinator.setFocusMode(nativeMode, target.x, target.y, requestId)
+        onTapFocusEnded()
         if (mode == FocusMode.AfLock) overlayTriggers.autofocusStart()
         update { NativeFocusPresentation.requestMode(it, mode) }
     }
@@ -580,6 +588,7 @@ class NativeCaptureScreenController(
         val requestId = focusRequestIds.incrementAndGet()
         update { NativeFocusPresentation.requestManualFocus(it, normalized) }
         coordinator.setManualFocusNormalized(normalized, requestId)
+        onTapFocusEnded()
         overlayTriggers.pulsePeakManual()
     }
 
