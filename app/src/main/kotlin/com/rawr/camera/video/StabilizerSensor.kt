@@ -43,12 +43,12 @@ internal class StabilizerSensor(context: Context) : SensorEventListener {
     }
 
     @Synchronized
-    fun configure(on: Boolean, smoothingSeconds: Float, levelHorizon: Boolean = false) {
+    fun configure(on: Boolean, smoothingSeconds: Float, levelHorizon: Boolean = false, zoom: Float = 1.0f) {
         val tau = smoothingSeconds.coerceAtLeast(0.1f)
         val want = on && gyro != null
         val wantHorizon = want && levelHorizon && gravity != null
 
-        runCatching { NativeStabilizer.configure(tau, wantHorizon) }
+        runCatching { NativeStabilizer.configure(tau, wantHorizon, zoom) }
 
         if (want && !listeningGyro) {
             val handler = ensureHandler()
@@ -125,5 +125,8 @@ internal class StabilizerSensor(context: Context) : SensorEventListener {
 
         /** Smoothing time constant per mode (critically damped SO(3) tracker with adaptive pan-intent & pan-stop). */
         fun smoothingSeconds(mode: Int): Float = if (mode >= 2) 2.2f else 1.1f
+
+        /** Extra crop zoom for margin room: Standard 1.06x (~228 px X room at 4K), Strong 1.12x (~326 px X room). */
+        fun zoomFactor(mode: Int): Float = if (mode >= 2) 1.12f else 1.06f
     }
 }

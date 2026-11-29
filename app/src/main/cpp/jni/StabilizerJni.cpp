@@ -10,8 +10,9 @@ extern "C" JNIEXPORT void JNICALL Java_com_rawr_camera_video_NativeStabilizer_se
 
 extern "C" JNIEXPORT void JNICALL Java_com_rawr_camera_video_NativeStabilizer_configure(JNIEnv*, jobject,
                                                                                       jfloat smoothingSeconds,
-                                                                                      jboolean levelHorizon) {
-    rawrcam::geometry::stabilizerEngine().setConfig(float(smoothingSeconds), levelHorizon == JNI_TRUE);
+                                                                                      jboolean levelHorizon,
+                                                                                      jfloat zoom) {
+    rawrcam::geometry::stabilizerEngine().setConfig(float(smoothingSeconds), levelHorizon == JNI_TRUE, float(zoom));
 }
 
 extern "C" JNIEXPORT void JNICALL Java_com_rawr_camera_video_NativeStabilizer_pushGyro(JNIEnv*, jobject, jlong timeNs,

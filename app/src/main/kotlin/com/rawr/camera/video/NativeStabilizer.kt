@@ -10,7 +10,7 @@ internal object NativeStabilizer {
     }
 
     external fun setEnabled(enabled: Boolean)
-    external fun configure(smoothingSeconds: Float, levelHorizon: Boolean)
+    external fun configure(smoothingSeconds: Float, levelHorizon: Boolean, zoom: Float)
     external fun pushGyro(timeNs: Long, gx: Float, gy: Float, gz: Float)
     external fun pushGravity(timeNs: Long, gx: Float, gy: Float, gz: Float)
     external fun room(): FloatArray

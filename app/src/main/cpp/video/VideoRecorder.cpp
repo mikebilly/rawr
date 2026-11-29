@@ -53,6 +53,7 @@ std::optional<VideoFastPath::Warp> VideoRecorder::computeStabilizerWarp(bool fas
     geom.turnShaderAvailable = fastPathActive && resources_.fast_ && resources_.fast_->turnAvailable();
     geom.levelHorizon = engine.levelHorizon();
     geom.focalPx = timing.focalPx;
+    geom.stabZoom = engine.stabZoom();
 
     constexpr int32_t kApron = 8;
     const int32_t left = int32_t(geom.cropX) - int32_t(kept.x) - kApron;

@@ -242,9 +242,10 @@ class StabilizerEngine {
         return enabled_;
     }
 
-    void setConfig(float smoothingSeconds, bool levelHorizon) noexcept {
+    void setConfig(float smoothingSeconds, bool levelHorizon, float zoom = 1.0f) noexcept {
         std::lock_guard<std::mutex> lock(mutex_);
         if (std::isfinite(smoothingSeconds)) baseTauSec_ = std::clamp(smoothingSeconds, 0.1f, 5.0f);
+        if (std::isfinite(zoom)) stabZoom_ = std::clamp(zoom, 1.0f, 1.25f);
         if (levelHorizon_ != levelHorizon) {
             levelHorizon_ = levelHorizon;
             if (!levelHorizon) {
@@ -252,6 +253,11 @@ class StabilizerEngine {
                 lastGravityNs_ = 0;
             }
         }
+    }
+
+    [[nodiscard]] float stabZoom() const noexcept {
+        std::lock_guard<std::mutex> lock(mutex_);
+        return stabZoom_;
     }
 
     [[nodiscard]] bool levelHorizon() const noexcept {
@@ -347,22 +353,21 @@ class StabilizerEngine {
             horizonTilt_ += gravAlpha * diff;
         }
 
-        // 3. Signed angular-velocity EMA (~100 ms, matching Gyroflow default_algo.rs): zero-mean car/hand
-        //    vibration (8-25 Hz) cancels out instead of rectifying into pan velocity, while sustained pans build cleanly.
-        const float shortAlpha = 1.0f - std::exp(-dt / 0.10f);
+        // 3. Signed angular-velocity EMA (~220 ms): zero-mean 2 Hz footsteps and 8-25 Hz vibration average out,
+        //    while even slow (~4 deg/s) intentional pans build cleanly without noticeable delay.
+        const float shortAlpha = 1.0f - std::exp(-dt / 0.22f);
         wShort_ += (w - wShort_) * shortAlpha;
 
         // 4. Gyroflow-inspired velocity-modulated 2-stage cascaded geodesic SLERP on SO(3):
         //    - No velocity-extrapolator state (`smoothVel_`) => mathematically zero rubber-band overshoot or
-        //      reverse bounce when stopping a pan or riding over bumps!
-        //    - Cascading two 1st-order SLERPs (`qStage1_` -> `qSmooth_`) preserves S-curve ease-in/out smoothness.
-        //    - High sustained pan velocity smoothly shortens `tau` toward `0.15 s` so pans track naturally.
+        //      reverse bounce when stopping a pan or riding over bumps.
+        //    - Smooth pan response starting at ~3.5 deg/s so slow cinematic pans don't lag or hit the edge.
         const float panRate = std::sqrt(wShort_.x * wShort_.x + wShort_.y * wShort_.y);
-        constexpr float kPanStartRadS = 0.08f;  // ~4.6 deg/s
-        constexpr float kPanFullRadS = 0.55f;   // ~31.5 deg/s
+        constexpr float kPanStartRadS = 0.06f;  // ~3.4 deg/s
+        constexpr float kPanFullRadS = 0.45f;   // ~26 deg/s
         const float panIntent = std::clamp((panRate - kPanStartRadS) / (kPanFullRadS - kPanStartRadS), 0.0f, 1.0f);
         const float panSmooth = panIntent * panIntent * (3.0f - 2.0f * panIntent);
-        const float fastTau = 0.15f;
+        const float fastTau = 0.16f;
         const float tauXY = baseTauSec_ + (fastTau - baseTauSec_) * panSmooth;
         // Roll is rarely an intentional continuous pan: keep roll heavily damped.
         const float rollRate = std::fabs(wShort_.z);
@@ -386,14 +391,15 @@ class StabilizerEngine {
         Vec3 shake = (qSmooth_.conj() * qCam_).logMap();
         Vec3 pullVec{};
         bool pulled = false;
-        const float limPitch = (roomY_ > 0.0f ? roomY_ : 0.035f) * 0.90f;
-        const float limYaw = (roomX_ > 0.0f ? roomX_ : 0.035f) * 0.90f;
-        const float limRoll = (roomRoll_ > 0.0f ? roomRoll_ : 0.030f) * 0.90f;
+        const float limPitch = (roomY_ > 0.0f ? roomY_ : 0.035f) * 0.94f;
+        const float limYaw = (roomX_ > 0.0f ? roomX_ : 0.035f) * 0.94f;
+        const float limRoll = (roomRoll_ > 0.0f ? roomRoll_ : 0.030f) * 0.94f;
         auto softAndClamp = [&](float& sComp, float& pOut, float limit) {
             if (!(limit > 0.0f)) return;
-            const float excess = std::clamp((std::fabs(sComp) / limit - 0.55f) / 0.45f, 0.0f, 1.0f);
-            if (excess > 0.0f) {
-                const float pull = 1.0f - std::exp(-dt * excess * excess / 0.12f);
+            // Continuous cubic margin easing across [0, limit] (no sudden threshold wall or snap!).
+            const float ratio = std::clamp(std::fabs(sComp) / limit, 0.0f, 1.0f);
+            const float pull = 1.0f - std::exp(-dt * (ratio * ratio * ratio) / 0.12f);
+            if (pull > 0.0f) {
                 pOut += pull * sComp;
                 sComp *= (1.0f - pull);
                 pulled = true;
@@ -526,6 +532,7 @@ class StabilizerEngine {
     mutable std::mutex mutex_;
     bool enabled_ = false;
     float baseTauSec_ = 1.0f;
+    float stabZoom_ = 1.0f;
     bool levelHorizon_ = false;
     int32_t sensorOrientation_ = 90;
     int32_t lensFacing_ = 1;  // Back camera default
@@ -559,6 +566,7 @@ struct StabilizerGeometryInput {
     bool turnShaderAvailable = false;
     bool levelHorizon = false;
     float focalPx = 0.0f;                        // Focal length in RAW pixels
+    float stabZoom = 1.0f;                       // Extra crop zoom (e.g. 1.06 Standard, 1.12 Strong) for margin
 };
 
 // Solves the per-frame 3D rolling-shutter homography + exact 15-point boundary margin guarantee,
@@ -595,7 +603,9 @@ struct StabilizerGeometryInput {
     const float halfH = 0.5f * float(sh);
     const bool subpixelCapable = (g.sensorScale == 1u) && (g.warpShaderAvailable || g.turnShaderAvailable);
     const bool levelling = subpixelCapable && g.levelHorizon && g.turnShaderAvailable;
-    const float scale = levelling ? std::clamp(lockedHorizonScale, 1.0f / 1.25f, 1.0f / 1.10f) : 1.0f;
+    const float baseZoomScale = subpixelCapable ? (1.0f / std::clamp(g.stabZoom, 1.0f, 1.25f)) : 1.0f;
+    const float scale = levelling ? std::min(baseZoomScale, std::clamp(lockedHorizonScale, 1.0f / 1.25f, 1.0f / 1.10f))
+                                  : baseZoomScale;
 
     const auto fits2d = [&](float angle) {
         const float c = std::cos(angle), sn = std::fabs(std::sin(angle));

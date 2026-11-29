@@ -288,7 +288,8 @@ private fun StabilizerEffect(isVideo: Boolean) {
         sensor.configure(
             resumed && isVideo && mode > 0,
             com.rawr.camera.video.StabilizerSensor.smoothingSeconds(mode),
-            levelHorizon
+            levelHorizon,
+            com.rawr.camera.video.StabilizerSensor.zoomFactor(mode)
         )
     }
     androidx.compose.runtime.DisposableEffect(Unit) {
