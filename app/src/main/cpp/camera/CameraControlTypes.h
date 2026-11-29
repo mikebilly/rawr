@@ -195,6 +195,8 @@ struct CameraControlState {
     ExposureControlMode exposureMode = ExposureControlMode::Auto;
     FocusControlMode focusMode = FocusControlMode::Continuous;
     bool tapAfActive = false;
+    // A continuous-AF tap past its dwell whose area AF still follows (faces do not take it over).
+    bool tapKept = false;
     uint64_t focusRequestId = 0;
     bool spotAeActive = false;
     // Snapshot projection of native cadence/angle intent, copied under the

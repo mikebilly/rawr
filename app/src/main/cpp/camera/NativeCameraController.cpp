@@ -1042,6 +1042,10 @@ struct NativeCameraController::Impl final : CameraEventSink {
             : sharedControls ? (hadCamera ? &previousControl : (sharedStartIntent ? &*sharedStartIntent : nullptr))
             : saved != controlByCamera.end() ? &saved->second : nullptr;
         control = deviceSession.initialControls(route);
+        // The first repeating request is built before the next tick refreshes these: a reopen in video mode
+        // must not start (and possibly record) with photo cadence and CONTINUOUS_PICTURE AF.
+        control.videoMode = cadencePolicy.videoMode();
+        control.videoPreviewFps = cadencePolicy.videoFps();
         // Vendor full-size modes: the HAL's S/I priority AE crashes the camera
         // provider once it raises gain (vivo X300 Ultra 50 MP); only rawr AE
         // may own S/I there.

@@ -32,54 +32,84 @@ class FramingChangeWatcher(
 ) {
     private var active = false
     private var armed = false
+    private var armedAtNs = 0L
     private var reference: FloatArray? = null
     private var listener: SensorEventListener? = null
+    private var sensorMissing = false
 
     @Synchronized
     fun setActive(on: Boolean) {
         active = on
+        // Native drops the tap when the camera stops; a stale reference must not fire after resume.
+        if (!on) {
+            armed = false
+            reference = null
+        }
         updateListener()
     }
 
-    /** A tap was accepted: the next attitude reading becomes the framing to hold. */
+    /** A tap was accepted: the first settled attitude reading becomes the framing to hold. */
     @Synchronized
     fun arm() {
         armed = true
+        armedAtNs = android.os.SystemClock.elapsedRealtimeNanos()
         reference = null
         updateListener()
+    }
+
+    /**
+     * Native kept the tap past its dwell. Without a rotation sensor nothing could ever release it (and
+     * faces would stay blocked), so it is released here instead: the tap then ends with its dwell.
+     */
+    fun kept() {
+        val release = synchronized(this) {
+            if (!active || !armed || !sensorMissing) return
+            armed = false
+            reference = null
+            true
+        }
+        if (release) onFramingChanged()
     }
 
     /** The tap is gone (cleared, mode change, lens switch): stop watching. */
     @Synchronized
     fun disarm() {
+        if (!armed && listener == null) return
         armed = false
         reference = null
         updateListener()
     }
 
     private fun updateListener() {
-        val manager = context.getSystemService(SensorManager::class.java) ?: return
+        val manager = context.getSystemService(SensorManager::class.java)
         val want = active && armed
-        if (!want) {
-            listener?.let { manager.unregisterListener(it) }
+        if (!want || manager == null) {
+            listener?.let { manager?.unregisterListener(it) }
             listener = null
+            sensorMissing = want && manager == null
             return
         }
         if (listener != null) return
-        val sensor = manager.getDefaultSensor(Sensor.TYPE_GAME_ROTATION_VECTOR) ?: return
+        val sensor = manager.getDefaultSensor(Sensor.TYPE_GAME_ROTATION_VECTOR)
+        sensorMissing = sensor == null
+        if (sensor == null) return
         val next = object : SensorEventListener {
-            override fun onSensorChanged(event: SensorEvent) = onAttitude(event.values)
+            override fun onSensorChanged(event: SensorEvent) = onAttitude(event.timestamp, event.values)
             override fun onAccuracyChanged(sensor: Sensor?, accuracy: Int) = Unit
         }
         // No handler: events arrive on the main thread, where the release is dispatched.
         if (manager.registerListener(next, sensor, SensorManager.SENSOR_DELAY_UI)) listener = next
+        else sensorMissing = true
     }
 
-    private fun onAttitude(values: FloatArray) {
+    private fun onAttitude(timestampNs: Long, values: FloatArray) {
         val q = FloatArray(4)
         SensorManager.getQuaternionFromVector(q, values)
         val fire = synchronized(this) {
             if (!armed) return
+            // A freshly started sensor can hand over a stale batched sample or an unsettled fusion
+            // estimate first: take the reference only from readings made after the tap.
+            if (!isSettledReading(timestampNs, armedAtNs)) return
             val ref = reference
             if (ref == null) {
                 reference = q
@@ -96,3 +126,8 @@ class FramingChangeWatcher(
         if (fire) onFramingChanged()
     }
 }
+
+/** Sensor readings timestamped earlier than [SETTLE_NS] after the tap are not used as the reference. */
+internal const val SETTLE_NS = 100_000_000L
+
+internal fun isSettledReading(timestampNs: Long, armedAtNs: Long): Boolean = timestampNs >= armedAtNs + SETTLE_NS

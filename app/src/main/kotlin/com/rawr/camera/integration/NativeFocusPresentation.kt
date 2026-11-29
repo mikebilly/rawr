@@ -44,7 +44,8 @@ internal object NativeFocusPresentation {
                 2 -> FocusMode.Mf
                 else -> FocusMode.Af
             },
-            status = if (!snapshot.tapAfActive && snapshot.focusMode == 0) TargetStatus.Hidden else when (snapshot.afState) {
+            // A kept tap stays on screen: AF still follows it, and tapping the box releases it.
+            status = if (!snapshot.tapAfActive && !snapshot.tapKept && snapshot.focusMode == 0) TargetStatus.Hidden else when (snapshot.afState) {
                 1, 3 -> TargetStatus.Settling
                 2, 4 -> TargetStatus.Settled
                 5, 6 -> TargetStatus.Failed

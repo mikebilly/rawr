@@ -57,6 +57,8 @@ internal data class NativeCameraUiSnapshot(
     /** Measured viewfinder rate (timestamp-delta EMA); null until settled. */
     val measuredViewfinderFps: Double? = null,
     val tapAfActive: Boolean = false,
+    /** A continuous-AF tap past its dwell that AF still follows (released by a new framing or a tap). */
+    val tapKept: Boolean = false,
     val focusRequestId: Long = 0L,
     val videoMode: Boolean = false,
     val videoPreviewFps: Int = 30,
@@ -174,6 +176,7 @@ internal data class NativeCameraUiSnapshot(
                 appliedRawFps = j.nullableDouble("appliedRawFps"),
                 measuredViewfinderFps = j.nullableDouble("measuredViewfinderFps"),
                 tapAfActive = j.optBoolean("tapAfActive", false),
+                tapKept = j.optBoolean("tapKept", false),
                 focusRequestId = j.optLong("focusRequestId", 0L),
                 videoMode = j.optBoolean("videoMode", false),
                 videoPreviewFps = j.optInt("videoPreviewFps", 30),

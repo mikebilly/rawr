@@ -10,6 +10,7 @@ namespace rawrcam::camera {
 void CameraFocusControls::reset(CameraControlState& state) {
     *this = CameraFocusControls{};
     state.tapAfActive = false;
+    state.tapKept = false;
 }
 
 bool CameraFocusControls::requestMode(CameraControlState& state, FocusControlMode mode, uint64_t requestId) {
@@ -58,6 +59,7 @@ void CameraFocusControls::acceptTap(CameraControlState& state, const CameraTapFo
                            nowMs);
     faceSteering_ = false;
     tapKept_ = false;
+    state.tapKept = false;
     trigger_ = CameraFocusTrigger::Start;
 }
 
@@ -69,6 +71,7 @@ void CameraFocusControls::clearTap(CameraControlState& state, bool cancelScan) {
     tapPolicy_.clear();
     faceSteering_ = false;
     tapKept_ = false;
+    state.tapKept = false;
     // vivo-gated routes: after a tap scan, an AF cancel or dropping the tap's
     // AF region crashes the provider (leaving a tap for MF or AF-C does both).
     // Keep the region on every later request; the mode change alone ends the tap.
@@ -90,6 +93,7 @@ bool CameraFocusControls::expireTap(CameraControlState& state, int64_t nowMs) {
     clearTap(state);
     region_ = kept;
     tapKept_ = kept.has_value();
+    state.tapKept = tapKept_;
     return true;
 }
 

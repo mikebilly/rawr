@@ -81,6 +81,7 @@ std::string serializeCameraControlState(const CameraControlState& st) {
        << ",\"exposureMode\":" << static_cast<int>(st.exposureMode)
        << ",\"focusMode\":" << static_cast<int>(st.focusMode)
        << ",\"tapAfActive\":" << (st.tapAfActive ? "true" : "false")
+       << ",\"tapKept\":" << (st.tapKept ? "true" : "false")
        << ",\"focusRequestId\":" << st.focusRequestId
        << ",\"spotAeActive\":" << (st.spotAeActive ? "true" : "false")
        << ",\"videoMode\":" << (st.videoMode ? "true" : "false")

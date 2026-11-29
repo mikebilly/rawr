@@ -165,6 +165,10 @@ void tapLeavesManualFocus() {
     assert(state.focusMode == FocusControlMode::Continuous && state.tapAfActive);
     assert(focus.request(std::nullopt).afRegion == tap->region);
     assert(focus.expireTap(state, 4100) && !state.tapAfActive);
+    // The kept area is published (the app shows it and watches the framing) until it is released.
+    assert(state.tapKept);
+    focus.clearTap(state);
+    assert(!state.tapKept);
 }
 
 // vivo-gated routes: leaving a tap for MF or AF-C neither cancels AF nor drops

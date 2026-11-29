@@ -30,6 +30,8 @@ class NativeCaptureScreenController(
     /** A continuous-AF tap was accepted / ended (FramingChangeWatcher releases it when the framing changes). */
     private val onTapFocusStarted: () -> Unit = {},
     private val onTapFocusEnded: () -> Unit = {},
+    /** Native kept the tap past its dwell (continuous AF follows it until it is released). */
+    private val onTapFocusKept: () -> Unit = {},
     dispatcher: CoroutineDispatcher = Dispatchers.Default,
     private val foregroundToken: () -> Any?
 ) : CaptureScreenController {
@@ -554,6 +556,12 @@ class NativeCaptureScreenController(
         val prepared = snapshotPresentation.prepare(state.value, snapshot) ?: return
         update { current ->
             prepared.project(current, focusRequestIds.get(), whiteBalanceRequestIds.get())
+        }
+        // Native owns the tap's lifetime: follow it, so a tap native dropped (camera reopen, teardown)
+        // stops the framing watcher too. Snapshots predating the latest gesture are ignored.
+        if (snapshot.focusRequestId >= focusRequestIds.get()) {
+            if (snapshot.tapKept) onTapFocusKept()
+            else if (!snapshot.tapAfActive) onTapFocusEnded()
         }
         selfTimer.reconcile()
     }

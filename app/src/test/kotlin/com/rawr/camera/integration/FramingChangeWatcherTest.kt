@@ -30,4 +30,12 @@ class FramingChangeWatcherTest {
         val q = floatArrayOf(1.0000001f, 0f, 0f, 0f)
         assertEquals(0f, attitudeChangeDeg(q, q), 0.05f)
     }
+
+    @Test
+    fun readingsFromBeforeTheTapSettledAreNotTheReference() {
+        val armed = 5_000_000_000L
+        assertFalse(isSettledReading(armed - 1, armed))
+        assertFalse(isSettledReading(armed + SETTLE_NS - 1, armed))
+        assertTrue(isSettledReading(armed + SETTLE_NS, armed))
+    }
 }
