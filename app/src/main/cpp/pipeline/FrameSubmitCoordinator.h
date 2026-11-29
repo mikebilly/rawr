@@ -328,6 +328,7 @@ class FrameSubmitCoordinator final {
     bool lookaheadFailed_ = false;
     int64_t lookaheadLastRow0Ns_ = 0;
     double lookaheadIntervalNs_ = 0.0;  // smoothed frame interval: sizes the look-ahead window
+    uint32_t lookaheadIdleFrames_ = 0;  // frames since the last recorded one (frees the ring)
     // RAW16 through GLES when the driver's Vulkan refuses the camera buffer (vulkan/GlesRawBridge.h).
     rawrcam::vulkan::GlesRawBridge bridge_;
     // Set in configure(), read and cleared on the ingest thread.

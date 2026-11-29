@@ -19,7 +19,8 @@
 //                                gyro warp correct only slow pitch/yaw plus all roll (approximate
 //                                OIS+EIS hybrid: there is no lens-position feedback on the 17U)
 //   debug.rawr.stab_lookahead   0 (default) causal smoothing; N = delay the recording by N frames
-//                                (clamped 4..30) and smooth with that much future gyro data
+//                                (clamped 4..20; 15 simulated best at 60 fps) and smooth with that much
+//                                future gyro data. Holds N + 1 RAW frames (~25 MB each at 4K)
 //   debug.rawr.stab_ois_diag    1 (default) log Xiaomi OIS vendor tags found in capture results
 namespace rawrcam::geometry {
 
@@ -32,7 +33,7 @@ struct StabilizerTuning {
 
 [[nodiscard]] inline int clampLookaheadFrames(int frames) noexcept {
     if (frames <= 0) return 0;
-    return frames < 4 ? 4 : (frames > 30 ? 30 : frames);
+    return frames < 4 ? 4 : (frames > 20 ? 20 : frames);
 }
 
 #if defined(__ANDROID__)

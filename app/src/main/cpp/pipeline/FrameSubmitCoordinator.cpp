@@ -184,14 +184,41 @@ void FrameSubmitCoordinator::resetConfiguration() noexcept {
 }
 
 rawrcam::video::VideoLookahead* FrameSubmitCoordinator::lookaheadForRecording() {
-    const int frames = rawrcam::geometry::stabilizerTuning().lookaheadFrames;
     const int64_t recording = videoOutput_ ? videoOutput_->startedAtNs() : -1;
-    // Latched for the whole recording: switching mid-clip would drop or repeat frames.
-    if (recording == lookaheadRecording_) return lookaheadFailed_ ? nullptr : lookahead_.get();
+    lookaheadIdleFrames_ = 0;
+    // (Re)builds the ring for the current RAW geometry. The GPU may still read the old ring: wait for it first.
+    const auto build = [&](uint32_t count) -> rawrcam::video::VideoLookahead* {
+        try {
+            if (lookahead_) {
+                (void)vulkanContext_.waitIdle();
+                lookahead_.reset();
+            }
+            lookahead_ = std::make_unique<rawrcam::video::VideoLookahead>(
+                vulkanContext_.physicalDevice(), vulkanContext_.device(), config_.rawWidth, config_.rawHeight, count);
+            lifecyclePort_.postDiagnostic("STAB_LOOKAHEAD active frames=" + std::to_string(count) +
+                                          " raw=" + std::to_string(config_.rawWidth) + "x" +
+                                          std::to_string(config_.rawHeight));
+            return lookahead_.get();
+        } catch (const std::exception& e) {
+            lookahead_.reset();
+            lookaheadFailed_ = true;
+            LOGE("STAB_LOOKAHEAD_FAILED %s", e.what());
+            lifecyclePort_.postDiagnostic(std::string("STAB_LOOKAHEAD_FAILED ") + e.what());
+            return nullptr;
+        }
+    };
+    // The frame count is latched for the whole recording (switching mid-clip would drop or repeat frames), but the
+    // ring must always match the RAW it copies: a geometry change mid-clip rebuilds it and warms up again.
+    if (recording == lookaheadRecording_) {
+        if (lookaheadFailed_ || !lookahead_) return nullptr;
+        if (lookahead_->matches(config_.rawWidth, config_.rawHeight, lookahead_->frames())) return lookahead_.get();
+        return build(lookahead_->frames());
+    }
     lookaheadRecording_ = recording;
     lookaheadFailed_ = false;
     lookaheadLastRow0Ns_ = 0;
     lookaheadIntervalNs_ = 0.0;
+    const int frames = rawrcam::geometry::stabilizerTuning().lookaheadFrames;
     const bool wanted = frames > 0 && rawrcam::geometry::stabilizerEngine().enabled() && videoOutput_ &&
                         videoOutput_->yuvOutput() && videoOutput_->stampsPresentTime();
     if (!wanted) {
@@ -207,22 +234,7 @@ rawrcam::video::VideoLookahead* FrameSubmitCoordinator::lookaheadForRecording() 
         lookahead_->reset();
         return lookahead_.get();
     }
-    try {
-        if (lookahead_) {
-            (void)vulkanContext_.waitIdle();
-            lookahead_.reset();
-        }
-        lookahead_ = std::make_unique<rawrcam::video::VideoLookahead>(
-            vulkanContext_.physicalDevice(), vulkanContext_.device(), config_.rawWidth, config_.rawHeight, count);
-        lifecyclePort_.postDiagnostic("STAB_LOOKAHEAD active frames=" + std::to_string(count));
-        return lookahead_.get();
-    } catch (const std::exception& e) {
-        lookahead_.reset();
-        lookaheadFailed_ = true;
-        LOGE("STAB_LOOKAHEAD_FAILED %s", e.what());
-        lifecyclePort_.postDiagnostic(std::string("STAB_LOOKAHEAD_FAILED ") + e.what());
-        return nullptr;
-    }
+    return build(count);
 }
 
 void FrameSubmitCoordinator::shutdownDeviceResources() noexcept {
@@ -823,6 +835,8 @@ void FrameSubmitCoordinator::submitSplitVideoAndMonitor(const SubmitParams& para
     // Stabiliser look-ahead: while the ring fills, the live frame is rendered (viewfinder, metering) but not encoded;
     // afterwards the frame from N frames ago is rendered and encoded with its own timestamp.
     bool lookaheadWarmup = false;
+    bool lookaheadPushed = false;
+    const rawrcam::video::VideoLookahead::Delayed* delayed = nullptr;
     uint64_t presentTimestampNs = static_cast<uint64_t>(encoderTimestampNs(metadata, params.timestampNs));
     try {
         performanceTracker_.markVideoProcessBegin(current, slotIndex, true);
@@ -854,7 +868,13 @@ void FrameSubmitCoordinator::submitSplitVideoAndMonitor(const SubmitParams& para
             meta.timing = timing;
             meta.encoderTimestampNs = presentTimestampNs;
             meta.frameOrdinal = metadata.frameOrdinal;
+            meta.metadata = metadata;
+            meta.colorState = *params.colorState;
+            meta.wb = params.wb;
+            meta.sensorToSrgb = params.sensorToSrgb;
             const auto* due = ring->push(current, frame, std::move(meta));
+            lookaheadPushed = true;
+            delayed = due;
             if (!due) {
                 lookaheadWarmup = true;
             } else {
@@ -899,7 +919,8 @@ void FrameSubmitCoordinator::submitSplitVideoAndMonitor(const SubmitParams& para
                     return out;
                 };
                 resources_.recorder()->recordSceneExposure(
-                    cmd, slotIndex, view, width, height, params.sensorToSrgb, params.wb,
+                    cmd, slotIndex, view, width, height, delayed ? delayed->sensorToSrgb : params.sensorToSrgb,
+                    delayed ? delayed->wb : params.wb,
                     toCrop(diagnosticsPort_.sceneMeteringSpot()), diagnosticsPort_.sceneMeteringWeighting(),
                     toCrop(diagnosticsPort_.sceneMeteringFocus()), toCrop(diagnosticsPort_.sceneWbSample()));
             };
@@ -925,6 +946,8 @@ void FrameSubmitCoordinator::submitSplitVideoAndMonitor(const SubmitParams& para
         const VkSemaphore rendered = videoOutput_->rendered(slotIndex);
         submitPart(current, lookaheadWarmup ? nullptr : &rendered, slot->fence);
     } catch (...) {
+        // The ring copy is in the first part: if no part was queued it never ran.
+        if (lookaheadPushed && partsSubmitted == 0 && lookahead_) lookahead_->rollback();
         // Earlier parts are already queued: retire the slot fence behind them
         // so the slot is not reused while they run.
         // The camera image stays leased to the slot until then.
@@ -941,8 +964,9 @@ void FrameSubmitCoordinator::submitSplitVideoAndMonitor(const SubmitParams& para
     slot->submitted = true;
     slot->imageLease = params.lease->takeImage();
     slot->timestampNs = params.timestampNs;
-    slot->metadataSnapshot = metadata;
-    slot->colorStateSnapshot = *params.colorState;
+    // Scene-key / AE feedback pairs this slot's meter reading with the metadata of the image it measured.
+    slot->metadataSnapshot = delayed && delayed->metadata ? *delayed->metadata : metadata;
+    slot->colorStateSnapshot = delayed && delayed->colorState ? *delayed->colorState : *params.colorState;
     performanceTracker_.recordSubmitted();
 
     VkResult videoPresent = VK_SUCCESS;
@@ -1361,6 +1385,13 @@ bool FrameSubmitCoordinator::submitAhb(uint64_t timestampNs, rawrcam::imaging::R
     const bool videoReady = videoOutput_ && videoOutput_->ready() && config_.diagnosticMode == 0u;
     const bool uiActive = uiPresentationActive_.load(std::memory_order_relaxed) || capturePort_.multiframeEnabled();
     if (!configured_ || ((!uiActive || !swapchainRenderer_.ready() || presentationPaused_) && !videoReady)) return false;
+    // Stabiliser look-ahead ring (hundreds of MB): free it once frames flow without a recording for long enough that
+    // every frame slot has been reused, i.e. the GPU has finished the last recorded frame that read it.
+    if (lookahead_ && !videoReady && ++lookaheadIdleFrames_ > 4 * rawrcam::imaging::kRealtimeFramesInFlight + 8) {
+        lookahead_.reset();
+        lookaheadRecording_ = -1;
+        lookaheadIdleFrames_ = 0;
+    }
 
     if (metadata.cameraContext && metadata.cameraContext->guardStillExposure && !metadata.optimizedStillRequestId) {
         lifecyclePort_.observePreviewBlackFloor(metadata, rawrcam::imaging::sampleRawBlackFloor(

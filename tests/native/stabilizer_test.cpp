@@ -378,7 +378,7 @@ void testTuningClamp() {
     assert(clampLookaheadFrames(-3) == 0);
     assert(clampLookaheadFrames(2) == 4);
     assert(clampLookaheadFrames(15) == 15);
-    assert(clampLookaheadFrames(99) == 30);
+    assert(clampLookaheadFrames(99) == 20);
     // Host build: no system properties, the defaults apply.
     const auto tuning = stabilizerTuning();
     assert(tuning.wideRoll && !tuning.oisHybrid && tuning.lookaheadFrames == 0 && tuning.oisDiagnostics);

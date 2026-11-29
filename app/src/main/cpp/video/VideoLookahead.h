@@ -3,11 +3,14 @@
 
 #include <array>
 #include <cstdint>
+#include <optional>
 #include <vector>
 
 #include <tonemap/TonemapMath.h>
 
+#include "color/FrameColorTransform.h"
 #include "geometry/Stabilizer.h"
+#include "metadata/FrameMetadataSnapshot.h"
 #include "video_pipeline/VideoDemosaic.h"
 
 namespace rawrcam::video {
@@ -34,7 +37,12 @@ class VideoLookahead final {
         geometry::StabilizerFrameTiming timing{};
         uint64_t encoderTimestampNs = 0;
         uint64_t frameOrdinal = 0;
-        int64_t frameDurationNs = 0;
+        // What scene metering and the AE / auto-key feedback must pair the rendered image with: this frame's
+        // own exposure metadata, colour state, WB gains and camera matrix, not the live frame's.
+        std::optional<metadata::FrameMetadataSnapshot> metadata;
+        std::optional<color::FrameColorTransform> colorState;
+        std::array<float, 4> wb{};
+        std::array<float, 9> sensorToSrgb{};
     };
 
     VideoLookahead(VkPhysicalDevice physical, VkDevice device, uint32_t rawWidth, uint32_t rawHeight,
@@ -47,11 +55,14 @@ class VideoLookahead final {
         return rawWidth == rawWidth_ && rawHeight == rawHeight_ && frames == frames_;
     }
     [[nodiscard]] uint32_t frames() const noexcept { return frames_; }
-    // Forget buffered frames (new recording, lens or geometry change). GPU buffers are kept.
+    // Forget buffered frames (new recording). GPU buffers are kept.
     void reset() noexcept {
         head_ = 0;
         count_ = 0;
+        for (auto& slot : slots_) slot.written = false;
     }
+    // Undoes the last push() when its command buffer was never submitted (the copy never ran).
+    void rollback() noexcept;
 
     // Records the copy of `frame`'s RAW into the next ring slot and stores `meta` for it (its frame's RAW
     // fields are replaced by the ring buffer). Returns the frame now due for rendering (N frames old), or
@@ -77,6 +88,8 @@ class VideoLookahead final {
     VkDeviceMemory dummyMemory_ = VK_NULL_HANDLE;
     VkImageView dummyView_ = VK_NULL_HANDLE;
     bool dummyInitialized_ = false;
+    bool lastPushInitializedDummy_ = false;
+    bool lastPushIncremented_ = false;
     VkDescriptorSetLayout setLayout_ = VK_NULL_HANDLE;
     VkPipelineLayout pipelineLayout_ = VK_NULL_HANDLE;
     VkPipeline pipeline_ = VK_NULL_HANDLE;

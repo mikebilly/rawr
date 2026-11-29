@@ -181,6 +181,7 @@ const VideoLookahead::Delayed* VideoLookahead::push(VkCommandBuffer command, con
     if (!sourceIsBuffer && !frame.rawView) throw std::runtime_error("lookahead: frame has no RAW source");
     Slot& slot = slots_[head_];
 
+    lastPushInitializedDummy_ = !dummyInitialized_;
     if (!dummyInitialized_) {
         VkImageMemoryBarrier toGeneral{};
         toGeneral.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
@@ -196,10 +197,14 @@ const VideoLookahead::Delayed* VideoLookahead::push(VkCommandBuffer command, con
         dummyInitialized_ = true;
     }
 
-    // The slot was last read by the previous frame's render (it was then the oldest): its shader reads must be done
-    // before this copy overwrites it (write-after-read: an execution dependency is enough).
-    vkCmdPipelineBarrier(command, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 0,
-                         nullptr, 0, nullptr, 0, nullptr);
+    // The slot was last read by the previous frame's render (it was then the oldest) and last written by the copy
+    // N + 1 frames ago: both must be done before this copy overwrites it (read and write before write).
+    VkMemoryBarrier reuse{};
+    reuse.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER;
+    reuse.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
+    reuse.dstAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
+    vkCmdPipelineBarrier(command, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 1,
+                         &reuse, 0, nullptr, 0, nullptr);
     if (sourceIsBuffer) {
         // The camera buffer was written outside this queue's view (camera, CPU upload or unpack): make it visible.
         VkBufferMemoryBarrier visible{};
@@ -263,11 +268,24 @@ const VideoLookahead::Delayed* VideoLookahead::push(VkCommandBuffer command, con
     slot.written = true;
 
     head_ = (head_ + 1u) % uint32_t(slots_.size());
-    if (count_ < slots_.size()) ++count_;
+    lastPushIncremented_ = count_ < slots_.size();
+    if (lastPushIncremented_) ++count_;
     if (count_ <= frames_) return nullptr;
     // Oldest buffered frame: frames_ pushes ago. head_ now points at it (the ring holds frames_ + 1 slots).
     Slot& due = slots_[head_];
     return due.written ? &due.meta : nullptr;
+}
+
+void VideoLookahead::rollback() noexcept {
+    if (slots_.empty()) return;
+    head_ = (head_ + uint32_t(slots_.size()) - 1u) % uint32_t(slots_.size());
+    slots_[head_].written = false;  // its previous content (rendered already) is gone too
+    if (lastPushIncremented_ && count_ > 0) --count_;
+    // A full ring keeps its count: the next push rewrites this slot and finds the same frame due again (its slot is
+    // untouched), so that frame is still encoded; only the failed frame itself is lost.
+    if (lastPushInitializedDummy_) dummyInitialized_ = false;
+    lastPushIncremented_ = false;
+    lastPushInitializedDummy_ = false;
 }
 
 }  // namespace rawrcam::video
