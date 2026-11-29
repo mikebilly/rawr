@@ -123,10 +123,10 @@ internal class StabilizerSensor(context: Context) : SensorEventListener {
                 .putBoolean(KEY_HORIZON, on).apply()
         }
 
-        /** Smoothing time constant per mode (critically damped SO(3) tracker with adaptive pan-intent & pan-stop). */
-        fun smoothingSeconds(mode: Int): Float = if (mode >= 2) 2.2f else 1.1f
+        /** Adaptive SO(3) smoothing time constant: Standard (1.8 s) handles steady, walking, running & pans; Strong (2.4 s) is extra locked-in. */
+        fun smoothingSeconds(mode: Int): Float = if (mode >= 2) 2.4f else 1.8f
 
-        /** Extra crop zoom for margin room: Standard 1.06x (~228 px X room at 4K), Strong 1.12x (~326 px X room). */
-        fun zoomFactor(mode: Int): Float = if (mode >= 2) 1.12f else 1.06f
+        /** Extra crop zoom for margin room: Standard 1.10x (~293 px X / ~297 px Y at 4K60), Strong 1.14x (~355 px). */
+        fun zoomFactor(mode: Int): Float = if (mode >= 2) 1.14f else 1.10f
     }
 }
