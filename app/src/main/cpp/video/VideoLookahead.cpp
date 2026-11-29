@@ -31,7 +31,7 @@ struct CopyPush {
 
 VideoLookahead::VideoLookahead(VkPhysicalDevice physical, VkDevice device, uint32_t rawWidth, uint32_t rawHeight,
                                uint32_t frames)
-    : physical_(physical), device_(device), rawWidth_(rawWidth), rawHeight_(rawHeight), frames_(frames) {
+    : device_(device), rawWidth_(rawWidth), rawHeight_(rawHeight), frames_(frames) {
     if (rawWidth == 0 || rawHeight == 0 || frames == 0) throw std::runtime_error("lookahead: invalid geometry");
     stridePixels_ = (rawWidth + 1u) & ~1u;
     try {

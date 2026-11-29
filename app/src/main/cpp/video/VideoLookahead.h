@@ -61,7 +61,6 @@ class VideoLookahead final {
    private:
     void destroy() noexcept;
 
-    VkPhysicalDevice physical_ = VK_NULL_HANDLE;
     VkDevice device_ = VK_NULL_HANDLE;
     uint32_t rawWidth_ = 0, rawHeight_ = 0, frames_ = 0, stridePixels_ = 0;
     struct Slot {
