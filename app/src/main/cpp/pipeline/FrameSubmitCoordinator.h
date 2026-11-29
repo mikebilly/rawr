@@ -8,6 +8,7 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <condition_variable>
 #include <cstdint>
 #include <memory>
 #include <mutex>
@@ -98,6 +99,10 @@ class FrameSubmitCoordinator final {
     void resetConfiguration() noexcept;
     // Destroy device-owned background still resources before VulkanContext.
     void shutdownDeviceResources() noexcept;
+    // Stopping a recording with stabiliser look-ahead: lets the frames still in the ring reach the encoder (the
+    // frames that keep arriving push them out; they are not encoded themselves). Blocks, bounded by the window
+    // plus a margin; returns at once when the recording has no look-ahead. Any thread; call before the stop.
+    void drainLookahead() noexcept;
     void clearPairing() noexcept;
 
     void setDisplayRotationDegrees(int value) noexcept { displayRotationDegrees_ = value; }
@@ -328,7 +333,16 @@ class FrameSubmitCoordinator final {
     bool lookaheadFailed_ = false;
     int64_t lookaheadLastRow0Ns_ = 0;
     double lookaheadIntervalNs_ = 0.0;  // smoothed frame interval: sizes the look-ahead window
+    int lookaheadIntervalRejects_ = 0;  // consecutive intervals rejected as dropped frames
     uint32_t lookaheadIdleFrames_ = 0;  // frames since the last recorded one (frees the ring)
+    void releaseLookahead() noexcept;
+    // Stop drain (drainLookahead): 0 none, 1 requested, 2 draining up to lookaheadDrainLastPts_, 3 done.
+    std::mutex lookaheadDrainMutex_;
+    std::condition_variable lookaheadDrainCv_;
+    std::atomic<int> lookaheadDrain_{0};
+    std::atomic<int64_t> lookaheadDrainBudgetNs_{0};  // > 0 while a recording runs with a ring
+    uint64_t lookaheadDrainLastPts_ = 0;
+    bool lookaheadDrained_ = false;  // the stop point was reached: later ring output is not encoded
     // RAW16 through GLES when the driver's Vulkan refuses the camera buffer (vulkan/GlesRawBridge.h).
     rawrcam::vulkan::GlesRawBridge bridge_;
     // Set in configure(), read and cleared on the ingest thread.

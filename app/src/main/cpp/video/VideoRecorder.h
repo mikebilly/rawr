@@ -4,6 +4,8 @@
 #include <optional>
 
 #include "diagnostics/timing/GpuTimingTracker.h"
+#include "geometry/Stabilizer.h"
+#include "geometry/StabilizerTuning.h"
 #include "geometry/LensDistortion.h"
 #include "video/VideoProcessingResources.h"
 namespace rawrcam::video {
@@ -19,6 +21,9 @@ class VideoRecorder final {
                 const std::function<void(VkCommandBuffer, VkImageView, uint32_t, uint32_t)>& sceneMeter,
                 const rawrcam::geometry::LensDistortionModel* lensDistortion = nullptr,
                 const color::DcpProfilePtr& dcp = {}, float dcpWeight1 = 1.0f, uint32_t lensMirror = 0);
+    // Whether this recording's geometry lets the gyro stabiliser warp at all (same checks as the warp itself;
+    // per-frame conditions such as a missing focal length aside).
+    bool stabilizerWarpPossible() const noexcept;
 
    private:
     // Undistort for the record crop, cached per calibration and crop.
@@ -36,6 +41,9 @@ class VideoRecorder final {
     float smoothedLambda_ = 1.0f;
     float smoothedRoomX_ = 0.0f, smoothedRoomY_ = 0.0f, smoothedRoomRoll_ = 0.0f;
     int64_t stabEnvNs_ = 0;
+    rawrcam::geometry::StabilizerFrameMotion lastValidMotion_{};  // held (fading) over frames with no motion
+    int64_t tuningRecording_ = -1;  // recording the tuning below was read for (VideoOutput::startedAtNs)
+    rawrcam::geometry::StabilizerTuning tuning_{};
     int32_t fallbackShift_[2] = {0, 0};
     int64_t fallbackShiftNs_ = 0;
     VideoProcessingResources& resources_;

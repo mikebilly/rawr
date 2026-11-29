@@ -76,8 +76,10 @@ class VideoOutput final {
     // driver supports display timing; 0 keeps the queue-time timestamp.
     VkResult present(VkQueue queue, uint32_t frameSlot, uint32_t imageIndex, uint64_t presentTimeNs);
     // Hands an acquired YUV output image back unencoded (stabiliser look-ahead warm-up: the frame is not due yet).
-    // Its encoder buffer returns to the front of the ready queue. False outside YUV mode (no cancel there).
-    bool cancel(uint32_t imageIndex);
+    // Its encoder buffer returns to the front of the ready queue at once (later GPU writes to it are queued behind
+    // this frame's); the image slot itself (descriptor set, internal image) stays reserved until the frame's GPU
+    // work is done. The caller holds the queue lock. False outside YUV mode (no cancel there).
+    bool cancel(VkQueue queue, uint32_t imageIndex);
     // Whether present() stamps frames with the caller's time.
     bool stampsPresentTime() const noexcept;
     // CLOCK_MONOTONIC at start(). Frames captured earlier predate the recording.
@@ -123,6 +125,7 @@ class VideoOutput final {
     std::array<VkFence, kYuvImages> yuvFences_{};
     std::deque<ReadyImage> readyImages_;
     std::deque<uint32_t> pendingImages_;
+    std::deque<uint32_t> cancelledImages_;  // reserved until their fence signals (cancel())
     uint32_t outstandingImages_ = 0;
     uint32_t nextYuvIndex_ = 0;
     mutable std::mutex yuvMutex_;

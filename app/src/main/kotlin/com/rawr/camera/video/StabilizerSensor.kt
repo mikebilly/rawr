@@ -131,14 +131,14 @@ internal class StabilizerSensor(context: Context) : SensorEventListener {
         private const val KEY_LAB_LOOKAHEAD = "stab_lab_lookahead"
         private const val KEY_LAB_OIS_DIAG = "stab_lab_ois_diag"
 
-        /** Look-ahead choices in frames; 0 = off. */
-        val LOOKAHEAD_CHOICES = listOf(0, 8, 15, 20)
+        /** Look-ahead choices in frames; 0 = off. The smoothing window itself is capped at 0.15 s (native). */
+        val LOOKAHEAD_CHOICES = listOf(0, 6, 10, 20)
 
         data class Lab(
             val wideRoll: Boolean = true,
             val oisHybrid: Boolean = false,
             val lookaheadFrames: Int = 0,
-            val oisDiagnostics: Boolean = true
+            val oisDiagnostics: Boolean = com.rawr.camera.BuildConfig.DEBUG
         )
 
         fun lab(context: Context): Lab {
@@ -147,7 +147,7 @@ internal class StabilizerSensor(context: Context) : SensorEventListener {
                 wideRoll = p.getBoolean(KEY_LAB_WIDE_ROLL, true),
                 oisHybrid = p.getBoolean(KEY_LAB_OIS_HYBRID, false),
                 lookaheadFrames = p.getInt(KEY_LAB_LOOKAHEAD, 0).let { if (it in LOOKAHEAD_CHOICES) it else 0 },
-                oisDiagnostics = p.getBoolean(KEY_LAB_OIS_DIAG, true)
+                oisDiagnostics = p.getBoolean(KEY_LAB_OIS_DIAG, com.rawr.camera.BuildConfig.DEBUG)
             )
         }
 
@@ -167,6 +167,7 @@ internal class StabilizerSensor(context: Context) : SensorEventListener {
             runCatching {
                 NativeStabilizer.setTuning(lab.wideRoll, lab.oisHybrid, lab.lookaheadFrames, lab.oisDiagnostics)
             }
+            StabilizerState.setOisHybrid(effectiveLab()?.oisHybrid ?: lab.oisHybrid)
         }
 
         /** The values the stabiliser really uses (an adb debug.rawr.stab_* property overrides the app), or null. */

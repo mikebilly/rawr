@@ -76,6 +76,8 @@ public:
 
     void start();
     bool stop() noexcept;
+    // The user stopped at bootNs (CLOCK_BOOTTIME): audio after it is not recorded, even though stop() comes later.
+    void markStop(int64_t bootNs) noexcept { audioCutoffBootNs_.store(bootNs, std::memory_order_relaxed); }
     [[nodiscard]] ANativeWindow* inputWindow() const noexcept { return inputWindow_; }
     [[nodiscard]] std::string statsJson() const;
 
@@ -115,6 +117,7 @@ private:
     std::unique_ptr<MovMuxer> muxer_;
     std::thread videoThread_;
     std::atomic<bool> audioRunning_{false};
+    std::atomic<int64_t> audioCutoffBootNs_{0};
     std::atomic<bool> stopRequested_{false};
     bool started_ = false;
     mutable std::mutex muxerMutex_;

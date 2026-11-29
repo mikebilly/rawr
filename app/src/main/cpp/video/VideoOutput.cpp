@@ -229,6 +229,12 @@ bool VideoOutput::acquire(uint32_t frameSlot, uint32_t* imageIndex, uint64_t fra
     if (!ready() || frameSlot >= available_.size()) return false;
     if (yuv_) {
         std::unique_lock<std::mutex> lock(yuvMutex_);
+        // Cancelled images become free once the frame that used them has finished on the GPU.
+        while (!cancelledImages_.empty() &&
+               vkGetFenceStatus(context_.device(), yuvFences_[cancelledImages_.front()]) == VK_SUCCESS) {
+            yuvFrames_[cancelledImages_.front()] = {};
+            cancelledImages_.pop_front();
+        }
         const auto findFree = [this] {
             for (uint32_t k = 0; k < kYuvImages; ++k) {
                 const uint32_t candidate = (nextYuvIndex_ + k) % kYuvImages;
@@ -304,13 +310,25 @@ bool VideoOutput::acquire(uint32_t frameSlot, uint32_t* imageIndex, uint64_t fra
     return true;
 }
 bool VideoOutput::stampsPresentTime() const noexcept { return yuv_ || context_.displayTimingEnabled(); }
-bool VideoOutput::cancel(uint32_t imageIndex) {
+bool VideoOutput::cancel(VkQueue queue, uint32_t imageIndex) {
     if (!yuv_) return false;
     std::lock_guard<std::mutex> lock(yuvMutex_);
-    if (imageIndex >= kYuvImages || !yuvFrames_[imageIndex].inUse) return false;
+    if (imageIndex >= kYuvImages || !yuvFrames_[imageIndex].inUse || !yuvFrames_[imageIndex].image) return false;
     // Any GPU write to the buffer is queued before the next frame that acquires it again (same queue, in order).
     readyImages_.push_front({yuvFrames_[imageIndex].image, yuvFrames_[imageIndex].buffer});
-    yuvFrames_[imageIndex] = {};
+    // The index's descriptor set and internal image are still used by the queued frame: keep the index reserved
+    // (inUse, nothing to hand to the encoder) until an empty submit behind that frame signals its fence.
+    yuvFrames_[imageIndex].image = nullptr;
+    yuvFrames_[imageIndex].buffer = nullptr;
+    const VkFence fence = yuvFences_[imageIndex];
+    bool fenced = vkResetFences(context_.device(), 1, &fence) == VK_SUCCESS;
+    if (fenced) {
+        VkSubmitInfo submit{};
+        submit.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
+        fenced = vkQueueSubmit(queue, 1, &submit, fence) == VK_SUCCESS;
+    }
+    if (fenced) cancelledImages_.push_back(imageIndex);
+    else yuvFrames_[imageIndex] = {};  // no fence to wait for: fall back to freeing it now
     yuvCv_.notify_one();
     return true;
 }
@@ -746,6 +764,7 @@ void VideoOutput::stopYuv() noexcept {
     writerClass_ = imageClass_ = hardwareBufferClass_ = nullptr;
     readyImages_.clear();
     pendingImages_.clear();
+    cancelledImages_.clear();
     yuvFrames_.fill(YuvFrame{});
     outstandingImages_ = 0;
     if (device) {

@@ -21,6 +21,11 @@
 #include "video/VideoOutput.h"
 #include "vulkan/VulkanContext.h"
 namespace rawrcam::video {
+bool VideoRecorder::stabilizerWarpPossible() const noexcept {
+    const auto* demosaic = resources_.demosaic_.get();
+    return demosaic && !demosaic->resampled() && (demosaic->sensorScale() == 1u || demosaic->sensorScale() == 2u);
+}
+
 std::optional<VideoFastPath::Warp> VideoRecorder::computeStabilizerWarp(bool fastPathActive) {
     using namespace rawrcam::geometry;
     auto& engine = stabilizerEngine();
@@ -31,6 +36,7 @@ std::optional<VideoFastPath::Warp> VideoRecorder::computeStabilizerWarp(bool fas
         smoothedLambda_ = 1.0f;
         smoothedRoomX_ = smoothedRoomY_ = smoothedRoomRoll_ = 0.0f;
         stabEnvNs_ = 0;
+        lastValidMotion_ = {};
         engine.setRoom(0.0f, 0.0f, 0.0f);
         return std::nullopt;
     }
@@ -56,11 +62,19 @@ std::optional<VideoFastPath::Warp> VideoRecorder::computeStabilizerWarp(bool fas
     geom.warpShaderAvailable = fastPathActive && resources_.fast_ && resources_.fast_->warpAvailable();
     geom.turnShaderAvailable = fastPathActive && resources_.fast_ && resources_.fast_->turnAvailable();
     geom.levelHorizon = engine.levelHorizon();
+    engine.setHorizonRenderable(geom.turnShaderAvailable);
     geom.focalPx = timing.focalPx;
     geom.stabZoom = engine.stabZoom();
-    const auto tuning = stabilizerTuning();
-    geom.wideRoll = tuning.wideRoll;
-    engine.setOisHybrid(tuning.oisHybrid);
+    // Fixed per recording (a switch mid-clip resets or snaps the stabiliser). The hybrid needs the lens to really
+    // stabilise: not on a lens without OIS, or while the camera still reports OIS off.
+    const int64_t recording = output_.startedAtNs();
+    if (recording != tuningRecording_) {
+        tuningRecording_ = recording;
+        tuning_ = stabilizerTuning();
+        tuning_.oisHybrid = tuning_.oisHybrid && stabilizerOisReported().load(std::memory_order_relaxed) != 0;
+    }
+    geom.wideRoll = tuning_.wideRoll;
+    engine.setOisHybrid(tuning_.oisHybrid);
 
     constexpr int32_t kApron = 8;
     const int32_t left = int32_t(geom.cropX) - int32_t(kept.x) - kApron;
@@ -79,7 +93,16 @@ std::optional<VideoFastPath::Warp> VideoRecorder::computeStabilizerWarp(bool fas
         horizonScaleNs_ = query.midTimeNs;
     }
 
-    const auto motion = engine.sampleFrame(query, timing.lookaheadNs);
+    auto motion = engine.sampleFrame(query, timing.lookaheadNs);
+    // No motion for this frame (gyro gap, stalled stream): keep the last correction and fade it out (0.3 s) instead
+    // of snapping to no correction (simulated 186 px -> 41 px on a 1 s gap).
+    bool heldMotion = false;
+    if (motion.valid) {
+        lastValidMotion_ = motion;
+    } else if (lastValidMotion_.valid) {
+        motion = lastValidMotion_;
+        heldMotion = true;
+    }
     if (query.midTimeNs - stabEnvNs_ > 500'000'000 || query.midTimeNs < stabEnvNs_) {
         smoothedLambda_ = 1.0f;
         smoothedRoomX_ = smoothedRoomY_ = smoothedRoomRoll_ = 0.0f;
@@ -88,7 +111,8 @@ std::optional<VideoFastPath::Warp> VideoRecorder::computeStabilizerWarp(bool fas
     const float envDt = std::clamp(float(query.midTimeNs - stabEnvNs_) * 1.0e-9f, 0.0f, 0.1f);
     stabEnvNs_ = query.midTimeNs;
     const float envRecover = 1.0f - std::exp(-envDt / 0.25f);
-    const float targetMaxLambda = std::min(1.0f, smoothedLambda_ + (1.0f - smoothedLambda_) * envRecover);
+    const float targetMaxLambda = heldMotion ? smoothedLambda_ * std::exp(-envDt / 0.3f)
+                                             : std::min(1.0f, smoothedLambda_ + (1.0f - smoothedLambda_) * envRecover);
 
     float roomX = 0.0f, roomY = 0.0f, roomRoll = 0.0f;
     auto plan = solveStabilizerWarp(geom, motion, horizonScale_, roomX, roomY, roomRoll, targetMaxLambda);

@@ -28,4 +28,9 @@ object StabilizerState {
     private val activeFlow = MutableStateFlow(false)
     val active: StateFlow<Boolean> = activeFlow
     internal fun setActive(on: Boolean) { activeFlow.value = on }
+
+    /** Stabilisation lab OIS hybrid (as the stabiliser uses it): lens OIS stays on while stabilising. */
+    private val oisHybridFlow = MutableStateFlow(false)
+    val oisHybrid: StateFlow<Boolean> = oisHybridFlow
+    internal fun setOisHybrid(on: Boolean) { oisHybridFlow.value = on }
 }

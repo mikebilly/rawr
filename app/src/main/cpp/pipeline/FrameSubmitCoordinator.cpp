@@ -176,7 +176,31 @@ void FrameSubmitCoordinator::configure(const FrameSubmitConfiguration& config) {
     framePairer_->clear();
 }
 
+void FrameSubmitCoordinator::releaseLookahead() noexcept {
+    if (lookahead_) {
+        (void)vulkanContext_.waitIdle();
+        lookahead_.reset();
+    }
+    lookaheadRecording_ = -1;
+    lookaheadIdleFrames_ = 0;
+    lookaheadDrainBudgetNs_.store(0, std::memory_order_relaxed);
+}
+
+void FrameSubmitCoordinator::drainLookahead() noexcept {
+    const int64_t windowNs = lookaheadDrainBudgetNs_.load(std::memory_order_relaxed);
+    if (windowNs <= 0 || !videoOutput_ || !videoOutput_->ready()) return;
+    std::unique_lock<std::mutex> lock(lookaheadDrainMutex_);
+    lookaheadDrain_.store(1);
+    const auto budget = std::chrono::nanoseconds(std::min<int64_t>(windowNs + 400'000'000, 2'000'000'000));
+    const bool done = lookaheadDrainCv_.wait_for(lock, budget, [&] { return lookaheadDrain_.load() == 3; });
+    lookaheadDrain_.store(0);
+    lookaheadDrainBudgetNs_.store(0, std::memory_order_relaxed);  // this recording is ending: no second wait
+    lifecyclePort_.postDiagnostic(done ? "STAB_LOOKAHEAD_DRAINED" : "STAB_LOOKAHEAD_DRAIN_TIMEOUT");
+}
+
 void FrameSubmitCoordinator::resetConfiguration() noexcept {
+    // Teardown / background release: the look-ahead ring holds hundreds of MB.
+    releaseLookahead();
     capturePort_.resetMultiframe();
     configured_ = false;
     config_ = {};
@@ -202,6 +226,7 @@ rawrcam::video::VideoLookahead* FrameSubmitCoordinator::lookaheadForRecording() 
         } catch (const std::exception& e) {
             lookahead_.reset();
             lookaheadFailed_ = true;
+            lookaheadDrainBudgetNs_.store(0, std::memory_order_relaxed);
             LOGE("STAB_LOOKAHEAD_FAILED %s", e.what());
             lifecyclePort_.postDiagnostic(std::string("STAB_LOOKAHEAD_FAILED ") + e.what());
             return nullptr;
@@ -218,9 +243,15 @@ rawrcam::video::VideoLookahead* FrameSubmitCoordinator::lookaheadForRecording() 
     lookaheadFailed_ = false;
     lookaheadLastRow0Ns_ = 0;
     lookaheadIntervalNs_ = 0.0;
+    lookaheadIntervalRejects_ = 0;
+    lookaheadDrained_ = false;
+    lookaheadDrainBudgetNs_.store(0, std::memory_order_relaxed);
     const int frames = rawrcam::geometry::stabilizerTuning().lookaheadFrames;
+    // Only when the warp can apply to this recording's geometry: otherwise the ring would cost memory, a late
+    // viewfinder and the clip's last frames for nothing.
     const bool wanted = frames > 0 && rawrcam::geometry::stabilizerEngine().enabled() && videoOutput_ &&
-                        videoOutput_->yuvOutput() && videoOutput_->stampsPresentTime();
+                        videoOutput_->yuvOutput() && videoOutput_->stampsPresentTime() &&
+                        videoOutput_->stabilizerWarpPossible();
     if (!wanted) {
         if (lookahead_) {
             (void)vulkanContext_.waitIdle();  // first frame of a recording: the old ring may still be read
@@ -836,15 +867,11 @@ void FrameSubmitCoordinator::submitSplitVideoAndMonitor(const SubmitParams& para
     // afterwards the frame from N frames ago is rendered and encoded with its own timestamp.
     bool lookaheadWarmup = false;
     bool lookaheadPushed = false;
+    bool lookaheadDrainFinished = false;
     const rawrcam::video::VideoLookahead::Delayed* delayed = nullptr;
     uint64_t presentTimestampNs = static_cast<uint64_t>(encoderTimestampNs(metadata, params.timestampNs));
     try {
         performanceTracker_.markVideoProcessBegin(current, slotIndex, true);
-        videoOutput_->setLensDistortion(metadata.cameraContext ? metadata.cameraContext->profileDistortion
-                                                               : std::nullopt);
-        videoOutput_->setLensMirror(metadata.cameraContext ? metadata.cameraContext->profileMirror : 0u);
-        videoOutput_->setDcpProfile(metadata.cameraContext ? metadata.cameraContext->dcpProfile : nullptr,
-                                    params.colorState->calibrationWeight1);
         markStabilizerFrame(metadata, params.timestampNs, config_.rawWidth);
         const rawrcam::video::VideoDemosaic::Frame* renderFrame = &frame;
         const std::array<float, 9>* renderAp1 = &cameraToAp1;
@@ -852,15 +879,36 @@ void FrameSubmitCoordinator::submitSplitVideoAndMonitor(const SubmitParams& para
         rawrcam::video::VideoDemosaic::Frame delayedFrame{};
         if (auto* ring = lookaheadForRecording()) {
             auto timing = rawrcam::geometry::stabilizerLiveFrame().load();  // this frame's, just stored
-            if (timing.row0MidExposureNs > 0) {
+            // With the engine off nothing was stored for this frame: no motion rather than the previous frame's.
+            if (!rawrcam::geometry::stabilizerEngine().enabled()) timing = {};
+            // Frame interval from the sensor timestamps (start of exposure: unlike the mid-exposure time, an
+            // exposure change does not shift them).
+            if (const auto sensorNs = int64_t(params.timestampNs); sensorNs > 0) {
                 if (lookaheadLastRow0Ns_ > 0) {
-                    const double interval = double(timing.row0MidExposureNs - lookaheadLastRow0Ns_);
-                    if (interval > 3.0e6 && interval < 1.0e8)
-                        lookaheadIntervalNs_ = lookaheadIntervalNs_ > 0.0
-                                                   ? lookaheadIntervalNs_ + (interval - lookaheadIntervalNs_) * 0.02
-                                                   : interval;
+                    const double interval = double(sensorNs - lookaheadLastRow0Ns_);
+                    if (interval > 3.0e6 && interval < 1.0e8) {
+                        if (lookaheadIntervalNs_ <= 0.0 || interval < 0.75 * lookaheadIntervalNs_ ||
+                            lookaheadIntervalRejects_ >= 3) {
+                            // First estimate; the earlier one spanned a dropped frame or the rate went up; or
+                            // three long intervals in a row: the cadence really slowed down.
+                            lookaheadIntervalNs_ = interval;
+                            lookaheadIntervalRejects_ = 0;
+                        } else if (interval < 1.5 * lookaheadIntervalNs_) {
+                            lookaheadIntervalNs_ += (interval - lookaheadIntervalNs_) * 0.05;
+                            lookaheadIntervalRejects_ = 0;
+                        } else {
+                            ++lookaheadIntervalRejects_;  // a gap of 1.5 intervals or more: a dropped frame
+                        }
+                    }
                 }
-                lookaheadLastRow0Ns_ = timing.row0MidExposureNs;
+                lookaheadLastRow0Ns_ = sensorNs;
+            }
+            int drain = lookaheadDrain_.load();
+            if (drain == 1) {
+                // Stop requested: this live frame is the last one the clip gets.
+                lookaheadDrainLastPts_ = presentTimestampNs;
+                lookaheadDrain_.store(2);
+                drain = 2;
             }
             rawrcam::video::VideoLookahead::Delayed meta{};
             meta.cameraToAp1 = cameraToAp1;
@@ -874,6 +922,12 @@ void FrameSubmitCoordinator::submitSplitVideoAndMonitor(const SubmitParams& para
             meta.sensorToSrgb = params.sensorToSrgb;
             const auto* due = ring->push(current, frame, std::move(meta));
             lookaheadPushed = true;
+            if (due && (lookaheadDrained_ || (drain == 2 && due->encoderTimestampNs > lookaheadDrainLastPts_))) {
+                // Past the stop point: rendered for the viewfinder only.
+                if (!lookaheadDrained_) lookaheadDrainFinished = true;
+                lookaheadDrained_ = true;
+                due = nullptr;
+            }
             delayed = due;
             if (!due) {
                 lookaheadWarmup = true;
@@ -890,15 +944,29 @@ void FrameSubmitCoordinator::submitSplitVideoAndMonitor(const SubmitParams& para
                 const double interval = lookaheadIntervalNs_ > 0.0 ? lookaheadIntervalNs_ : 16666667.0;
                 delayedTiming.lookaheadNs = int64_t(interval * double(ring->frames()));
                 rawrcam::geometry::stabilizerLiveFrame().store(delayedTiming);
+                if (drain == 2 && due->encoderTimestampNs == lookaheadDrainLastPts_) {
+                    lookaheadDrained_ = true;
+                    lookaheadDrainFinished = true;
+                }
             }
+            const double interval = lookaheadIntervalNs_ > 0.0 ? lookaheadIntervalNs_ : 16666667.0;
+            lookaheadDrainBudgetNs_.store(int64_t(interval * double(ring->frames() + 2u)), std::memory_order_relaxed);
         }
+        // Lens profile, mirror and DCP describe the frame actually rendered (the delayed one with look-ahead).
+        const auto& renderMeta = delayed && delayed->metadata ? *delayed->metadata : metadata;
+        videoOutput_->setLensDistortion(renderMeta.cameraContext ? renderMeta.cameraContext->profileDistortion
+                                                                 : std::nullopt);
+        videoOutput_->setLensMirror(renderMeta.cameraContext ? renderMeta.cameraContext->profileMirror : 0u);
+        videoOutput_->setDcpProfile(renderMeta.cameraContext ? renderMeta.cameraContext->dcpProfile : nullptr,
+                                    delayed && delayed->colorState ? delayed->colorState->calibrationWeight1
+                                                                   : params.colorState->calibrationWeight1);
         std::function<void(VkCommandBuffer, VkImageView, uint32_t, uint32_t)> sceneMeter;
         if (diagnosticsPort_.sceneKeyMeteringEnabled()) {
             const auto outExtent = videoOutput_->extent();
             sceneMeter = [&](VkCommandBuffer cmd, VkImageView view, uint32_t width, uint32_t height) {
                 // Spot, focus, and WB sample are on the full frame; the video image is its record crop
                 // (computed against the full video output extent, even when `view` is the half-res meter target).
-                const auto* cc = metadata.cameraContext.get();
+                const auto* cc = renderMeta.cameraContext.get();
                 const auto kept = cc ? rawrcam::video::contextKeptArea(config_.rawWidth, config_.rawHeight, *cc,
                                                                         videoHighFps_.load(std::memory_order_relaxed))
                                      : rawrcam::video::VideoKeptArea{};
@@ -948,6 +1016,10 @@ void FrameSubmitCoordinator::submitSplitVideoAndMonitor(const SubmitParams& para
     } catch (...) {
         // The ring copy is in the first part: if no part was queued it never ran.
         if (lookaheadPushed && partsSubmitted == 0 && lookahead_) lookahead_->rollback();
+        {
+            std::lock_guard<std::mutex> queueLock(queueSubmitMutex_);
+            (void)videoOutput_->cancel(vulkanContext_.queue(), *acquired.videoIndex);
+        }
         // Earlier parts are already queued: retire the slot fence behind them
         // so the slot is not reused while they run.
         // The camera image stays leased to the slot until then.
@@ -970,12 +1042,22 @@ void FrameSubmitCoordinator::submitSplitVideoAndMonitor(const SubmitParams& para
     performanceTracker_.recordSubmitted();
 
     VkResult videoPresent = VK_SUCCESS;
-    if (lookaheadWarmup) {
-        (void)videoOutput_->cancel(*acquired.videoIndex);  // not encoded: the ring is still filling
-    } else {
+    {
         std::lock_guard<std::mutex> queueLock(queueSubmitMutex_);
-        videoPresent = videoOutput_->present(vulkanContext_.queue(), slotIndex, *acquired.videoIndex,
-                                             presentTimestampNs);
+        if (lookaheadWarmup) {
+            // Not encoded: the ring is still filling, or the frame is past a stop point.
+            (void)videoOutput_->cancel(vulkanContext_.queue(), *acquired.videoIndex);
+        } else {
+            videoPresent = videoOutput_->present(vulkanContext_.queue(), slotIndex, *acquired.videoIndex,
+                                                 presentTimestampNs);
+        }
+    }
+    if (lookaheadDrainFinished) {
+        {
+            std::lock_guard<std::mutex> lock(lookaheadDrainMutex_);
+            if (lookaheadDrain_.load() == 2) lookaheadDrain_.store(3);
+        }
+        lookaheadDrainCv_.notify_all();
     }
     if (lookaheadWarmup) {
     } else if (videoPresent == VK_SUCCESS || videoPresent == VK_SUBOPTIMAL_KHR)
@@ -1388,9 +1470,7 @@ bool FrameSubmitCoordinator::submitAhb(uint64_t timestampNs, rawrcam::imaging::R
     // Stabiliser look-ahead ring (hundreds of MB): free it once frames flow without a recording for long enough that
     // every frame slot has been reused, i.e. the GPU has finished the last recorded frame that read it.
     if (lookahead_ && !videoReady && ++lookaheadIdleFrames_ > 4 * rawrcam::imaging::kRealtimeFramesInFlight + 8) {
-        lookahead_.reset();
-        lookaheadRecording_ = -1;
-        lookaheadIdleFrames_ = 0;
+        releaseLookahead();  // waits for the GPU: the count alone does not prove the last reader finished
     }
 
     if (metadata.cameraContext && metadata.cameraContext->guardStillExposure && !metadata.optimizedStillRequestId) {
@@ -1453,6 +1533,12 @@ bool FrameSubmitCoordinator::submitAhb(uint64_t timestampNs, rawrcam::imaging::R
                                      acquired->raw->view != VK_NULL_HANDLE)) {
             submitSplitVideoAndMonitor(params, *acquired, queueSubmitted);
             return true;
+        }
+        if (acquired->videoIndex && lookahead_ && !lookaheadFailed_ && videoOutput_ &&
+            lookaheadRecording_ == videoOutput_->startedAtNs()) {
+            // A live frame between delayed ones would put its timestamp out of order: skip it in the clip.
+            std::lock_guard<std::mutex> queueLock(queueSubmitMutex_);
+            if (videoOutput_->cancel(vulkanContext_.queue(), *acquired->videoIndex)) acquired->videoIndex.reset();
         }
         const auto recorded = recordSubmitCommands(params, *acquired);
         submitAndPresent(params, *acquired, recorded, queueSubmitted);

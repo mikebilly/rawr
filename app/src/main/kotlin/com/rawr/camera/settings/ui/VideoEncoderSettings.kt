@@ -265,7 +265,7 @@ private fun StabilisationLabGroup() {
     SettingsGroup(
         title = "Stabilisation lab",
         description = "Test build only. Experimental parts of the gyro stabilisation, for comparing clips. " +
-            "Changes apply from the next recording." +
+            "Each recording keeps the values it started with." +
             if (used != null && used != lab) " Some values are overridden by adb (debug.rawr.stab_* properties): " +
                 "the stabiliser uses ${labSummary(used)}." else ""
     ) {
@@ -280,9 +280,10 @@ private fun StabilisationLabGroup() {
         SettingsRow(
             "Look-ahead",
             value = if (lab.lookaheadFrames == 0) "Off" else "${lab.lookaheadFrames} frames",
-            supportingText = "Smooths each frame with the motion that follows it, like stock cameras do. While " +
-                "recording, the viewfinder runs that many frames late and the last frames of each clip are not " +
-                "saved. Holds the frames in memory (about 25 MB each at 4K). 15 is the suggested value."
+            supportingText = "Smooths each frame with the motion of the next 0.15 s, like stock cameras do: pans " +
+                "start and stop more gently. While recording, the picture (viewfinder too) runs that many frames " +
+                "behind; when you stop, the frames still held are finished, so the clip keeps its end. Each held " +
+                "frame takes about 25 MB at 4K. 10 covers the window at 60 fps; 20 is for 120 fps."
         )
         CompactChoiceRow(
             com.rawr.camera.video.StabilizerSensor.LOOKAHEAD_CHOICES,

@@ -50,10 +50,16 @@ internal class CaptureSettingsSync(
         syncSetting({ it.controlSurfaceStyle }) { controller.dispatch(SetControlSurfaceStyle(it)) }
         syncSetting({ it.lensBarGrouping }) { controller.dispatch(com.rawr.camera.architecture.SetLensBarGrouping(it)) }
         syncSetting({ it.lensBarSize }) { controller.dispatch(com.rawr.camera.architecture.SetLensBarSize(it)) }
-        // OIS follows its setting, except while the gyro stabilisation runs (video/NativeStabilizer.kt: StabilizerState).
+        // OIS follows its setting, except while the gyro stabilisation runs (video/NativeStabilizer.kt: StabilizerState):
+        // then it is off, or on with the Stabilisation lab OIS hybrid (the lens takes the fast shake). Every change
+        // reaches the camera here, so the repeating request never keeps a stale OIS mode.
         syncStream(
-            combine(values.map { it.oisEnabledPreference }, com.rawr.camera.video.StabilizerState.active) { ois, stab ->
-                ois && !stab
+            combine(
+                values.map { it.oisEnabledPreference },
+                com.rawr.camera.video.StabilizerState.active,
+                com.rawr.camera.video.StabilizerState.oisHybrid
+            ) { ois, stab, hybrid ->
+                if (stab) hybrid else ois
             }.distinctUntilChanged()
         ) { previewCoordinator.setOisEnabled(it) }
         syncSetting({ it.lensProfiles }) { previewCoordinator.setLensProfiles(it) }

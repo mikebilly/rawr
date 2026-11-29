@@ -47,6 +47,9 @@ extern "C" JNIEXPORT void JNICALL Java_com_rawr_camera_video_NativeStabilizer_se
     tuning.lookaheadFrames = int(lookaheadFrames);
     tuning.oisDiagnostics = oisDiagnostics == JNI_TRUE;
     rawrcam::geometry::setAppStabilizerTuning(tuning);
+    // The engine follows the hybrid setting outside recordings too, so a recording that keeps it does not start
+    // with a reset (switching the mode clears the stabiliser's history).
+    rawrcam::geometry::stabilizerEngine().setOisHybrid(rawrcam::geometry::stabilizerTuning().oisHybrid);
 }
 
 // What the stabiliser actually uses (app values with any adb property on top): {wideRoll, oisHybrid, lookahead, diag}.

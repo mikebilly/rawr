@@ -305,6 +305,9 @@ class NativeVideoRecorder(private val context: Context, private val preview: Raw
         if (active == 0L) return
         var failure: Throwable? = null
         try {
+            // Audio ends at the stop press; detaching the surface may first finish the stabiliser look-ahead's
+            // buffered frames (native drains them), which takes a few hundred ms.
+            runCatching { engine.nativeMarkStop(active) }
             val detached = preview.setVideoSurface(null)
             // nativeStop frees the recorder whatever happens next: never hand this handle out again.
             handle = 0L

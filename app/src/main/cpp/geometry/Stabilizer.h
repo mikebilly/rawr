@@ -284,6 +284,13 @@ class StabilizerEngine {
         return levelHorizon_;
     }
 
+    // Whether the renderer can turn the frame (the levelling path). Without it the recorder applies the smoothed
+    // roll instead of the gravity level, so the smoother must keep limiting roll as if levelling were off.
+    void setHorizonRenderable(bool renderable) noexcept {
+        std::lock_guard<std::mutex> lock(mutex_);
+        horizonRenderable_ = renderable;
+    }
+
     void setCameraAxes(int32_t sensorOrientationDegrees, int32_t lensFacing) noexcept {
         std::lock_guard<std::mutex> lock(mutex_);
         if (sensorOrientation_ != sensorOrientationDegrees || lensFacing_ != lensFacing) {
@@ -339,6 +346,9 @@ class StabilizerEngine {
     // Feeds raw Android TYPE_GYROSCOPE sample (rad/s) in device coordinates.
     void pushGyro(int64_t timeNs, float gx, float gy, float gz) noexcept {
         if (!std::isfinite(gx) || !std::isfinite(gy) || !std::isfinite(gz)) return;
+        // Beyond any phone gyroscope's range (~35 rad/s): a corrupt sample, which would wreck the attitude.
+        constexpr float kMaxRate = 40.0f;
+        if (std::fabs(gx) > kMaxRate || std::fabs(gy) > kMaxRate || std::fabs(gz) > kMaxRate) return;
         std::lock_guard<std::mutex> lock(mutex_);
         if (!enabled_) return;
         if (lastGyroNs_ != 0 && timeNs <= lastGyroNs_) return;
@@ -411,11 +421,22 @@ class StabilizerEngine {
             // On a whip pan the averaged path can lead the camera past the crop margin; solveStabilizerWarp then
             // scales the correction down (dampingLambda, recovering smoothly in the recorder). Simulated over 12
             // scenarios that beat bending the path back inside (a soft limiter) and blending to the causal path.
-            const int64_t windowNs = std::min(lookaheadNs, availLeadNs);
+            //
+            // The window is fixed (capped at kLookaheadWindowCapNs) rather than shrunk to the gyro data that has
+            // arrived: a window that followed late or batched gyro delivery moved the virtual camera by pan speed
+            // x the change (simulated 64 px after a 100 ms stall, 4 px with the fixed window). Past the newest
+            // sample the smoothed path is extrapolated briefly (smoothAtLocked). The cap keeps the averaged path
+            // inside the crop margin at low frame rates, where N frames span a long time.
+            const int64_t windowNs = std::min(lookaheadNs, kLookaheadWindowCapNs);
             qVirtual = averageSmoothLocked(query.midTimeNs, windowNs);
         } else {
             constexpr int64_t kFixedLookAheadNs = 14'000'000;
-            const int64_t lookNs = std::min(availLeadNs, kFixedLookAheadNs);
+            // The look time follows a floor of the available lead (drops at once, rises ~1.5% per frame): a look
+            // time that followed per-frame lead jitter turned it straight into pan jitter.
+            const double lead = double(availLeadNs);
+            leadFloorNs_ = (leadFloorNs_ < 0.0 || lead < leadFloorNs_) ? lead
+                                                                        : leadFloorNs_ + (lead - leadFloorNs_) * 0.015;
+            const int64_t lookNs = std::min(int64_t(leadFloorNs_), kFixedLookAheadNs);
             StabilizerSample lookSample{};
             if (lookNs > 0 && atLocked(query.midTimeNs + lookNs, lookSample))
                 qVirtual = Quat::slerp(midSample.qSmooth, lookSample.qSmooth, 0.70f);
@@ -524,7 +545,7 @@ class StabilizerEngine {
         };
         softAndClamp(shake.x, pullVec.x, limPitch);
         softAndClamp(shake.y, pullVec.y, limYaw);
-        if (!levelHorizon_) {
+        if (!(levelHorizon_ && horizonRenderable_)) {
             softAndClamp(shake.z, pullVec.z, limRoll);
         }
         if (pulled) {
@@ -539,6 +560,7 @@ class StabilizerEngine {
 
     void resetLocked() noexcept {
         count_ = 0;
+        leadFloorNs_ = -1.0;
         head_ = 0;
         lastGyroNs_ = 0;
         lastGravityNs_ = 0;
@@ -564,9 +586,10 @@ class StabilizerEngine {
         const Quat ref = first.qSmooth.normalized();
         float w = 0.0f, x = 0.0f, y = 0.0f, z = 0.0f;
         for (int i = 0; i < kTaps; ++i) {
-            StabilizerSample s{};
             const int64_t ti = t + windowNs * i / (kTaps - 1);
-            Quat q = atLocked(ti, s) ? s.qSmooth.normalized() : ref;
+            Quat q = ref;
+            if (!smoothAtLocked(ti, q)) q = ref;
+            q = q.normalized();
             if (q.w * ref.w + q.x * ref.x + q.y * ref.y + q.z * ref.z < 0.0f) q = {-q.w, -q.x, -q.y, -q.z};
             w += q.w;
             x += q.x;
@@ -574,6 +597,26 @@ class StabilizerEngine {
             z += q.z;
         }
         return Quat{w, x, y, z}.normalized();
+    }
+
+    // qSmooth at time t; past the newest sample it continues at the last 20 ms's rate for up to
+    // kLookaheadExtrapolateNs, then holds (late gyro data must not shrink the look-ahead window).
+    [[nodiscard]] bool smoothAtLocked(int64_t t, Quat& out) const noexcept {
+        StabilizerSample s{};
+        if (!atLocked(t, s)) return false;
+        out = s.qSmooth;
+        if (count_ < 2) return true;
+        const auto& last = getLocked(count_ - 1);
+        if (t <= last.timeNs) return true;
+        constexpr int64_t kRateSpanNs = 20'000'000;
+        StabilizerSample prev{};
+        if (!atLocked(last.timeNs - kRateSpanNs, prev) || prev.timeNs >= last.timeNs) return true;
+        const float span = float(double(last.timeNs - prev.timeNs) * 1.0e-9);
+        if (!(span > 0.0f)) return true;
+        const Vec3 rate = (prev.qSmooth.conj() * last.qSmooth).logMap() * (1.0f / span);
+        const float ahead = float(double(std::min<int64_t>(t - last.timeNs, kLookaheadExtrapolateNs)) * 1.0e-9);
+        out = (last.qSmooth * Quat::expMap(rate * ahead)).normalized();
+        return true;
     }
 
     void pushSampleLocked(const StabilizerSample& s) noexcept {
@@ -621,11 +664,17 @@ class StabilizerEngine {
         return true;
     }
 
+    // Look-ahead averaging window cap (simulated best of 150/200/250 ms over 55 adversarial scenarios) and how far
+    // the smoothed path is extrapolated past the newest gyro sample.
+    static constexpr int64_t kLookaheadWindowCapNs = 150'000'000;
+    static constexpr int64_t kLookaheadExtrapolateNs = 40'000'000;
     mutable std::mutex mutex_;
+    mutable double leadFloorNs_ = -1.0;  // causal look time floor (sampleFrame, under mutex_)
     bool enabled_ = false;
     float baseTauSec_ = 1.0f;
     float stabZoom_ = 1.0f;
     bool levelHorizon_ = false;
+    bool horizonRenderable_ = true;
     int32_t sensorOrientation_ = 90;
     int32_t lensFacing_ = 1;  // Back camera default
     float roomX_ = 0.0f, roomY_ = 0.0f, roomRoll_ = 0.0f;
@@ -836,7 +885,7 @@ struct StabilizerGeometryInput {
         return true;
     };
 
-    const float startLambda = std::clamp(maxLambda, 0.0f, 1.0f);
+    const float startLambda = std::isfinite(maxLambda) ? std::clamp(maxLambda, 0.0f, 1.0f) : 1.0f;
     float lambda = startLambda;
     float maxTileExc = 0.0f;
     if (!slicesFit(startLambda, maxTileExc)) {

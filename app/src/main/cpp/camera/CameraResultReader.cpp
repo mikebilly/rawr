@@ -3,10 +3,13 @@
 #include <android/log.h>
 #include <camera/NdkCameraMetadataTags.h>
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <cstdio>
+#include <mutex>
 #include <string>
+#include <vector>
 
 #include "camera/Camera2PriorityCompat.h"
 #include "geometry/Stabilizer.h"
@@ -62,7 +65,6 @@ void formatEntry(std::string& out, const ACameraMetadata_const_entry& e) {
 void logVendorOisDiagnostics(const ACameraMetadata* result) {
     if (!result || !rawrcam::geometry::stabilizerTuning().oisDiagnostics) return;
     static std::atomic<int64_t> lastMs{0};
-    static std::atomic<int32_t> lastVendorCount{-1};
     const int64_t nowMs = std::chrono::duration_cast<std::chrono::milliseconds>(
                               std::chrono::steady_clock::now().time_since_epoch())
                               .count();
@@ -74,14 +76,27 @@ void logVendorOisDiagnostics(const ACameraMetadata* result) {
     if (ACameraMetadata_getAllTags(result, &tagCount, &tags) == ACAMERA_OK && tags) {
         std::string vendor;
         int32_t vendorCount = 0;
+        uint64_t hash = 1469598103934665603ull;  // FNV-1a over the vendor tag ids
         for (int32_t i = 0; i < tagCount; ++i) {
             if (tags[i] < 0x80000000u) continue;
             ++vendorCount;
+            hash = (hash ^ tags[i]) * 1099511628211ull;
             char buf[16];
             std::snprintf(buf, sizeof(buf), "%s%08x", vendor.empty() ? "" : ",", tags[i]);
             vendor += buf;
         }
-        if (vendorCount != lastVendorCount.exchange(vendorCount)) {
+        // Logged once per distinct list (preview and still results carry different ones: no ping-pong).
+        static std::mutex seenMutex;
+        static std::vector<uint64_t> seen;
+        bool fresh = false;
+        {
+            std::lock_guard<std::mutex> lock(seenMutex);
+            if (std::find(seen.begin(), seen.end(), hash) == seen.end() && seen.size() < 16) {
+                seen.push_back(hash);
+                fresh = true;
+            }
+        }
+        if (fresh) {
             // Long lists are split so logcat does not truncate them.
             for (size_t at = 0; at < vendor.size(); at += 900)
                 __android_log_print(ANDROID_LOG_INFO, "RawrOisDiag", "VENDOR_TAGS total=%d vendor=%d part=%zu %s",
@@ -136,6 +151,8 @@ CameraControlResult readCameraControlResult(const ACameraMetadata* result,
                                             const CameraControlCapabilities& capabilities,
                                             const metadata::SensorGeometry& geometry) {
     CameraControlResult observation;
+    if (const auto e = entry(result, ACAMERA_LENS_OPTICAL_STABILIZATION_MODE); e && e->data.u8 && e->count >= 1)
+        rawrcam::geometry::stabilizerOisReported().store(e->data.u8[0] != 0 ? 1 : 0, std::memory_order_relaxed);
     logVendorOisDiagnostics(result);
     if (const auto e = entry(result, ACAMERA_CONTROL_AF_MODE); e && e->data.u8 && e->count >= 1)
         observation.afMode = e->data.u8[0];

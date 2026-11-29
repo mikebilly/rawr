@@ -133,8 +133,9 @@ class VideoSession final {
     VkSemaphore available(uint32_t frameSlot) const { return output_.available(frameSlot); }
     VkSemaphore rendered(uint32_t frameSlot) const { return output_.rendered(frameSlot); }
     VkResult present(VkQueue queue, uint32_t frameSlot, uint32_t imageIndex, uint64_t presentTimeNs);
-    bool cancel(uint32_t imageIndex) { return output_.cancel(imageIndex); }
+    bool cancel(VkQueue queue, uint32_t imageIndex) { return output_.cancel(queue, imageIndex); }
     bool yuvOutput() const noexcept { return output_.yuv(); }
+    bool stabilizerWarpPossible() const noexcept { return recorder_.stabilizerWarpPossible(); }
     bool stampsPresentTime() const noexcept { return output_.stampsPresentTime(); }
     int64_t startedAtNs() const noexcept { return output_.startedAtNs(); }
     // Average GPU ms per recording stage since start(), as a JSON object.

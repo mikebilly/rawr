@@ -28,4 +28,6 @@ internal class NativeAvEngine {
     external fun nativeSurface(handle: Long): Surface
     external fun nativeStats(handle: Long): String
     external fun nativeStop(handle: Long): String
+    /** The user stopped now: audio after this instant is dropped (the video may still be finishing). */
+    external fun nativeMarkStop(handle: Long)
 }

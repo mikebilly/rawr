@@ -12,8 +12,8 @@
 
 // Runtime switches for the gyro stabiliser, so each part can be A/B tested on the phone without a reinstall.
 // The app sets them from Settings > Video encoder > Stabilisation lab (setAppStabilizerTuning, via JNI); a
-// debug.rawr.stab_* system property, when set (adb shell setprop), overrides the app's value. They take
-// effect from the next recording. Properties are re-read at most once per second.
+// debug.rawr.stab_* system property, when set (adb shell setprop), overrides the app's value. Properties are
+// re-read at most once per second.
 //
 //   debug.rawr.stab_roll        1 (default) wide roll budget; 0 = the old ~1.1 deg roll cap
 //   debug.rawr.stab_ois_hybrid  0 (default) OIS off while stabilising; 1 = keep OIS on and let the
@@ -22,14 +22,18 @@
 //   debug.rawr.stab_lookahead   0 (default) causal smoothing; N = delay the recording by N frames
 //                                (clamped 4..20; 15 simulated best at 60 fps) and smooth with that much
 //                                future gyro data. Holds N + 1 RAW frames (~25 MB each at 4K)
-//   debug.rawr.stab_ois_diag    1 (default) log Xiaomi OIS vendor tags found in capture results
+//   debug.rawr.stab_ois_diag    1 in debug builds (the app sets it), 0 otherwise: log Xiaomi OIS vendor tags
+//                                found in capture results
+//
+// Look-ahead, wide roll and the OIS hybrid are fixed for a whole recording (read when it starts): switching
+// them mid-clip would reset or snap the stabiliser. The OIS diagnostic applies at once.
 namespace rawrcam::geometry {
 
 struct StabilizerTuning {
     bool wideRoll = true;
     bool oisHybrid = false;
     int lookaheadFrames = 0;
-    bool oisDiagnostics = true;
+    bool oisDiagnostics = false;
 };
 
 [[nodiscard]] inline int clampLookaheadFrames(int frames) noexcept {
@@ -61,6 +65,13 @@ inline int readIntProperty(const char* name, int fallback) noexcept {
 }
 }  // namespace detail
 #endif
+
+// Whether the camera reports lens OIS on (LENS_OPTICAL_STABILIZATION_MODE of the latest result): -1 unknown.
+// The OIS hybrid only splits the work with the lens when the lens really stabilises.
+inline std::atomic<int>& stabilizerOisReported() noexcept {
+    static std::atomic<int> reported{-1};
+    return reported;
+}
 
 // The app's choice (Settings). Applied at once: the next stabilizerTuning() call re-reads.
 inline void setAppStabilizerTuning(StabilizerTuning tuning) noexcept {

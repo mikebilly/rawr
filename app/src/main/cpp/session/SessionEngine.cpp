@@ -272,6 +272,9 @@ bool SessionEngine::setVideoSurface(JNIEnv* env, jobject surfaceObj, uint32_t wi
                                     uint32_t bitDepth) {
     // Reuse a prewarm that is still building instead of building a second copy.
     if (surfaceObj) waitForVideoPrewarmIdle();
+    // Stabiliser look-ahead: the last frames of the clip are still in the ring. Let them reach the encoder before
+    // it stops (outside mu_: the frame thread keeps submitting meanwhile).
+    if (!surfaceObj) realtime_.coordinator().drainLookahead();
     std::lock_guard<std::mutex> lock(mu_);
     const auto restoreFilm = [this] { look_.suppressForVideo(false); };
     try {

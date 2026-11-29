@@ -361,11 +361,16 @@ void testLookaheadAnticipatesAndReducesPanLag() {
         assert(m.valid && m.midShake.finite());
         return m.midShake.y;
     };
-    constexpr int64_t kWindow = 250'000'000LL;  // 15 frames at 60 fps
-    // 60 ms before the pan: the causal path cannot know; the look-ahead path is already easing into it.
-    const int64_t before = panStart - 60'000'000LL;
-    assert(std::fabs(query(before, 0)) < 1.0e-4f);
-    assert(std::fabs(query(before, kWindow)) > 2.0e-4f);
+    constexpr int64_t kWindow = 250'000'000LL;  // 15 frames at 60 fps (the engine caps the window at 150 ms)
+    // 30 ms before the pan: the causal path cannot know; the look-ahead path is already easing into it.
+    const int64_t before = panStart - 30'000'000LL;
+    const float causalBefore = std::fabs(query(before, 0));
+    const float aheadBefore = std::fabs(query(before, kWindow));
+    std::printf("lookahead before-pan: causal=%g ahead=%g\n", double(causalBefore), double(aheadBefore));
+    assert(causalBefore < 1.0e-5f);
+    assert(aheadBefore > 10.0f * std::max(causalBefore, 1.0e-6f));
+    // The cap: asking for a longer window than 150 ms changes nothing.
+    assert(std::fabs(query(before, kWindow) - query(before, 150'000'000LL)) < 1.0e-7f);
     // 0.6 s into the pan: the look-ahead path trails the camera less (smaller correction = less lag).
     const int64_t during = panStart + 600'000'000LL;
     const float causalLag = std::fabs(query(during, 0));
@@ -392,7 +397,7 @@ void testTuningClamp() {
     assert(stabilizerTuning().wideRoll && stabilizerTuning().lookaheadFrames == 0);
     // Host build: no system properties, the defaults apply.
     const auto tuning = stabilizerTuning();
-    assert(tuning.wideRoll && !tuning.oisHybrid && tuning.lookaheadFrames == 0 && tuning.oisDiagnostics);
+    assert(tuning.wideRoll && !tuning.oisHybrid && tuning.lookaheadFrames == 0 && !tuning.oisDiagnostics);
 }
 
 }  // namespace

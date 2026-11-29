@@ -2,6 +2,7 @@
 #include <jni.h>
 #include <fcntl.h>
 #include <sys/system_properties.h>
+#include <time.h>
 #include <unistd.h>
 
 #include <atomic>
@@ -146,6 +147,15 @@ extern "C" JNIEXPORT jstring JNICALL Java_com_rawr_camera_video_NativeAvEngine_n
     }
     const std::string stats = instance->statsJson();
     return env->NewStringUTF(stats.c_str());
+}
+
+extern "C" JNIEXPORT void JNICALL Java_com_rawr_camera_video_NativeAvEngine_nativeMarkStop(JNIEnv*, jobject,
+                                                                                         jlong handle) {
+    if (NativeAvRecorder* instance = recorder(handle)) {
+        timespec now{};
+        clock_gettime(CLOCK_BOOTTIME, &now);
+        instance->markStop(int64_t(now.tv_sec) * 1'000'000'000LL + now.tv_nsec);
+    }
 }
 
 extern "C" JNIEXPORT jstring JNICALL Java_com_rawr_camera_video_NativeAvEngine_nativeStop(JNIEnv* env, jobject,
