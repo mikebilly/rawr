@@ -27,6 +27,9 @@ std::optional<VideoFastPath::Warp> VideoRecorder::computeStabilizerWarp(bool fas
     const auto timing = stabilizerLiveFrame().load();
     if (!engine.enabled() || !(timing.focalPx > 0.0f) || demosaic.resampled() ||
         (demosaic.sensorScale() != 1u && demosaic.sensorScale() != 2u)) {
+        smoothedLambda_ = 1.0f;
+        smoothedRoomX_ = smoothedRoomY_ = smoothedRoomRoll_ = 0.0f;
+        stabEnvNs_ = 0;
         engine.setRoom(0.0f, 0.0f, 0.0f);
         return std::nullopt;
     }
@@ -73,9 +76,31 @@ std::optional<VideoFastPath::Warp> VideoRecorder::computeStabilizerWarp(bool fas
     }
 
     const auto motion = engine.sampleFrame(query);
+    if (query.midTimeNs - stabEnvNs_ > 500'000'000 || query.midTimeNs < stabEnvNs_) {
+        smoothedLambda_ = 1.0f;
+        smoothedRoomX_ = smoothedRoomY_ = smoothedRoomRoll_ = 0.0f;
+        stabEnvNs_ = query.midTimeNs;
+    }
+    const float envDt = std::clamp(float(query.midTimeNs - stabEnvNs_) * 1.0e-9f, 0.0f, 0.1f);
+    stabEnvNs_ = query.midTimeNs;
+    const float envRecover = 1.0f - std::exp(-envDt / 0.25f);
+    const float targetMaxLambda = std::min(1.0f, smoothedLambda_ + (1.0f - smoothedLambda_) * envRecover);
+
     float roomX = 0.0f, roomY = 0.0f, roomRoll = 0.0f;
-    auto plan = solveStabilizerWarp(geom, motion, horizonScale_, roomX, roomY, roomRoll);
-    engine.setRoom(roomX, roomY, roomRoll);
+    auto plan = solveStabilizerWarp(geom, motion, horizonScale_, roomX, roomY, roomRoll, targetMaxLambda);
+    smoothedLambda_ = plan.dampingLambda;
+
+    // Asymmetric room envelope (instant shrink, 0.25 s expand) so roll changes never pulse the soft-pull limit.
+    smoothedRoomX_ = (smoothedRoomX_ <= 0.0f || roomX < smoothedRoomX_)
+                         ? roomX
+                         : smoothedRoomX_ + (roomX - smoothedRoomX_) * envRecover;
+    smoothedRoomY_ = (smoothedRoomY_ <= 0.0f || roomY < smoothedRoomY_)
+                         ? roomY
+                         : smoothedRoomY_ + (roomY - smoothedRoomY_) * envRecover;
+    smoothedRoomRoll_ = (smoothedRoomRoll_ <= 0.0f || roomRoll < smoothedRoomRoll_)
+                            ? roomRoll
+                            : smoothedRoomRoll_ + (roomRoll - smoothedRoomRoll_) * envRecover;
+    engine.setRoom(smoothedRoomX_, smoothedRoomY_, smoothedRoomRoll_);
     if (!plan.active) return std::nullopt;
 
     if (!plan.subpixel) {
@@ -98,13 +123,13 @@ std::optional<VideoFastPath::Warp> VideoRecorder::computeStabilizerWarp(bool fas
     if (motion.valid) {
         __android_log_print(ANDROID_LOG_INFO, "RawrStab",
                             "STAB t=%lld want=%.2f,%.2f subpx=%d even=%d,%d room=%.0f,%.0f raw=%.2f,%.2f,%.3f "
-                            "focal=%.1f roll=%.3f,%.3f zoom=%.3f maxRoll=%.2f damp=%.3f",
+                            "focal=%.1f roll=%.3f,%.3f zoom=%.3f maxRoll=%.2f damp=%.3f lead=%.1f",
                             static_cast<long long>(query.midTimeNs), -motion.midShake.y * geom.focalPx,
                             motion.midShake.x * geom.focalPx, plan.subpixel ? 1 : 0, plan.evenShiftX, plan.evenShiftY,
                             marginX, marginY, -motion.rawIntegrated.y * geom.focalPx,
                             motion.rawIntegrated.x * geom.focalPx, motion.rawIntegrated.z * 57.29578f, geom.focalPx,
                             -motion.midShake.z * 57.29578f, plan.appliedRollRad * 57.29578f, 1.0f / plan.scale,
-                            plan.maxRollRad * 57.29578f, plan.dampingLambda);
+                            plan.maxRollRad * 57.29578f, plan.dampingLambda, motion.bufferedLeadMs);
     }
     return plan;
 }

@@ -184,6 +184,7 @@ struct StabilizerFrameMotion {
     std::array<Quat, kStabilizerSlices> sliceQuats{};  // q_row[k] from top (k=0) to bottom (k=4) of crop
     Vec3 midShake{};                                   // Mid-frame rotation vector (pitch, yaw, roll)
     Vec3 rawIntegrated{};
+    float bufferedLeadMs = 0.0f;                       // Gyro lead (ms) already buffered ahead of midTimeNs
 };
 
 struct StabilizerWarpPlan {
@@ -425,7 +426,8 @@ class StabilizerEngine {
     }
 
     // Evaluates 5 vertical rolling-shutter slice rotations for one video frame.
-    // Uses a deterministic 12 ms look-ahead on qSmooth when already buffered by natural Camera2 readout/ISP latency.
+    // Uses a fixed 14 ms look-ahead on qSmooth (always buffered by Camera2 readout/ISP latency,
+    // avoiding variable-lead pan jitter) while reporting actual bufferedLeadMs for diagnostics.
     [[nodiscard]] StabilizerFrameMotion sampleFrame(const StabilizerFrameQuery& query) const noexcept {
         std::lock_guard<std::mutex> lock(mutex_);
         StabilizerFrameMotion out{};
@@ -434,11 +436,13 @@ class StabilizerEngine {
         StabilizerSample midSample{};
         if (!atLocked(query.midTimeNs, midSample)) return out;
 
-        // Deterministic 12 ms look-ahead on the smooth virtual camera path (eliminates pan-start/stop lag).
-        constexpr int64_t kLookAheadNs = 12'000'000;
+        const int64_t availLeadNs = std::max<int64_t>(0, getLocked(count_ - 1).timeNs - query.midTimeNs);
+        out.bufferedLeadMs = float(availLeadNs) * 1.0e-6f;
+        constexpr int64_t kFixedLookAheadNs = 14'000'000;
+        const int64_t lookNs = std::min(availLeadNs, kFixedLookAheadNs);
         StabilizerSample lookSample{};
-        const Quat qVirtual = atLocked(query.midTimeNs + kLookAheadNs, lookSample)
-                                  ? Quat::slerp(midSample.qSmooth, lookSample.qSmooth, 0.65f)
+        const Quat qVirtual = (lookNs > 0 && atLocked(query.midTimeNs + lookNs, lookSample))
+                                  ? Quat::slerp(midSample.qSmooth, lookSample.qSmooth, 0.70f)
                                   : midSample.qSmooth;
         const Quat qVirtualInv = qVirtual.conj();
 
@@ -576,7 +580,8 @@ struct StabilizerGeometryInput {
                                                             float lockedHorizonScale,
                                                             float& outRoomXRad,
                                                             float& outRoomYRad,
-                                                            float& outRoomRollRad) noexcept {
+                                                            float& outRoomRollRad,
+                                                            float maxLambda = 1.0f) noexcept {
     StabilizerWarpPlan plan{};
     outRoomXRad = outRoomYRad = outRoomRollRad = 0.0f;
     if (!(g.focalPx > 0.0f) || g.resampled || (g.sensorScale != 1u && g.sensorScale != 2u) ||
@@ -726,10 +731,11 @@ struct StabilizerGeometryInput {
         return true;
     };
 
-    float lambda = 1.0f;
+    const float startLambda = std::clamp(maxLambda, 0.0f, 1.0f);
+    float lambda = startLambda;
     float maxTileExc = 0.0f;
-    if (!slicesFit(1.0f, maxTileExc)) {
-        float lo = 0.0f, hi = 1.0f;
+    if (!slicesFit(startLambda, maxTileExc)) {
+        float lo = 0.0f, hi = startLambda;
         for (int iter = 0; iter < 12; ++iter) {
             const float mid = 0.5f * (lo + hi);
             float exc = 0.0f;
