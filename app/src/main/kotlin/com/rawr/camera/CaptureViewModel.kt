@@ -188,6 +188,7 @@ class CaptureViewModel(application: Application) : AndroidViewModel(application)
             rememberModeLens = { mode, lensId -> modeLensPrefs.edit().putString(mode.name, lensId).apply() },
             onTapFocusStarted = { framingWatcher.arm() },
             onTapFocusEnded = { framingWatcher.disarm() },
+            onTapFocusKept = { framingWatcher.kept() },
             onCapturePreferencesChanged = { before, after ->
                 settingsEditor.update { it.withCapturePreferenceChanges(before, after) }
                 settingsSync.updatePreviewCrop(after.captureMode, after.videoResolution)
