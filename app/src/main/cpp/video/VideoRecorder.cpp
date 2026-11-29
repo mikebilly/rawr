@@ -285,10 +285,14 @@ void VideoRecorder::record(VkCommandBuffer command, uint32_t frameSlot, uint32_t
                                          resources_.fast_->turnAvailable());
         const VideoFastPath::EncoderTarget target{buffer.buffer,       buffer.yOffsetWords, buffer.yStrideWords,
                                                   buffer.cOffsetWords, buffer.cStrideWords, buffer.swapUV};
+        const bool meterEnabled = static_cast<bool>(sceneMeter);
         resources_.fast_->record(command, frameSlot, developedFrame, *resources_.demosaic_, *resources_.fastBake_,
                                  bakeTone, target, output_.context_.queueFamily(),
                                  monitorEnabled ? resources_.monitor_[frameSlot].view : resources_.dummyMonitor_.view,
-                                 monitorEnabled, stagePool, warp ? &*warp : nullptr);
+                                 monitorEnabled, meterEnabled, stagePool, warp ? &*warp : nullptr);
+        if (sceneMeter)
+            sceneMeter(command, resources_.fast_->meterView(frameSlot), resources_.fast_->meterWidth(),
+                       resources_.fast_->meterHeight());
         timing.markVideoDemosaicDone(command, frameSlot);
         timing.markVideoPostDone(command, frameSlot);
         resources_.stagePending_[frameSlot] = true;

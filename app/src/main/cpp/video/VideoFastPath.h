@@ -36,6 +36,9 @@ class VideoFastPath final {
         bool turn = false;  // turned/zoomed variant (horizon levelling); otherwise an even crop shift
     };
     bool turnAvailable() const noexcept { return turnPipeline_ != VK_NULL_HANDLE; }
+    VkImageView meterView(uint32_t frameSlot) const noexcept { return meter_[frameSlot].view; }
+    uint32_t meterWidth() const noexcept { return meterWidth_; }
+    uint32_t meterHeight() const noexcept { return meterHeight_; }
 
     struct EncoderTarget {
         VkBuffer buffer = VK_NULL_HANDLE;
@@ -45,8 +48,8 @@ class VideoFastPath final {
     // buffer, input, output, monitor and slot are filled in here.
     void record(VkCommandBuffer command, uint32_t frameSlot, const VideoDemosaic::Frame& frame,
                 const VideoDemosaic& geometry, tonemap::TonemapEngine& bake, tonemap::TonemapRecordInfo tone,
-                const EncoderTarget& target, uint32_t queueFamily, VkImageView monitorView, bool monitorEnabled, VkQueryPool stagePool,
-                const Warp* warp = nullptr);
+                const EncoderTarget& target, uint32_t queueFamily, VkImageView monitorView, bool monitorEnabled,
+                bool meterEnabled, VkQueryPool stagePool, const Warp* warp = nullptr);
 
    private:
     struct HostBuffer {
@@ -61,12 +64,15 @@ class VideoFastPath final {
     VkPhysicalDevice physical_ = VK_NULL_HANDLE;
     VkDevice device_ = VK_NULL_HANDLE;
     uint32_t width_ = 0, height_ = 0;
+    uint32_t meterWidth_ = 0, meterHeight_ = 0;
     float shaperC_ = 0.0f, shaperLog2C_ = 0.0f, shaperScale_ = 0.0f;
 
     rawrcam::vulkan::OwnedImage grid_{};        // bake input: shaper grid, n x n*n RGBA16F
     rawrcam::vulkan::OwnedImage lut_{};         // bake output, sampled by the fused pass
     rawrcam::vulkan::OwnedImage bakeMonitor_{};  // unused monitor target the engine requires
     rawrcam::vulkan::OwnedImage dummyRaw_{};
+    std::array<rawrcam::vulkan::OwnedImage, kSlots> meter_{};
+    std::array<bool, kSlots> meterInitialized_{};
     HostBuffer gridUpload_{};
     bool imagesInitialized_ = false;
     VkSampler sampler_ = VK_NULL_HANDLE;

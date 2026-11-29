@@ -2282,6 +2282,7 @@ struct NativeCameraController::Impl final : CameraEventSink {
             cadencePolicy.setRecordingFps(0);
             updatePreviewFloorLocked();
             applyHeldShutterLocked();
+            publishRawrAeContextLocked(rawrAeEligibleLocked());
             if (deviceSession.session()) (void)submitRepeatingLocked();
             return true;
         }
@@ -2299,12 +2300,14 @@ struct NativeCameraController::Impl final : CameraEventSink {
         control.recordingFps = fps;
         cadencePolicy.setRecordingFps(fps);
         applyHeldShutterLocked();
+        publishRawrAeContextLocked(rawrAeEligibleLocked());
         diag("CAMERA_RECORDING_FPS fps=" + std::to_string(fps));
         if (submitRepeatingLocked()) return true;
         recordingFpsPreference = previous;
         control.recordingFps = previous;
         cadencePolicy = previousCadence;
         control.requestedExposureTimeNs = previousExposure;
+        publishRawrAeContextLocked(rawrAeEligibleLocked());
         (void)submitRepeatingLocked();
         return false;
     }

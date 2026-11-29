@@ -49,7 +49,7 @@ layout(std140, binding = 2) uniform FastParams {
     vec4 gains;   // rgb: WB gains; w: common channel ceiling (HL off clamp)
     vec4 shaper;  // x: toe offset c; y: log2(c); z: 1 / (log2(max + c) - log2(c)); w: LUT size n
     uvec4 yuv0;   // yOffsetWords, yStrideWords, cOffsetWords, cStrideWords
-    uvec4 yuv1;   // swapUV, monitorEnabled
+    uvec4 yuv1;   // swapUV, monitorEnabled, meterEnabled
     vec4 warp;    // VIDEO_FAST_WARP: scale * cos, scale * sin of the rotation; x, y shift in sensor pixels
 } fp;
 #include "video_quad_core.glsl"
@@ -138,6 +138,7 @@ void putHalf(uint word, uint shift, uint value) {
 }
 #endif
 layout(binding = 6, rgba8) uniform writeonly image2D monitorImage;
+layout(binding = 7, rgba16f) uniform writeonly image2D meterImage;
 
 const vec3 kLuma = vec3(0.2126, 0.7152, 0.0722);
 
@@ -194,6 +195,7 @@ void main() {
 #endif
     float luma[4];
     vec3 sum = vec3(0.0);
+    vec3 cameraSum = vec3(0.0);
     [[unroll]] for (int dy = 0; dy < 2; ++dy) {
         [[unroll]] for (int dx = 0; dx < 2; ++dx) {
             ivec2 q = base + ivec2(dx, dy);
@@ -208,6 +210,7 @@ void main() {
             vec3 gain = vec3(shading.x, ((q.y & 1) == 0) ? shading.y : shading.z, shading.w);
             vec3 camera = videoPixelRgb(dx, dy, videoCachedAt(q)) * gain;
 #endif
+            cameraSum += camera;
             vec3 encoded = fastTone(fastWhiteBalance(camera));
             luma[dy * 2 + dx] = dot(kLuma, encoded);
             sum += encoded;
@@ -236,4 +239,5 @@ void main() {
     putHalf(chromaWord, shift, u8(chroma.x, 128.0, 224.0) | (u8(chroma.y, 128.0, 224.0) << 8u));
 #endif
     if (fp.yuv1.y != 0u) imageStore(monitorImage, cell, vec4(average, 1.0));
+    if (fp.yuv1.z != 0u) imageStore(meterImage, cell, vec4(cameraSum * 0.25, 1.0));
 }
