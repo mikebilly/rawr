@@ -182,16 +182,17 @@ bool CameraRequestPipeline::captureAfTrigger(CameraSessionDriver* session, const
     const uint8_t value = trigger == CameraFocusTrigger::Start ? ACAMERA_CONTROL_AF_TRIGGER_START
                                                                : ACAMERA_CONTROL_AF_TRIGGER_CANCEL;
     if (request->setU8(ACAMERA_CONTROL_AF_TRIGGER, 1, &value) != ACAMERA_OK) return false;
-    // vivo's camera sequence: the cancel returns to continuous AF without
-    // regions; the start carries the tap region for AE as well as AF. A cancel
+    // vivo's camera sequence: the cancel returns to continuous AF; the start
+    // carries the tap region for AE as well as AF. The cancel keeps whatever AF
+    // region the repeating request already carries: none after a cleared tap, the
+    // tapped area after a dwell expiry (continuous AF keeps tracking it). A cancel
     // into MF keeps the repeating request's AF off and lens distance: a
     // continuous-AF frame would refocus away from the manual position.
     if (trigger == CameraFocusTrigger::Cancel) {
         if (control.focusMode != FocusControlMode::Manual) {
-            const uint8_t continuous = ACAMERA_CONTROL_AF_MODE_CONTINUOUS_PICTURE;
+            const uint8_t continuous = continuousAfMode(control);
             (void)request->setU8(ACAMERA_CONTROL_AF_MODE, 1, &continuous);
         }
-        if (!control.capabilities.keepTemplateRegions) (void)request->setI32(ACAMERA_CONTROL_AF_REGIONS, 0, nullptr);
     } else {
         RequestEntry af{};
         RequestEntry ae{};

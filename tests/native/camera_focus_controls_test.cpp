@@ -113,7 +113,8 @@ void tapSequenceAndExpiry() {
     assert(focus.finishTrigger() && focus.request(std::nullopt).trigger == CameraFocusTrigger::Idle);
     assert(!focus.expireTap(state, 6999));
     assert(focus.expireTap(state, 7000));
-    assert(!state.tapAfActive && !focus.request(std::nullopt).afRegion);
+    // The dwell keeps the tapped area for continuous AF.
+    assert(!state.tapAfActive && focus.request(std::nullopt).afRegion == retap->region);
     assert(focus.request(std::nullopt).trigger == CameraFocusTrigger::Cancel);
     assert(!focus.expireTap(state, 8000));
     const auto afterCancel = focus.planTap(state, geometry(), {0.5f, 0.5f});

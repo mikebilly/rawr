@@ -60,6 +60,11 @@ CameraSessionCadenceApplyResult applyCameraSessionCadence(CameraRequest* request
     return result;
 }
 
+uint8_t continuousAfMode(const CameraControlState& state) {
+    return state.videoMode && state.capabilities.continuousVideoAfSupported ? ACAMERA_CONTROL_AF_MODE_CONTINUOUS_VIDEO
+                                                                            : ACAMERA_CONTROL_AF_MODE_CONTINUOUS_PICTURE;
+}
+
 CameraControlApplyResult applyCameraControlState(CameraRequest* request, const CameraControlState& state,
                                                  const CameraMeteringRequest& metering) {
     CameraControlApplyResult result{};
@@ -254,7 +259,7 @@ CameraControlApplyResult applyCameraControlState(CameraRequest* request, const C
         }
     }
 
-    uint8_t af = ACAMERA_CONTROL_AF_MODE_CONTINUOUS_PICTURE;
+    uint8_t af = continuousAfMode(state);
     const bool focusHold = state.viewfinderFocusHold && std::isfinite(*state.viewfinderFocusHold) &&
                            state.focusMode == FocusControlMode::Continuous && !state.tapAfActive &&
                            state.capabilities.manualFocusSupported;

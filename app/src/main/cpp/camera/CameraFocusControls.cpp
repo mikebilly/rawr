@@ -80,7 +80,12 @@ void CameraFocusControls::clearTap(CameraControlState& state, bool cancelScan) {
 
 bool CameraFocusControls::expireTap(CameraControlState& state, int64_t nowMs) {
     if (!tapPolicy_.shouldClear(nowMs)) return false;
+    // The dwell ends the tap's AUTO scan but keeps its area: continuous AF goes on
+    // tracking what was tapped instead of jumping to the frame centre. A detected
+    // face, a new tap or a mode change replaces it.
+    const auto kept = region_;
     clearTap(state);
+    region_ = kept;
     return true;
 }
 

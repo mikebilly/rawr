@@ -269,6 +269,8 @@ CameraControlState readInitialCameraControlState(const ACameraMetadata* characte
     const bool hasAutoAf = containsU8(afModes, ACAMERA_CONTROL_AF_MODE_AUTO) ||
                            containsU8(afModes, ACAMERA_CONTROL_AF_MODE_CONTINUOUS_PICTURE);
     state.capabilities.tapAfSupported = state.capabilities.maxAfRegions > 0 && hasAutoAf;
+    state.capabilities.continuousVideoAfSupported =
+        containsU8(afModes, ACAMERA_CONTROL_AF_MODE_CONTINUOUS_VIDEO);
 
     // Face detection for face-priority AF. FULL carries scores; SIMPLE only
     // rectangles. Either is usable (SIMPLE faces steer with equal weight).
