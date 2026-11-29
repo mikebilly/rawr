@@ -45,6 +45,8 @@ class CameraFocusControls {
     std::optional<CameraMeteringRegion> region_;
     CameraFocusTrigger trigger_ = CameraFocusTrigger::Idle;
     bool faceSteering_ = false;
+    // An expired tap's area is still steering continuous AF: faces wait for it to be released.
+    bool tapKept_ = false;
     FaceDetection lastFace_;
     size_t selectedEye_ = 0;
 };

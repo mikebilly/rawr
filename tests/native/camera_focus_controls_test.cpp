@@ -209,6 +209,10 @@ void faceHysteresisAndTapOwnership() {
     assert(focus.steerFaces(state, &g, true) == FaceFocusChange::None);
     assert(focus.request(std::nullopt).afRegion == tap->region);
     focus.expireTap(state, 4100);
+    // The expired tap keeps its area: a face does not take it over until the tap is released.
+    assert(focus.steerFaces(state, &g, true) == FaceFocusChange::None);
+    assert(focus.request(std::nullopt).afRegion == tap->region);
+    focus.clearTap(state);
     assert(focus.steerFaces(state, &g, true) == FaceFocusChange::Updated);
     assert(focus.requestMode(state, FocusControlMode::Manual, 1));
     assert(focus.steerFaces(state, &g, true) == FaceFocusChange::None);

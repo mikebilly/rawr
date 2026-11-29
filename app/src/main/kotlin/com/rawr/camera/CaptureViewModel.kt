@@ -81,10 +81,15 @@ class CaptureViewModel(application: Application) : AndroidViewModel(application)
     private val levelSensor = com.rawr.camera.integration.CaptureLevelSensor(application)
     /** Rear light, colour temperature and flicker sensors, on phones that have them. */
     val auxSensors = com.rawr.camera.integration.AuxSensors(application)
+    /** Releases a continuous-AF tap once the phone turns to a new framing (stock-camera behaviour). */
+    private val framingWatcher = com.rawr.camera.integration.FramingChangeWatcher(application) {
+        controller.dispatch(com.rawr.camera.architecture.ClearAutofocus)
+    }
     val foreground = com.rawr.camera.integration.CaptureForeground { active ->
         cameraLocation.setForeground(active)
         levelSensor.setActive(active)
         auxSensors.setActive(active)
+        framingWatcher.setActive(active)
     }
     fun videoImageSettings(): com.rawr.camera.video.VideoImageSettings = latestSettings.toVideoImageSettings()
     fun videoEncoderConfig(): com.rawr.camera.settings.model.VideoEncoderConfig = latestSettings.videoEncoder.sanitized()
@@ -171,6 +176,8 @@ class CaptureViewModel(application: Application) : AndroidViewModel(application)
                 }
             },
             onLensSelected = { lensId -> settingsEditor.update { it.withLensSelected(lensId) } },
+            onTapFocusStarted = { framingWatcher.arm() },
+            onTapFocusEnded = { framingWatcher.disarm() },
             onCapturePreferencesChanged = { before, after ->
                 settingsEditor.update { it.withCapturePreferenceChanges(before, after) }
                 settingsSync.updatePreviewCrop(after.captureMode, after.videoResolution)
@@ -495,6 +502,7 @@ class CaptureViewModel(application: Application) : AndroidViewModel(application)
     override fun onCleared() {
         levelSensor.setActive(false)
         auxSensors.setActive(false)
+        framingWatcher.setActive(false)
         recording.closeWhenIdle {
             stillCaptureCoordinator.closeWhenIdle {
                 controller.close()
