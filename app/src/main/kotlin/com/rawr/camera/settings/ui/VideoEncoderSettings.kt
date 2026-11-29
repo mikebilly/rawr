@@ -133,6 +133,7 @@ internal fun VideoEncoderSettings(state: SettingsUiState, dispatch: SettingsDisp
         }
         RecordingDndGroup()
         StabilisationGroup()
+        if (com.rawr.camera.BuildConfig.DEBUG) StabilisationLabGroup()
         SettingsGroup(
             title = "Motion data",
             description = "For stabilising in Gyroflow afterwards. With OIS on, the lens moves on its own and the result " +
@@ -239,6 +240,78 @@ private fun RecordingDndGroup() {
         }
     }
 }
+
+/** Debug builds: the experimental stabiliser parts, switchable without adb (geometry/StabilizerTuning.h). */
+@Composable
+private fun StabilisationLabGroup() {
+    val context = androidx.compose.ui.platform.LocalContext.current
+    var lab by androidx.compose.runtime.remember {
+        androidx.compose.runtime.mutableStateOf(com.rawr.camera.video.StabilizerSensor.lab(context))
+    }
+    var effective by androidx.compose.runtime.remember {
+        androidx.compose.runtime.mutableStateOf<com.rawr.camera.video.StabilizerSensor.Companion.Lab?>(null)
+    }
+    androidx.lifecycle.compose.LifecycleResumeEffect(Unit) {
+        com.rawr.camera.video.StabilizerSensor.pushLab(context)
+        effective = com.rawr.camera.video.StabilizerSensor.effectiveLab()
+        onPauseOrDispose { }
+    }
+    fun update(next: com.rawr.camera.video.StabilizerSensor.Companion.Lab) {
+        lab = next
+        com.rawr.camera.video.StabilizerSensor.setLab(context, next)
+        effective = com.rawr.camera.video.StabilizerSensor.effectiveLab()
+    }
+    val used = effective
+    val overridden = used != null && used != lab
+    SettingsGroup(
+        title = "Stabilisation lab",
+        description = "Test build only. Experimental parts of the gyro stabilisation, for comparing clips. " +
+            "Changes apply from the next recording." +
+            if (overridden && used != null) " Some values are overridden by adb (debug.rawr.stab_* properties): " +
+                "the stabiliser uses ${labSummary(used)}." else ""
+    ) {
+        SettingsSwitchRow(
+            title = "Wide roll correction",
+            checked = lab.wideRoll,
+            supportingText = "Without Level horizon, lets the frame counter-rotate about 3.4 degrees instead of " +
+                "about 1.1, so walking sway is removed. Off is the previous behaviour.",
+            testTag = SettingsTestTags.row("VideoEncoder", "stab_lab_wide_roll")
+        ) { update(lab.copy(wideRoll = it)) }
+        SettingDivider()
+        SettingsRow(
+            "Look-ahead",
+            value = if (lab.lookaheadFrames == 0) "Off" else "${lab.lookaheadFrames} frames",
+            supportingText = "Smooths each frame with the motion that follows it, like stock cameras do. While " +
+                "recording, the viewfinder runs that many frames late and the last frames of each clip are not " +
+                "saved. Holds the frames in memory (about 25 MB each at 4K). 15 is the suggested value."
+        )
+        CompactChoiceRow(
+            com.rawr.camera.video.StabilizerSensor.LOOKAHEAD_CHOICES,
+            lab.lookaheadFrames,
+            { if (it == 0) "Off" else "$it" }
+        ) { update(lab.copy(lookaheadFrames = it)) }
+        SettingDivider()
+        SettingsSwitchRow(
+            title = "OIS hybrid",
+            checked = lab.oisHybrid,
+            supportingText = "Keeps lens OIS on: the lens takes fast shake, the gyro warp only slow motion and roll. " +
+                "Experimental: without lens-position data the split is estimated and can leave wobble.",
+            testTag = SettingsTestTags.row("VideoEncoder", "stab_lab_ois_hybrid")
+        ) { update(lab.copy(oisHybrid = it)) }
+        SettingDivider()
+        SettingsSwitchRow(
+            title = "OIS diagnostic log",
+            checked = lab.oisDiagnostics,
+            supportingText = "Writes the camera's OIS vendor data to logcat (tag RawrOisDiag), once a second.",
+            testTag = SettingsTestTags.row("VideoEncoder", "stab_lab_ois_diag")
+        ) { update(lab.copy(oisDiagnostics = it)) }
+    }
+}
+
+private fun labSummary(lab: com.rawr.camera.video.StabilizerSensor.Companion.Lab): String =
+    "wide roll ${if (lab.wideRoll) "on" else "off"}, look-ahead " +
+        "${if (lab.lookaheadFrames == 0) "off" else "${lab.lookaheadFrames}"}, OIS hybrid " +
+        "${if (lab.oisHybrid) "on" else "off"}, OIS log ${if (lab.oisDiagnostics) "on" else "off"}"
 
 /** Gyro stabilisation: gyro integrator and shake track from apos-fandango's Rawr X14U; the rest is this fork's. */
 @Composable

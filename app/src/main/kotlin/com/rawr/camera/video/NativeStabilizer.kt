@@ -14,6 +14,9 @@ internal object NativeStabilizer {
     external fun pushGyro(timeNs: Long, gx: Float, gy: Float, gz: Float)
     external fun pushGravity(timeNs: Long, gx: Float, gy: Float, gz: Float)
     external fun room(): FloatArray
+    external fun setTuning(wideRoll: Boolean, oisHybrid: Boolean, lookaheadFrames: Int, oisDiagnostics: Boolean)
+    /** What the stabiliser uses: {wideRoll, oisHybrid, lookaheadFrames, oisDiagnostics}; adb properties win. */
+    external fun effectiveTuning(): IntArray
 }
 
 /**

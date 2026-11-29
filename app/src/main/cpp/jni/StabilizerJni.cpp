@@ -1,6 +1,7 @@
 #include <jni.h>
 
 #include "geometry/Stabilizer.h"
+#include "geometry/StabilizerTuning.h"
 
 // JNI bridge for 3D quaternion gyro video stabilisation (geometry/Stabilizer.h).
 extern "C" JNIEXPORT void JNICALL Java_com_rawr_camera_video_NativeStabilizer_setEnabled(JNIEnv*, jobject,
@@ -31,5 +32,29 @@ extern "C" JNIEXPORT jfloatArray JNICALL Java_com_rawr_camera_video_NativeStabil
     const jfloat values[3] = {r[0], r[1], r[2]};
     jfloatArray out = env->NewFloatArray(3);
     if (out) env->SetFloatArrayRegion(out, 0, 3, values);
+    return out;
+}
+
+// Stabilisation lab (Settings): wide roll, OIS hybrid, look-ahead frames, OIS diagnostics.
+extern "C" JNIEXPORT void JNICALL Java_com_rawr_camera_video_NativeStabilizer_setTuning(JNIEnv*, jobject,
+                                                                                      jboolean wideRoll,
+                                                                                      jboolean oisHybrid,
+                                                                                      jint lookaheadFrames,
+                                                                                      jboolean oisDiagnostics) {
+    rawrcam::geometry::StabilizerTuning tuning;
+    tuning.wideRoll = wideRoll == JNI_TRUE;
+    tuning.oisHybrid = oisHybrid == JNI_TRUE;
+    tuning.lookaheadFrames = int(lookaheadFrames);
+    tuning.oisDiagnostics = oisDiagnostics == JNI_TRUE;
+    rawrcam::geometry::setAppStabilizerTuning(tuning);
+}
+
+// What the stabiliser actually uses (app values with any adb property on top): {wideRoll, oisHybrid, lookahead, diag}.
+extern "C" JNIEXPORT jintArray JNICALL Java_com_rawr_camera_video_NativeStabilizer_effectiveTuning(JNIEnv* env,
+                                                                                                 jobject) {
+    const auto t = rawrcam::geometry::stabilizerTuning();
+    const jint values[4] = {t.wideRoll ? 1 : 0, t.oisHybrid ? 1 : 0, jint(t.lookaheadFrames), t.oisDiagnostics ? 1 : 0};
+    jintArray out = env->NewIntArray(4);
+    if (out) env->SetIntArrayRegion(out, 0, 4, values);
     return out;
 }

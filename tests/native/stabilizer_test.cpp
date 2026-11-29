@@ -379,6 +379,17 @@ void testTuningClamp() {
     assert(clampLookaheadFrames(2) == 4);
     assert(clampLookaheadFrames(15) == 15);
     assert(clampLookaheadFrames(99) == 20);
+    // The app's settings reach the stabiliser at once (no property layer on the host).
+    StabilizerTuning app;
+    app.wideRoll = false;
+    app.oisHybrid = true;
+    app.lookaheadFrames = 2;
+    app.oisDiagnostics = false;
+    setAppStabilizerTuning(app);
+    const StabilizerTuning used = stabilizerTuning();
+    assert(!used.wideRoll && used.oisHybrid && used.lookaheadFrames == 4 && !used.oisDiagnostics);
+    setAppStabilizerTuning(StabilizerTuning{});
+    assert(stabilizerTuning().wideRoll && stabilizerTuning().lookaheadFrames == 0);
     // Host build: no system properties, the defaults apply.
     const auto tuning = stabilizerTuning();
     assert(tuning.wideRoll && !tuning.oisHybrid && tuning.lookaheadFrames == 0 && tuning.oisDiagnostics);

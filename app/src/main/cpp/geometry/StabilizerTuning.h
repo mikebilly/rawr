@@ -10,9 +10,10 @@
 #include <sys/system_properties.h>
 #endif
 
-// Runtime switches for the gyro stabiliser, read from debug.rawr.stab_* system properties so each
-// part can be A/B tested on the phone without a reinstall (adb shell setprop, then restart the camera
-// or start a new recording). Values are re-read at most once per second.
+// Runtime switches for the gyro stabiliser, so each part can be A/B tested on the phone without a reinstall.
+// The app sets them from Settings > Video encoder > Stabilisation lab (setAppStabilizerTuning, via JNI); a
+// debug.rawr.stab_* system property, when set (adb shell setprop), overrides the app's value. They take
+// effect from the next recording. Properties are re-read at most once per second.
 //
 //   debug.rawr.stab_roll        1 (default) wide roll budget; 0 = the old ~1.1 deg roll cap
 //   debug.rawr.stab_ois_hybrid  0 (default) OIS off while stabilising; 1 = keep OIS on and let the
@@ -36,6 +37,19 @@ struct StabilizerTuning {
     return frames < 4 ? 4 : (frames > 20 ? 20 : frames);
 }
 
+namespace detail {
+struct TuningStore {
+    std::mutex mutex;
+    StabilizerTuning app{};     // from the app's settings
+    StabilizerTuning cached{};  // app values with any system property applied on top
+    int64_t readAtMs = -1;
+};
+inline TuningStore& tuningStore() noexcept {
+    static TuningStore store;
+    return store;
+}
+}  // namespace detail
+
 #if defined(__ANDROID__)
 namespace detail {
 inline int readIntProperty(const char* name, int fallback) noexcept {
@@ -48,24 +62,34 @@ inline int readIntProperty(const char* name, int fallback) noexcept {
 }  // namespace detail
 #endif
 
+// The app's choice (Settings). Applied at once: the next stabilizerTuning() call re-reads.
+inline void setAppStabilizerTuning(StabilizerTuning tuning) noexcept {
+    tuning.lookaheadFrames = clampLookaheadFrames(tuning.lookaheadFrames);
+    auto& store = detail::tuningStore();
+    std::lock_guard<std::mutex> lock(store.mutex);
+    store.app = tuning;
+    store.readAtMs = -1;
+}
+
 [[nodiscard]] inline StabilizerTuning stabilizerTuning() noexcept {
-    static std::mutex mutex;
-    static StabilizerTuning cached{};
-    static int64_t readAtMs = -1;
+    auto& store = detail::tuningStore();
     const int64_t nowMs = std::chrono::duration_cast<std::chrono::milliseconds>(
                               std::chrono::steady_clock::now().time_since_epoch())
                               .count();
-    std::lock_guard<std::mutex> lock(mutex);
-    if (readAtMs < 0 || nowMs - readAtMs >= 1000) {
-        readAtMs = nowMs;
+    std::lock_guard<std::mutex> lock(store.mutex);
+    if (store.readAtMs < 0 || nowMs - store.readAtMs >= 1000) {
+        store.readAtMs = nowMs;
+        StabilizerTuning t = store.app;
 #if defined(__ANDROID__)
-        cached.wideRoll = detail::readIntProperty("debug.rawr.stab_roll", 1) != 0;
-        cached.oisHybrid = detail::readIntProperty("debug.rawr.stab_ois_hybrid", 0) != 0;
-        cached.lookaheadFrames = clampLookaheadFrames(detail::readIntProperty("debug.rawr.stab_lookahead", 0));
-        cached.oisDiagnostics = detail::readIntProperty("debug.rawr.stab_ois_diag", 1) != 0;
+        t.wideRoll = detail::readIntProperty("debug.rawr.stab_roll", t.wideRoll ? 1 : 0) != 0;
+        t.oisHybrid = detail::readIntProperty("debug.rawr.stab_ois_hybrid", t.oisHybrid ? 1 : 0) != 0;
+        t.lookaheadFrames =
+            clampLookaheadFrames(detail::readIntProperty("debug.rawr.stab_lookahead", t.lookaheadFrames));
+        t.oisDiagnostics = detail::readIntProperty("debug.rawr.stab_ois_diag", t.oisDiagnostics ? 1 : 0) != 0;
 #endif
+        store.cached = t;
     }
-    return cached;
+    return store.cached;
 }
 
 }  // namespace rawrcam::geometry

@@ -16,6 +16,7 @@ import android.os.HandlerThread
  * slice solving happen in C++ with zero JNI polling round-trips.
  */
 internal class StabilizerSensor(context: Context) : SensorEventListener {
+    private val appContext = context.applicationContext
     private val manager = context.getSystemService(SensorManager::class.java)
     private val gyro = manager?.getDefaultSensor(Sensor.TYPE_GYROSCOPE)
     private val gravity = manager?.getDefaultSensor(Sensor.TYPE_GRAVITY)
@@ -49,6 +50,7 @@ internal class StabilizerSensor(context: Context) : SensorEventListener {
         val wantHorizon = want && levelHorizon && gravity != null
 
         runCatching { NativeStabilizer.configure(tau, wantHorizon, zoom) }
+        pushLab(appContext)
 
         if (want && !listeningGyro) {
             val handler = ensureHandler()
@@ -122,6 +124,56 @@ internal class StabilizerSensor(context: Context) : SensorEventListener {
             context.applicationContext.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit()
                 .putBoolean(KEY_HORIZON, on).apply()
         }
+
+        // Stabilisation lab (Settings > Video encoder): experimental parts, A/B testable without a reinstall.
+        private const val KEY_LAB_WIDE_ROLL = "stab_lab_wide_roll"
+        private const val KEY_LAB_OIS_HYBRID = "stab_lab_ois_hybrid"
+        private const val KEY_LAB_LOOKAHEAD = "stab_lab_lookahead"
+        private const val KEY_LAB_OIS_DIAG = "stab_lab_ois_diag"
+
+        /** Look-ahead choices in frames; 0 = off. */
+        val LOOKAHEAD_CHOICES = listOf(0, 8, 15, 20)
+
+        data class Lab(
+            val wideRoll: Boolean = true,
+            val oisHybrid: Boolean = false,
+            val lookaheadFrames: Int = 0,
+            val oisDiagnostics: Boolean = true
+        )
+
+        fun lab(context: Context): Lab {
+            val p = context.applicationContext.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+            return Lab(
+                wideRoll = p.getBoolean(KEY_LAB_WIDE_ROLL, true),
+                oisHybrid = p.getBoolean(KEY_LAB_OIS_HYBRID, false),
+                lookaheadFrames = p.getInt(KEY_LAB_LOOKAHEAD, 0).let { if (it in LOOKAHEAD_CHOICES) it else 0 },
+                oisDiagnostics = p.getBoolean(KEY_LAB_OIS_DIAG, true)
+            )
+        }
+
+        /** Saves the lab settings and hands them to the native stabiliser (used from the next recording). */
+        fun setLab(context: Context, lab: Lab) {
+            context.applicationContext.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit()
+                .putBoolean(KEY_LAB_WIDE_ROLL, lab.wideRoll)
+                .putBoolean(KEY_LAB_OIS_HYBRID, lab.oisHybrid)
+                .putInt(KEY_LAB_LOOKAHEAD, lab.lookaheadFrames)
+                .putBoolean(KEY_LAB_OIS_DIAG, lab.oisDiagnostics)
+                .apply()
+            pushLab(context)
+        }
+
+        fun pushLab(context: Context) {
+            val lab = lab(context)
+            runCatching {
+                NativeStabilizer.setTuning(lab.wideRoll, lab.oisHybrid, lab.lookaheadFrames, lab.oisDiagnostics)
+            }
+        }
+
+        /** The values the stabiliser really uses (an adb debug.rawr.stab_* property overrides the app), or null. */
+        fun effectiveLab(): Lab? = runCatching {
+            val v = NativeStabilizer.effectiveTuning()
+            Lab(v[0] != 0, v[1] != 0, v[2], v[3] != 0)
+        }.getOrNull()
 
         /** Adaptive SO(3) smoothing time constant: Standard (1.8 s) handles steady, walking, running & pans; Strong (2.4 s) is extra locked-in. */
         fun smoothingSeconds(mode: Int): Float = if (mode >= 2) 2.4f else 1.8f
