@@ -304,6 +304,16 @@ bool VideoOutput::acquire(uint32_t frameSlot, uint32_t* imageIndex, uint64_t fra
     return true;
 }
 bool VideoOutput::stampsPresentTime() const noexcept { return yuv_ || context_.displayTimingEnabled(); }
+bool VideoOutput::cancel(uint32_t imageIndex) {
+    if (!yuv_) return false;
+    std::lock_guard<std::mutex> lock(yuvMutex_);
+    if (imageIndex >= kYuvImages || !yuvFrames_[imageIndex].inUse) return false;
+    // Any GPU write to the buffer is queued before the next frame that acquires it again (same queue, in order).
+    readyImages_.push_front({yuvFrames_[imageIndex].image, yuvFrames_[imageIndex].buffer});
+    yuvFrames_[imageIndex] = {};
+    yuvCv_.notify_one();
+    return true;
+}
 VkResult VideoOutput::present(VkQueue queue, uint32_t frameSlot, uint32_t imageIndex, uint64_t presentTimeNs) {
     if (yuv_) {
         // The caller holds the queue lock. A fence after the frame's work tells

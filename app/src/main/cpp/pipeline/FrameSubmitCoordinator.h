@@ -45,6 +45,7 @@ class VulkanContext;
 }  // namespace rawrcam::vulkan
 namespace rawrcam::video {
 class VideoSession;
+class VideoLookahead;
 }
 
 namespace rawrcam::pipeline {
@@ -272,6 +273,8 @@ class FrameSubmitCoordinator final {
     // not flash dark while they pass through.
     float previewPostGain(const rawrcam::metadata::FrameMetadataSnapshot& metadata);
     void submitSplitVideoAndMonitor(const SubmitParams& params, const AcquiredSubmit& acquired, bool& submitted);
+    // Stabiliser look-ahead ring for the current recording, or nullptr when off (video/VideoLookahead.h).
+    rawrcam::video::VideoLookahead* lookaheadForRecording();
     // Sets submitted=true once the queue submit succeeds; a later present
     // failure still leaves the slot submitted (recovered by fence retire).
     void submitAndPresent(const SubmitParams& params, const AcquiredSubmit& acquired, const RecordedSubmit& recorded,
@@ -319,6 +322,12 @@ class FrameSubmitCoordinator final {
     std::string lastSubmitFailure_;
     uint64_t repeatedSubmitFailures_ = 0;
     RawCpuUploadPool cpuUpload_;
+    // Stabiliser look-ahead (debug.rawr.stab_lookahead): latched per recording (videoOutput_->startedAtNs()).
+    std::unique_ptr<rawrcam::video::VideoLookahead> lookahead_;
+    int64_t lookaheadRecording_ = -1;
+    bool lookaheadFailed_ = false;
+    int64_t lookaheadLastRow0Ns_ = 0;
+    double lookaheadIntervalNs_ = 0.0;  // smoothed frame interval: sizes the look-ahead window
     // RAW16 through GLES when the driver's Vulkan refuses the camera buffer (vulkan/GlesRawBridge.h).
     rawrcam::vulkan::GlesRawBridge bridge_;
     // Set in configure(), read and cleared on the ingest thread.

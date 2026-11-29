@@ -182,6 +182,7 @@ rawrcam_module(video
   SOURCES
     video/VideoOutput.cpp
     video/VideoFastPath.cpp
+    video/VideoLookahead.cpp
     video/VideoProcessingResources.cpp
     video/VideoRecorder.cpp
     video/VideoSession.cpp

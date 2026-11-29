@@ -167,6 +167,8 @@ struct StabilizerSample {
     int64_t timeNs = 0;  // CLOCK_BOOTTIME (SensorEvent.timestamp)
     Quat qCam{};
     Quat qSmooth{};
+    // The attitude the warp cancels: qCam, or under the OIS hybrid qCam without the fast pitch/yaw the lens removes.
+    Quat qEis{};
     float horizonTilt = 0.0f;  // Tilt of world-up from image -y (radians), complementary-filtered.
     bool horizonValid = false;
     Vec3 rawIntegrated{};      // Integrated Euler trace for diagnostics only.
@@ -261,6 +263,22 @@ class StabilizerEngine {
         return stabZoom_;
     }
 
+    // Approximate OIS+EIS hybrid (no lens-position feedback): the lens OIS stays on and removes fast
+    // pitch/yaw tremor optically, so the warp corrects only slow pitch/yaw (below ~1.5 Hz) plus all roll,
+    // which the lens cannot correct. Switching resets the integration.
+    void setOisHybrid(bool on) noexcept {
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (oisHybrid_ != on) {
+            oisHybrid_ = on;
+            resetLocked();
+        }
+    }
+
+    [[nodiscard]] bool oisHybrid() const noexcept {
+        std::lock_guard<std::mutex> lock(mutex_);
+        return oisHybrid_;
+    }
+
     [[nodiscard]] bool levelHorizon() const noexcept {
         std::lock_guard<std::mutex> lock(mutex_);
         return levelHorizon_;
@@ -328,7 +346,7 @@ class StabilizerEngine {
             // Stream start or > 500 ms gap: reset integration state cleanly.
             if (lastGyroNs_ != 0) resetLocked();
             lastGyroNs_ = timeNs;
-            pushSampleLocked({timeNs, qCam_, qSmooth_, horizonTilt_, gravityValid_, rawIntegrated_});
+            pushSampleLocked({timeNs, qCam_, qSmooth_, qEis_, horizonTilt_, gravityValid_, rawIntegrated_});
             return;
         }
         const int64_t deltaNs = timeNs - lastGyroNs_;
@@ -342,6 +360,19 @@ class StabilizerEngine {
         // 1. Exact SO(3) body-frame camera integration: q_cam(t + dt) = q_cam(t) * exp(w * dt).
         qCam_ = (qCam_ * Quat::expMap(w * dt)).normalized();
 
+        // 1b. What the warp has to cancel. Under the OIS hybrid the lens removes fast pitch/yaw optically:
+        //     keep only the slow part of pitch/yaw (geodesic low-pass, ~1.5 Hz crossover) and all of roll.
+        if (oisHybrid_) {
+            constexpr float kOisCrossoverTau = 0.10f;
+            const float lowAlpha = 1.0f - std::exp(-dt / kOisCrossoverTau);
+            const Vec3 toCam = (qCamLow_.conj() * qCam_).logMap();
+            qCamLow_ = (qCamLow_ * Quat::expMap(toCam * lowAlpha)).normalized();
+            const Vec3 fast = (qCamLow_.conj() * qCam_).logMap();
+            qEis_ = (qCamLow_ * Quat::expMap({0.0f, 0.0f, fast.z})).normalized();
+        } else {
+            qEis_ = qCam_;
+        }
+
         // 2. Complementary gyro + gravity horizon tilt update (zero lag on roll, zero footstep bounce).
         if (gravityValid_) {
             // Camera roll +w.z * dt rotates world-up by -w.z * dt in image coordinates; fade when near portrait.
@@ -354,6 +385,85 @@ class StabilizerEngine {
             horizonTilt_ += gravAlpha * diff;
         }
 
+        smoothStepLocked({timeNs, dt, w, qCam_, qEis_, horizonTilt_, gravityValid_, rawIntegrated_});
+    }
+
+    // Evaluates 5 vertical rolling-shutter slice rotations for one video frame.
+    // Uses a fixed 14 ms look-ahead on qSmooth (always buffered by Camera2 readout/ISP latency,
+    // avoiding variable-lead pan jitter) while reporting actual bufferedLeadMs for diagnostics.
+    // lookaheadNs > 0: the frame is rendered late (VideoLookahead) and gyro data that far past it is already in.
+    [[nodiscard]] StabilizerFrameMotion sampleFrame(const StabilizerFrameQuery& query,
+                                                    int64_t lookaheadNs = 0) const noexcept {
+        std::lock_guard<std::mutex> lock(mutex_);
+        StabilizerFrameMotion out{};
+        if (!enabled_ || count_ == 0) return out;
+
+        StabilizerSample midSample{};
+        if (!atLocked(query.midTimeNs, midSample)) return out;
+
+        const int64_t availLeadNs = std::max<int64_t>(0, getLocked(count_ - 1).timeNs - query.midTimeNs);
+        out.bufferedLeadMs = float(availLeadNs) * 1.0e-6f;
+        Quat qVirtual = midSample.qSmooth;
+        if (lookaheadNs > 0) {
+            // Delayed recording: the smoothed path is known up to lookaheadNs past this frame. Average it over
+            // [t, t + lookahead]: it starts turning before a pan reaches the frame and eases out before it stops
+            // (cancels about half the window of the smoother's lag), and adds smoothing on top in steady shots.
+            // On a whip pan the averaged path can lead the camera past the crop margin; solveStabilizerWarp then
+            // scales the correction down (dampingLambda, recovering smoothly in the recorder). Simulated over 12
+            // scenarios that beat bending the path back inside (a soft limiter) and blending to the causal path.
+            const int64_t windowNs = std::min(lookaheadNs, availLeadNs);
+            qVirtual = averageSmoothLocked(query.midTimeNs, windowNs);
+        } else {
+            constexpr int64_t kFixedLookAheadNs = 14'000'000;
+            const int64_t lookNs = std::min(availLeadNs, kFixedLookAheadNs);
+            StabilizerSample lookSample{};
+            if (lookNs > 0 && atLocked(query.midTimeNs + lookNs, lookSample))
+                qVirtual = Quat::slerp(midSample.qSmooth, lookSample.qSmooth, 0.70f);
+        }
+        const Quat qVirtualInv = qVirtual.conj();
+
+        const Vec3 midRot = (qVirtualInv * midSample.qEis).logMap();
+        const bool applyHorizon = query.levelHorizon && midSample.horizonValid;
+        const float baseRollOverride = applyHorizon ? -midSample.horizonTilt : midRot.z;
+
+        const int64_t t0 = query.rowStartTimeNs > 0 ? query.rowStartTimeNs : query.midTimeNs;
+        const int64_t t1 = query.rowEndTimeNs >= t0 ? query.rowEndTimeNs : t0;
+
+        for (std::size_t k = 0; k < kStabilizerSlices; ++k) {
+            const double frac = double(k) / double(kStabilizerSlices - 1);
+            const int64_t tk = t0 + int64_t(std::llround(frac * double(t1 - t0)));
+            StabilizerSample rowSample{};
+            if (!atLocked(tk, rowSample)) rowSample = midSample;
+            Vec3 rowRot = (qVirtualInv * rowSample.qEis).logMap();
+            if (applyHorizon) {
+                // Keep intra-frame rolling-shutter roll differential around the gravity-levelled roll.
+                rowRot.z = baseRollOverride + (rowRot.z - midRot.z);
+            }
+            out.sliceQuats[k] = Quat::expMap(rowRot);
+        }
+        out.midShake = {midRot.x, midRot.y, baseRollOverride};
+        out.rawIntegrated = midSample.rawIntegrated;
+        out.valid = true;
+        return out;
+    }
+
+   private:
+    struct GyroStep {
+        int64_t timeNs = 0;
+        float dt = 0.0f;
+        Vec3 w{};
+        Quat qCam{};
+        Quat qEis{};
+        float horizonTilt = 0.0f;
+        bool horizonValid = false;
+        Vec3 rawIntegrated{};
+    };
+
+    // Smoothing steps 3-5 for one gyro sample (its attitude already integrated).
+    void smoothStepLocked(const GyroStep& p) noexcept {
+        const float dt = p.dt;
+        const Vec3 w = p.w;
+        const Quat& qEisNow = p.qEis;
         // 3. Signed angular-velocity EMA (~220 ms): zero-mean 2 Hz footsteps and 8-25 Hz vibration average out,
         //    while even slow (~4 deg/s) intentional pans build cleanly without noticeable delay.
         const float shortAlpha = 1.0f - std::exp(-dt / 0.22f);
@@ -378,7 +488,7 @@ class StabilizerEngine {
         // Per-axis geodesic step in body frame of qStage1_ and qSmooth_:
         const float alpha1XY = 1.0f - std::exp(-dt / std::max(tauXY * 0.45f, 0.04f));
         const float alpha1Z = 1.0f - std::exp(-dt / std::max(tauZ * 0.45f, 0.04f));
-        const Vec3 err1 = (qStage1_.conj() * qCam_).logMap();
+        const Vec3 err1 = (qStage1_.conj() * qEisNow).logMap();
         qStage1_ = (qStage1_ * Quat::expMap({err1.x * alpha1XY, err1.y * alpha1XY, err1.z * alpha1Z})).normalized();
 
         const float alpha2XY = 1.0f - std::exp(-dt / std::max(tauXY * 0.55f, 0.05f));
@@ -389,7 +499,7 @@ class StabilizerEngine {
         // 5. Soft-edge pull & hard margin clamp on SO(3) (pitch <-> roomY, yaw <-> roomX, roll <-> roomRoll).
         //    When idle before the first recorded frame (`room == 0`), bound excursion to 0.035 rad so
         //    qSmooth_ never drifts far away and snaps on frame 1 of recording.
-        Vec3 shake = (qSmooth_.conj() * qCam_).logMap();
+        Vec3 shake = (qSmooth_.conj() * qEisNow).logMap();
         Vec3 pullVec{};
         bool pulled = false;
         const float limPitch = (roomY_ > 0.0f ? roomY_ : 0.035f) * 0.94f;
@@ -422,56 +532,9 @@ class StabilizerEngine {
             qStage1_ = Quat::slerp(qStage1_, qSmooth_, 0.35f);
         }
 
-        pushSampleLocked({timeNs, qCam_, qSmooth_, horizonTilt_, gravityValid_, rawIntegrated_});
+        pushSampleLocked({p.timeNs, p.qCam, qSmooth_, p.qEis, p.horizonTilt, p.horizonValid, p.rawIntegrated});
     }
 
-    // Evaluates 5 vertical rolling-shutter slice rotations for one video frame.
-    // Uses a fixed 14 ms look-ahead on qSmooth (always buffered by Camera2 readout/ISP latency,
-    // avoiding variable-lead pan jitter) while reporting actual bufferedLeadMs for diagnostics.
-    [[nodiscard]] StabilizerFrameMotion sampleFrame(const StabilizerFrameQuery& query) const noexcept {
-        std::lock_guard<std::mutex> lock(mutex_);
-        StabilizerFrameMotion out{};
-        if (!enabled_ || count_ == 0) return out;
-
-        StabilizerSample midSample{};
-        if (!atLocked(query.midTimeNs, midSample)) return out;
-
-        const int64_t availLeadNs = std::max<int64_t>(0, getLocked(count_ - 1).timeNs - query.midTimeNs);
-        out.bufferedLeadMs = float(availLeadNs) * 1.0e-6f;
-        constexpr int64_t kFixedLookAheadNs = 14'000'000;
-        const int64_t lookNs = std::min(availLeadNs, kFixedLookAheadNs);
-        StabilizerSample lookSample{};
-        const Quat qVirtual = (lookNs > 0 && atLocked(query.midTimeNs + lookNs, lookSample))
-                                  ? Quat::slerp(midSample.qSmooth, lookSample.qSmooth, 0.70f)
-                                  : midSample.qSmooth;
-        const Quat qVirtualInv = qVirtual.conj();
-
-        const Vec3 midRot = (qVirtualInv * midSample.qCam).logMap();
-        const bool applyHorizon = query.levelHorizon && midSample.horizonValid;
-        const float baseRollOverride = applyHorizon ? -midSample.horizonTilt : midRot.z;
-
-        const int64_t t0 = query.rowStartTimeNs > 0 ? query.rowStartTimeNs : query.midTimeNs;
-        const int64_t t1 = query.rowEndTimeNs >= t0 ? query.rowEndTimeNs : t0;
-
-        for (std::size_t k = 0; k < kStabilizerSlices; ++k) {
-            const double frac = double(k) / double(kStabilizerSlices - 1);
-            const int64_t tk = t0 + int64_t(std::llround(frac * double(t1 - t0)));
-            StabilizerSample rowSample{};
-            if (!atLocked(tk, rowSample)) rowSample = midSample;
-            Vec3 rowRot = (qVirtualInv * rowSample.qCam).logMap();
-            if (applyHorizon) {
-                // Keep intra-frame rolling-shutter roll differential around the gravity-levelled roll.
-                rowRot.z = baseRollOverride + (rowRot.z - midRot.z);
-            }
-            out.sliceQuats[k] = Quat::expMap(rowRot);
-        }
-        out.midShake = {midRot.x, midRot.y, baseRollOverride};
-        out.rawIntegrated = midSample.rawIntegrated;
-        out.valid = true;
-        return out;
-    }
-
-   private:
     static constexpr std::size_t kSize = 2048;  // ~8.5 s at 240 Hz, ~4.2 s at 480 Hz
 
     void resetLocked() noexcept {
@@ -480,6 +543,8 @@ class StabilizerEngine {
         lastGyroNs_ = 0;
         lastGravityNs_ = 0;
         qCam_ = {};
+        qCamLow_ = {};
+        qEis_ = {};
         qStage1_ = {};
         qSmooth_ = {};
         wShort_ = {};
@@ -487,6 +552,28 @@ class StabilizerEngine {
         horizonTilt_ = 0.0f;
         gravityTargetTilt_ = 0.0f;
         gravityValid_ = false;
+    }
+
+    // Mean of qSmooth over [t, t + windowNs] (9 evenly spaced taps, sign-aligned and renormalised: the taps lie
+    // within a few degrees of each other, where the normalised sum is the geodesic mean to well under 0.01 deg).
+    [[nodiscard]] Quat averageSmoothLocked(int64_t t, int64_t windowNs) const noexcept {
+        StabilizerSample first{};
+        if (!atLocked(t, first)) return {};
+        if (windowNs <= 0) return first.qSmooth;
+        constexpr int kTaps = 9;
+        const Quat ref = first.qSmooth.normalized();
+        float w = 0.0f, x = 0.0f, y = 0.0f, z = 0.0f;
+        for (int i = 0; i < kTaps; ++i) {
+            StabilizerSample s{};
+            const int64_t ti = t + windowNs * i / (kTaps - 1);
+            Quat q = atLocked(ti, s) ? s.qSmooth.normalized() : ref;
+            if (q.w * ref.w + q.x * ref.x + q.y * ref.y + q.z * ref.z < 0.0f) q = {-q.w, -q.x, -q.y, -q.z};
+            w += q.w;
+            x += q.x;
+            y += q.y;
+            z += q.z;
+        }
+        return Quat{w, x, y, z}.normalized();
     }
 
     void pushSampleLocked(const StabilizerSample& s) noexcept {
@@ -527,6 +614,7 @@ class StabilizerEngine {
         out.timeNs = timeNs;
         out.qCam = Quat::slerp(a.qCam, b.qCam, t);
         out.qSmooth = Quat::slerp(a.qSmooth, b.qSmooth, t);
+        out.qEis = Quat::slerp(a.qEis, b.qEis, t);
         out.horizonTilt = a.horizonTilt + t * (b.horizonTilt - a.horizonTilt);
         out.horizonValid = a.horizonValid || b.horizonValid;
         out.rawIntegrated = a.rawIntegrated + (b.rawIntegrated - a.rawIntegrated) * t;
@@ -545,6 +633,9 @@ class StabilizerEngine {
     int64_t lastGyroNs_ = 0;
     int64_t lastGravityNs_ = 0;
     Quat qCam_{};
+    Quat qCamLow_{};
+    Quat qEis_{};
+    bool oisHybrid_ = false;
     Quat qStage1_{};
     Quat qSmooth_{};
     Vec3 wShort_{};
@@ -571,7 +662,15 @@ struct StabilizerGeometryInput {
     bool levelHorizon = false;
     float focalPx = 0.0f;                        // Focal length in RAW pixels
     float stabZoom = 1.0f;                       // Extra crop zoom (e.g. 1.06 Standard, 1.12 Strong) for margin
+    // Without horizon levelling: roll may use up to ~3.4 deg (60% of what fits) instead of the old ~1.1 deg cap.
+    // Walking sways the phone +-2-3 deg of roll per step; the old cap let most of it through.
+    bool wideRoll = false;
 };
+
+// Roll room without horizon levelling, from the largest roll that fits the crop (maxRoll).
+[[nodiscard]] inline float unlevelledRollRoom(float maxRoll, bool wideRoll) noexcept {
+    return wideRoll ? std::min(maxRoll * 0.60f, 0.060f) : std::min(maxRoll * 0.35f, 0.035f);
+}
 
 // Solves the per-frame 3D rolling-shutter homography + exact 15-point boundary margin guarantee,
 // and computes the room {roomX, roomY, roomRoll} to publish back to StabilizerEngine.
@@ -620,7 +719,11 @@ struct StabilizerGeometryInput {
     float maxRoll = 0.0f;
     if (subpixelCapable && fits2d(0.0f)) {
         // Turn shader ring covers ~10 deg (0.17 rad); standard warp ring covers ~4 deg (0.07 rad).
-        float lo = 0.0f, hi = levelling ? 0.17f : (g.turnShaderAvailable && !g.warpShaderAvailable ? 0.07f : 0.055f);
+        // Wide roll searches further: slicesFit below still caps each frame by the shader's tile ring and routes
+        // large excursions to the turn pipeline, so the bound here only sizes the margin budget.
+        const float unlevelledHi = g.wideRoll ? (g.turnShaderAvailable ? 0.10f : 0.07f)
+                                              : (g.turnShaderAvailable && !g.warpShaderAvailable ? 0.07f : 0.055f);
+        float lo = 0.0f, hi = levelling ? 0.17f : unlevelledHi;
         for (int i = 0; i < 16; ++i) {
             const float mid = 0.5f * (lo + hi);
             (fits2d(mid) ? lo : hi) = mid;
@@ -630,14 +733,16 @@ struct StabilizerGeometryInput {
 
     const float roomX = std::max(0.0f, halfW + marginX - scale * halfW);
     const float roomY = std::max(0.0f, halfH + marginY - scale * halfH);
-    const float activeRoll = motion.valid ? std::min(std::fabs(motion.midShake.z), levelling ? maxRoll : std::min(maxRoll * 0.35f, 0.035f)) : 0.0f;
+    const float rollRoom = levelling ? maxRoll : unlevelledRollRoom(maxRoll, g.wideRoll);
+    const float activeRoll = motion.valid ? std::min(std::fabs(motion.midShake.z), rollRoom) : 0.0f;
     const float cr = std::cos(activeRoll), sr = std::sin(activeRoll);
     const float effRoomX = std::max(0.0f, halfW + marginX - scale * (halfW * cr + halfH * sr));
     const float effRoomY = std::max(0.0f, halfH + marginY - scale * (halfW * sr + halfH * cr));
     outRoomXRad = effRoomX / g.focalPx;
     outRoomYRad = effRoomY / g.focalPx;
-    // Without horizon levelling, reserve at least 65% of margin for pitch/yaw and cap roll tremor at ~2 deg.
-    outRoomRollRad = levelling ? maxRoll : std::min(maxRoll * 0.35f, 0.035f);
+    // Without horizon levelling the roll budget is a share of what fits (unlevelledRollRoom); the pitch/yaw room
+    // above already shrinks by the roll actually in use.
+    outRoomRollRad = rollRoom;
 
     plan.active = true;
     plan.subpixel = subpixelCapable;
@@ -777,10 +882,12 @@ struct StabilizerFrameTiming {
     int64_t row0MidExposureNs = 0;  // CLOCK_BOOTTIME at sensor row 0's exposure midpoint (sensorNs + exposureNs / 2)
     int64_t fullSensorSkewNs = 0;   // Rolling-shutter readout duration across full rawHeight
     float focalPx = 0.0f;
+    int64_t lookaheadNs = 0;        // > 0 when this frame is rendered late (VideoLookahead): future gyro known
 
     [[nodiscard]] StabilizerFrameQuery cropQuery(uint32_t cropY, uint32_t sourceHeight, uint32_t rawHeight,
                                                  bool levelHorizon) const noexcept {
-        if (row0MidExposureNs <= 0 || rawHeight == 0) return {row0MidExposureNs, row0MidExposureNs, row0MidExposureNs, levelHorizon};
+        if (row0MidExposureNs <= 0 || rawHeight == 0)
+            return {row0MidExposureNs, row0MidExposureNs, row0MidExposureNs, levelHorizon};
         const double invH = 1.0 / double(rawHeight);
         const int64_t startNs = row0MidExposureNs + int64_t(std::llround(double(fullSensorSkewNs) * double(cropY) * invH));
         const int64_t endNs = row0MidExposureNs +

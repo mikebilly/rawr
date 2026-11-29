@@ -75,6 +75,9 @@ class VideoOutput final {
     // presentTimeNs (CLOCK_MONOTONIC) becomes the encoded frame's PTS when the
     // driver supports display timing; 0 keeps the queue-time timestamp.
     VkResult present(VkQueue queue, uint32_t frameSlot, uint32_t imageIndex, uint64_t presentTimeNs);
+    // Hands an acquired YUV output image back unencoded (stabiliser look-ahead warm-up: the frame is not due yet).
+    // Its encoder buffer returns to the front of the ready queue. False outside YUV mode (no cancel there).
+    bool cancel(uint32_t imageIndex);
     // Whether present() stamps frames with the caller's time.
     bool stampsPresentTime() const noexcept;
     // CLOCK_MONOTONIC at start(). Frames captured earlier predate the recording.

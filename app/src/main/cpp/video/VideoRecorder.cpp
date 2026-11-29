@@ -17,6 +17,7 @@
 #include "tonemap_video_rgb10a2.h"
 #include "tonemap_video_rgba8.h"
 #include "geometry/Stabilizer.h"
+#include "geometry/StabilizerTuning.h"
 #include "video/VideoOutput.h"
 #include "vulkan/VulkanContext.h"
 namespace rawrcam::video {
@@ -57,6 +58,9 @@ std::optional<VideoFastPath::Warp> VideoRecorder::computeStabilizerWarp(bool fas
     geom.levelHorizon = engine.levelHorizon();
     geom.focalPx = timing.focalPx;
     geom.stabZoom = engine.stabZoom();
+    const auto tuning = stabilizerTuning();
+    geom.wideRoll = tuning.wideRoll;
+    engine.setOisHybrid(tuning.oisHybrid);
 
     constexpr int32_t kApron = 8;
     const int32_t left = int32_t(geom.cropX) - int32_t(kept.x) - kApron;
@@ -75,7 +79,7 @@ std::optional<VideoFastPath::Warp> VideoRecorder::computeStabilizerWarp(bool fas
         horizonScaleNs_ = query.midTimeNs;
     }
 
-    const auto motion = engine.sampleFrame(query);
+    const auto motion = engine.sampleFrame(query, timing.lookaheadNs);
     if (query.midTimeNs - stabEnvNs_ > 500'000'000 || query.midTimeNs < stabEnvNs_) {
         smoothedLambda_ = 1.0f;
         smoothedRoomX_ = smoothedRoomY_ = smoothedRoomRoll_ = 0.0f;

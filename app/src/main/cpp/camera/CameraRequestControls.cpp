@@ -12,6 +12,8 @@
 #include "camera/CameraWorkarounds.h"
 #include "camera/CameraRequestCadence.h"
 #include "camera/StillFocus.h"
+#include "geometry/Stabilizer.h"
+#include "geometry/StabilizerTuning.h"
 #include "camera/ViewfinderExposure.h"
 #include "camera/WhiteBalanceMath.h"
 
@@ -283,7 +285,11 @@ CameraControlApplyResult applyCameraControlState(CameraRequest* request, const C
     else
         (void)request->setU8(ACAMERA_STATISTICS_FACE_DETECT_MODE, 1, &faceDetect);
 
-    const uint8_t ois = (state.capabilities.oisSupported && state.oisEnabled)
+    // The app turns OIS off while the gyro stabiliser runs (OIS + full EIS doubled the fine jitter). The
+    // debug.rawr.stab_ois_hybrid switch keeps it on instead: the stabiliser then leaves fast pitch/yaw to the lens.
+    const bool oisHybrid =
+        rawrcam::geometry::stabilizerTuning().oisHybrid && rawrcam::geometry::stabilizerEngine().enabled();
+    const uint8_t ois = (state.capabilities.oisSupported && (state.oisEnabled || oisHybrid))
                             ? ACAMERA_LENS_OPTICAL_STABILIZATION_MODE_ON
                             : ACAMERA_LENS_OPTICAL_STABILIZATION_MODE_OFF;
     (void)request->setU8(ACAMERA_LENS_OPTICAL_STABILIZATION_MODE, 1, &ois);

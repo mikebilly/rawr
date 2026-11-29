@@ -1,4 +1,5 @@
 #include "geometry/Stabilizer.h"
+#include "geometry/StabilizerTuning.h"
 
 #include <cassert>
 #include <cmath>
@@ -261,6 +262,128 @@ void testHorizonLevellingAnd1080pFallback() {
     assert(afterNan.valid && afterNan.midShake.finite());
 }
 
+StabilizerGeometryInput geometry4k(bool wideRoll) {
+    StabilizerGeometryInput g{};
+    g.rawWidth = 4096;
+    g.rawHeight = 2560;
+    g.cropX = 128;
+    g.cropY = 200;
+    g.sourceWidth = 3840;
+    g.sourceHeight = 2160;
+    g.outputWidth = 3840;
+    g.outputHeight = 2160;
+    g.sensorScale = 1;
+    g.warpShaderAvailable = true;
+    g.turnShaderAvailable = true;
+    g.levelHorizon = false;
+    g.focalPx = 2800.0f;
+    g.stabZoom = 1.10f;
+    g.wideRoll = wideRoll;
+    return g;
+}
+
+void testWideRollBudget() {
+    // The budget helper: old cap ~1.1 deg (35% of the 0.055 rad search bound), wide 60% capped at ~3.4 deg.
+    assert(near(unlevelledRollRoom(0.055f, false), 0.01925f, 1.0e-5f));
+    assert(near(unlevelledRollRoom(0.10f, true), 0.060f, 1.0e-5f));
+    assert(near(unlevelledRollRoom(0.05f, true), 0.030f, 1.0e-5f));
+
+    // A walking roll sway of 0.05 rad (2.9 deg) without horizon levelling.
+    StabilizerFrameMotion motion{};
+    motion.valid = true;
+    for (auto& q : motion.sliceQuats) q = Quat::expMap({0.0f, 0.0f, 0.05f});
+    motion.midShake = {0.0f, 0.0f, 0.05f};
+    float rx = 0, ry = 0, rrOld = 0, rrWide = 0;
+    const auto oldPlan = solveStabilizerWarp(geometry4k(false), motion, 1.0f / 1.10f, rx, ry, rrOld);
+    const auto widePlan = solveStabilizerWarp(geometry4k(true), motion, 1.0f / 1.10f, rx, ry, rrWide);
+    assert(oldPlan.active && widePlan.active && oldPlan.subpixel && widePlan.subpixel);
+    assert(near(rrOld, 0.01925f, 1.0e-3f));
+    assert(near(rrWide, 0.060f, 1.0e-3f));
+    // Old: the roll is clipped to ~1.1 deg, most of the sway stays in the video. Wide: corrected in full.
+    assert(near(std::fabs(oldPlan.appliedRollRad), 0.01925f, 1.0e-3f));
+    assert(near(std::fabs(widePlan.appliedRollRad), 0.05f, 1.0e-3f));
+    assert(widePlan.dampingLambda > 0.999f);
+    // The wide roll still keeps every corner inside the sensor margin.
+    for (float rn : {0.0f, 0.5f, 1.0f}) {
+        for (float ox : {128.5f, 2048.0f, 3967.5f}) {
+            const float oy = 200.5f + rn * 2159.0f;
+            float sx = 0, sy = 0;
+            evalWarpHomography(widePlan, ox, oy, rn, sx, sy);
+            assert(sx > 8.0f && sx < 4088.0f && sy > 8.0f && sy < 2552.0f);
+        }
+    }
+}
+
+void testOisHybridLeavesFastPitchYawToTheLens() {
+    // 10 Hz tremor on yaw (device X) and roll (device Z). Without the hybrid the warp cancels both; with it the
+    // lens OIS is assumed to remove fast yaw, so the warp leaves it (cancelling it again doubled the jitter) but
+    // still cancels roll, which the lens cannot.
+    float yawCorrection[2] = {0, 0}, rollCorrection[2] = {0, 0};
+    for (int hybrid = 0; hybrid < 2; ++hybrid) {
+        StabilizerEngine engine;
+        engine.setEnabled(true);
+        engine.setConfig(1.8f, false);
+        engine.setOisHybrid(hybrid == 1);
+        assert(engine.oisHybrid() == (hybrid == 1));
+        engine.setRoom(0.1f, 0.1f, 0.05f);
+        int64_t t = 1'000'000'000LL;
+        for (int i = 0; i < 800; ++i, t += 2'500'000LL) {
+            const float sec = float(i) * 0.0025f;
+            const float w = 2.0f * kPi * 10.0f * 0.004f * std::cos(2.0f * kPi * 10.0f * sec);
+            engine.pushGyro(t, w, 0.0f, w);
+            if (i > 400) {
+                const auto m = engine.sampleFrame({t, t, t, false});
+                assert(m.valid && m.midShake.finite());
+                yawCorrection[hybrid] = std::max(yawCorrection[hybrid], std::fabs(m.midShake.y));
+                rollCorrection[hybrid] = std::max(rollCorrection[hybrid], std::fabs(m.midShake.z));
+            }
+        }
+    }
+    assert(yawCorrection[0] > 0.003f);                       // plain: cancels the 0.004 rad tremor
+    assert(yawCorrection[1] < 0.35f * yawCorrection[0]);    // hybrid: leaves most of it to the lens
+    assert(rollCorrection[1] > 0.8f * rollCorrection[0]);   // roll still corrected
+}
+
+void testLookaheadAnticipatesAndReducesPanLag() {
+    // 1.5 s still, then a steady 0.5 rad/s yaw pan. All gyro data is in (the recorder renders late).
+    StabilizerEngine engine;
+    engine.setEnabled(true);
+    engine.setConfig(1.8f, false);
+    engine.setRoom(0.3f, 0.3f, 0.05f);
+    constexpr int64_t dtNs = 2'500'000;
+    const int64_t t0 = 1'000'000'000LL;
+    const int64_t panStart = t0 + 1'500'000'000LL;
+    int64_t t = t0;
+    for (int i = 0; i < 1200; ++i, t += dtNs) engine.pushGyro(t, t >= panStart ? -0.5f : 0.0f, 0.0f, 0.0f);
+
+    auto query = [&](int64_t at, int64_t lookahead) {
+        const auto m = engine.sampleFrame({at, at, at, false}, lookahead);
+        assert(m.valid && m.midShake.finite());
+        return m.midShake.y;
+    };
+    constexpr int64_t kWindow = 250'000'000LL;  // 15 frames at 60 fps
+    // 60 ms before the pan: the causal path cannot know; the look-ahead path is already easing into it.
+    const int64_t before = panStart - 60'000'000LL;
+    assert(std::fabs(query(before, 0)) < 1.0e-4f);
+    assert(std::fabs(query(before, kWindow)) > 2.0e-4f);
+    // 0.6 s into the pan: the look-ahead path trails the camera less (smaller correction = less lag).
+    const int64_t during = panStart + 600'000'000LL;
+    const float causalLag = std::fabs(query(during, 0));
+    const float aheadLag = std::fabs(query(during, kWindow));
+    assert(aheadLag < causalLag);
+}
+
+void testTuningClamp() {
+    assert(clampLookaheadFrames(0) == 0);
+    assert(clampLookaheadFrames(-3) == 0);
+    assert(clampLookaheadFrames(2) == 4);
+    assert(clampLookaheadFrames(15) == 15);
+    assert(clampLookaheadFrames(99) == 30);
+    // Host build: no system properties, the defaults apply.
+    const auto tuning = stabilizerTuning();
+    assert(tuning.wideRoll && !tuning.oisHybrid && tuning.lookaheadFrames == 0 && tuning.oisDiagnostics);
+}
+
 }  // namespace
 
 int main() {
@@ -270,6 +393,10 @@ int main() {
     testWalkingTremorAttenuationAndNoPanBounce();
     testRollingShutterWhipPanAndMarginGuarantee();
     testHorizonLevellingAnd1080pFallback();
+    testWideRollBudget();
+    testOisHybridLeavesFastPitchYawToTheLens();
+    testLookaheadAnticipatesAndReducesPanLag();
+    testTuningClamp();
     std::puts("stabilizer_test: ALL PASSED");
     return 0;
 }
