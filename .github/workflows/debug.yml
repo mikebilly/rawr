@@ -48,7 +48,7 @@ jobs:
             exit 0
           fi
           mkdir -p tmp/host-tests
-          for t in video_acquire_policy_test video_encoder_prewarm_policy_test sensor_mode_fps_policy_test; do
+          for t in video_acquire_policy_test video_encoder_prewarm_policy_test sensor_mode_fps_policy_test stabilizer_test; do
             c++ -std=c++20 -Wall -Wextra -Werror -UNDEBUG -Iapp/src/main/cpp \
               tests/native/$t.cpp -o tmp/host-tests/$t
             tmp/host-tests/$t

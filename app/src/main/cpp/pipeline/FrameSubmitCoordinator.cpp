@@ -67,20 +67,37 @@ int64_t encoderTimestampNs(const rawrcam::metadata::FrameMetadataSnapshot& metad
     return static_cast<int64_t>(sensorNs) - offset;
 }
 
-// Gyro stabilisation looks up the shake at this frame's capture time: the middle of its exposure (and of a ~8 ms
-// readout), on CLOCK_BOOTTIME like the gyro; and the lens focal in RAW pixels to turn angles into a shift.
+// Gyro stabilisation looks up the 3D rotation across each frame's rolling-shutter readout window on CLOCK_BOOTTIME,
+// updates camera sensor orientation / facing, and resolves live focal length in RAW pixels (supporting continuous zoom).
 void markStabilizerFrame(const rawrcam::metadata::FrameMetadataSnapshot& metadata, uint64_t sensorNs,
                          uint32_t rawWidth) {
-    if (!rawrcam::geometry::stabilizerEnabled().load(std::memory_order_relaxed)) return;
+    auto& engine = rawrcam::geometry::stabilizerEngine();
+    if (!engine.enabled()) return;
     const auto* c = metadata.cameraContext.get();
+    if (c) {
+        engine.setCameraAxes(c->geometry.sensorOrientationDegrees, c->lensFacing);
+    }
     const bool boottime = c && c->sensorTimestampRealtime;
     const int64_t toBoot = boottime ? 0 : clockNs(CLOCK_BOOTTIME) - clockNs(CLOCK_MONOTONIC);
-    rawrcam::geometry::stabilizerFrameTimeNs().store(
-        static_cast<int64_t>(sensorNs) + toBoot + metadata.exposureTimeNs / 2 + 4'000'000, std::memory_order_relaxed);
+    const int64_t row0MidExposureNs = static_cast<int64_t>(sensorNs) + toBoot + metadata.exposureTimeNs / 2;
+    const int64_t skewNs = metadata.rollingShutterSkewNs > 0 ? metadata.rollingShutterSkewNs : 8'000'000LL;
     float focalPx = 0.0f;
-    if (c && !c->availableFocalLengthsMm.empty() && c->sensorPhysicalSizeMm[0] > 0.0f && rawWidth > 0)
-        focalPx = c->availableFocalLengthsMm.front() / c->sensorPhysicalSizeMm[0] * float(rawWidth);
-    rawrcam::geometry::stabilizerFocalPx().store(focalPx, std::memory_order_relaxed);
+    if (c && c->sensorPhysicalSizeMm[0] > 0.0f && rawWidth > 0) {
+        const float focalMm = (metadata.focalLengthMm && *metadata.focalLengthMm > 0.0f)
+                                  ? *metadata.focalLengthMm
+                                  : (!c->availableFocalLengthsMm.empty() ? c->availableFocalLengthsMm.front() : 0.0f);
+        float activeWidthMm = c->sensorPhysicalSizeMm[0];
+        if (c->geometry.pixelArrayWidth > 0 && rawrcam::metadata::validRect(c->geometry.activeArray)) {
+            const uint32_t activeW = rawrcam::metadata::rectWidth(c->geometry.activeArray);
+            if (activeW > 0 && activeW <= c->geometry.pixelArrayWidth) {
+                activeWidthMm *= float(activeW) / float(c->geometry.pixelArrayWidth);
+            }
+        }
+        if (focalMm > 0.0f && activeWidthMm > 0.0f) {
+            focalPx = focalMm / activeWidthMm * float(rawWidth);
+        }
+    }
+    rawrcam::geometry::stabilizerLiveFrame().store({row0MidExposureNs, skewNs, focalPx});
 }
 }  // namespace
 
@@ -766,39 +783,41 @@ void FrameSubmitCoordinator::submitSplitVideoAndMonitor(const SubmitParams& para
         videoOutput_->setDcpProfile(metadata.cameraContext ? metadata.cameraContext->dcpProfile : nullptr,
                                     params.colorState->calibrationWeight1);
         markStabilizerFrame(metadata, params.timestampNs, config_.rawWidth);
+        std::function<void(VkCommandBuffer, VkImageView, uint32_t, uint32_t)> sceneMeter;
+        if (diagnosticsPort_.sceneKeyMeteringEnabled()) {
+            const auto outExtent = videoOutput_->extent();
+            sceneMeter = [&](VkCommandBuffer cmd, VkImageView view, uint32_t width, uint32_t height) {
+                // Spot, focus, and WB sample are on the full frame; the video image is its record crop
+                // (computed against the full video output extent, even when `view` is the half-res meter target).
+                const auto* cc = metadata.cameraContext.get();
+                const auto kept = cc ? rawrcam::video::contextKeptArea(config_.rawWidth, config_.rawHeight, *cc,
+                                                                        videoHighFps_.load(std::memory_order_relaxed))
+                                     : rawrcam::video::VideoKeptArea{};
+                const auto crop = rawrcam::video::videoSourceRect(
+                    config_.rawWidth, config_.rawHeight, outExtent.width, outExtent.height, kept,
+                    rawrcam::video::videoResampleEnabled());
+                const auto toCrop = [&](const std::array<float, 4>& source) {
+                    std::array<float, 4> out{};
+                    if (!(source[2] > source[0]) || crop.width <= 0 || crop.height <= 0) return out;
+                    for (int i = 0; i < 4; ++i) {
+                        const bool x = (i % 2) == 0;
+                        const float raw = source[i] * float(x ? config_.rawWidth : config_.rawHeight);
+                        const float origin = float(x ? crop.x : crop.y);
+                        const float extent = float(x ? crop.width : crop.height);
+                        out[i] = std::clamp((raw - origin) / extent, 0.0f, 1.0f);
+                    }
+                    if (!(out[2] > out[0] && out[3] > out[1])) out = {};
+                    return out;
+                };
+                resources_.recorder()->recordSceneExposure(
+                    cmd, slotIndex, view, width, height, params.sensorToSrgb, params.wb,
+                    toCrop(diagnosticsPort_.sceneMeteringSpot()), diagnosticsPort_.sceneMeteringWeighting(),
+                    toCrop(diagnosticsPort_.sceneMeteringFocus()), toCrop(diagnosticsPort_.sceneWbSample()));
+            };
+        }
         videoOutput_->record(current, slotIndex, *acquired.videoIndex, config_.rawWidth, config_.rawHeight, frame,
                              cameraToAp1, tone, performanceTracker_, acquired.swapIndex.has_value(), splitSubmit,
-                             [&](VkCommandBuffer cmd, VkImageView view, uint32_t width, uint32_t height) {
-                                 if (!diagnosticsPort_.sceneKeyMeteringEnabled()) return;
-                                 // Spot and focus are on the full frame; the video image is its record crop.
-                                 const auto* cc = metadata.cameraContext.get();
-                                 const auto kept =
-                                     cc ? rawrcam::video::contextKeptArea(config_.rawWidth, config_.rawHeight, *cc,
-                                                                          videoHighFps_.load(std::memory_order_relaxed))
-                                        : rawrcam::video::VideoKeptArea{};
-                                 const auto crop = rawrcam::video::videoSourceRect(
-                                     config_.rawWidth, config_.rawHeight, width, height, kept,
-                                     rawrcam::video::videoResampleEnabled());
-                                 const auto toCrop = [&](const std::array<float, 4>& source) {
-                                     std::array<float, 4> out{};
-                                     if (!(source[2] > source[0]) || crop.width <= 0 || crop.height <= 0) return out;
-                                     for (int i = 0; i < 4; ++i) {
-                                         const bool x = (i % 2) == 0;
-                                         const float raw = source[i] * float(x ? config_.rawWidth : config_.rawHeight);
-                                         const float origin = float(x ? crop.x : crop.y);
-                                         const float extent = float(x ? crop.width : crop.height);
-                                         out[i] = std::clamp((raw - origin) / extent, 0.0f, 1.0f);
-                                     }
-                                     if (!(out[2] > out[0] && out[3] > out[1])) out = {};
-                                     return out;
-                                 };
-                                 resources_.recorder()->recordSceneExposure(
-                                     cmd, slotIndex, view, width, height, params.sensorToSrgb, params.wb,
-                                     toCrop(diagnosticsPort_.sceneMeteringSpot()),
-                                     diagnosticsPort_.sceneMeteringWeighting(),
-                                     toCrop(diagnosticsPort_.sceneMeteringFocus()),
-                                     toCrop(diagnosticsPort_.sceneWbSample()));
-                             });
+                             sceneMeter);
         if (!directBuffer && !bridgeCopy) {
             releaseRawInputImage(current, *acquired.raw, vulkanContext_.queueFamily(),
                                  VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_READ_BIT);

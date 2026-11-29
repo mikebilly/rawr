@@ -14,6 +14,8 @@
 
 #include "video_fast_turn_nv12.h"
 #include "video_fast_turn_p010.h"
+#include "video_fast_warp_nv12.h"
+#include "video_fast_warp_p010.h"
 #include "video_fast_yuv_nv12.h"
 #include "video_fast_yuv_p010.h"
 #include "vulkan/HostMemory.h"
@@ -38,9 +40,10 @@ struct Params {
     float shaper[4];
     uint32_t yuv0[4];
     uint32_t yuv1[4];
-    float warp[4];  // VIDEO_FAST_WARP: cos, sin, shift x, shift y
+    float warp[4];         // cx, cy (sensor pixels), focalPx, invOutHeight
+    float warpRows[15][4]; // 5 vertical rolling-shutter slices x 3 rows of 3x3 M_k
 };
-static_assert(sizeof(Params) == 80);
+static_assert(sizeof(Params) == 320);
 constexpr VkDeviceSize kMaxLscBytes = 256 * 1024;
 // Shaper domain: white-balanced camera RGB in [0, kShaperMax], log2 with a
 // linear toe below kShaperToe. HL off clamps every channel to the lowest WB
@@ -193,7 +196,15 @@ VideoFastPath::VideoFastPath(VkPhysicalDevice physical, VkDevice device, uint32_
         makePipeline(tenBit ? video_fast_yuv_p010_spv : video_fast_yuv_nv12_spv,
                      tenBit ? video_fast_yuv_p010_spv_size : video_fast_yuv_nv12_spv_size, pipeline_,
                      "fast path pipeline");
-        // The stabilised variant is optional: without it the recording runs unstabilised.
+        // Sub-pixel 3D homography + rolling-shutter pipeline (Standard/Strong) and wider horizon-levelling variant.
+        try {
+            makePipeline(tenBit ? video_fast_warp_p010_spv : video_fast_warp_nv12_spv,
+                         tenBit ? video_fast_warp_p010_spv_size : video_fast_warp_nv12_spv_size, warpPipeline_,
+                         "fast path warp pipeline");
+        } catch (const std::exception& e) {
+            warpPipeline_ = VK_NULL_HANDLE;
+            __android_log_print(ANDROID_LOG_WARN, "RawrNativeVideo", "VIDEO_FAST_WARP_UNAVAILABLE %s", e.what());
+        }
         try {
             makePipeline(tenBit ? video_fast_turn_p010_spv : video_fast_turn_nv12_spv,
                          tenBit ? video_fast_turn_p010_spv_size : video_fast_turn_nv12_spv_size, turnPipeline_,
@@ -242,7 +253,9 @@ void VideoFastPath::destroy() noexcept {
     destroyHostBuffer(gridUpload_);
     if (pool_) vkDestroyDescriptorPool(device_, pool_, nullptr);
     if (pipeline_) vkDestroyPipeline(device_, pipeline_, nullptr);
+    if (warpPipeline_) vkDestroyPipeline(device_, warpPipeline_, nullptr);
     if (turnPipeline_) vkDestroyPipeline(device_, turnPipeline_, nullptr);
+    warpPipeline_ = VK_NULL_HANDLE;
     turnPipeline_ = VK_NULL_HANDLE;
     if (pipelineLayout_) vkDestroyPipelineLayout(device_, pipelineLayout_, nullptr);
     if (setLayout_) vkDestroyDescriptorSetLayout(device_, setLayout_, nullptr);
@@ -313,6 +326,7 @@ void VideoFastPath::record(VkCommandBuffer command, uint32_t frameSlot, const Vi
     tone.monitorEnabled = false;
     tone.frameSlot = frameSlot;
     bake.record(tone);
+    const bool needMeterBarrier = meterEnabled || !meterInitialized_[frameSlot];
     VkImageMemoryBarrier preBarriers[2] = {
         imageBarrier(lut_.image, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_GENERAL, VK_ACCESS_SHADER_WRITE_BIT,
                      VK_ACCESS_SHADER_READ_BIT),
@@ -329,8 +343,9 @@ void VideoFastPath::record(VkCommandBuffer command, uint32_t frameSlot, const Vi
     acquire.buffer = target.buffer;
     acquire.size = VK_WHOLE_SIZE;
     vkCmdPipelineBarrier(command, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
-                         VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 0, nullptr, 1, &acquire, meterEnabled ? 2u : 1u,
-                         preBarriers);
+                         VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 0, nullptr, 1, &acquire,
+                         needMeterBarrier ? 2u : 1u, preBarriers);
+    if (!meterEnabled) meterInitialized_[frameSlot] = true;
     // Stage timing: "demosaic" holds the bake, "tonemap" the fused pass; the rest is empty.
     if (stagePool) {
         for (uint32_t q : {13u, 0u, 1u, 2u, 3u, 4u, 5u, 10u, 11u, 14u})
@@ -355,15 +370,43 @@ void VideoFastPath::record(VkCommandBuffer command, uint32_t frameSlot, const Vi
     params.yuv1[0] = target.swapUV;
     params.yuv1[1] = monitorEnabled ? 1u : 0u;
     params.yuv1[2] = meterEnabled ? 1u : 0u;
-    // Horizon levelling (turn and zoom) runs the turned variant; plain stabilisation moves the crop of the regular
-    // pass in even steps (the CFA phase), which costs nothing.
-    const bool turned = warp != nullptr && warp->turn && turnPipeline_ != VK_NULL_HANDLE;
-    const int32_t cropShiftX = (warp != nullptr && !turned) ? int32_t(warp->shiftX) & ~1 : 0;
-    const int32_t cropShiftY = (warp != nullptr && !turned) ? int32_t(warp->shiftY) & ~1 : 0;
-    params.warp[0] = turned ? warp->cosAngle : 1.0f;
-    params.warp[1] = turned ? warp->sinAngle : 0.0f;
-    params.warp[2] = turned ? warp->shiftX : 0.0f;
-    params.warp[3] = turned ? warp->shiftY : 0.0f;
+    VkPipeline selectedPipeline = pipeline_;
+    bool subpixelWarp = false;
+    if (warp != nullptr && warp->active && warp->subpixel) {
+        if (warp->horizonLevelling && turnPipeline_ != VK_NULL_HANDLE) {
+            selectedPipeline = turnPipeline_;
+            subpixelWarp = true;
+        } else if (warpPipeline_ != VK_NULL_HANDLE) {
+            selectedPipeline = warpPipeline_;
+            subpixelWarp = true;
+        } else if (turnPipeline_ != VK_NULL_HANDLE) {
+            selectedPipeline = turnPipeline_;
+            subpixelWarp = true;
+        }
+    }
+    const int32_t cropShiftX = (warp != nullptr && warp->active && !subpixelWarp) ? (warp->evenShiftX & ~1) : 0;
+    const int32_t cropShiftY = (warp != nullptr && warp->active && !subpixelWarp) ? (warp->evenShiftY & ~1) : 0;
+    if (subpixelWarp) {
+        params.warp[0] = warp->centerX;
+        params.warp[1] = warp->centerY;
+        params.warp[2] = warp->focalPx;
+        params.warp[3] = warp->invOutHeight;
+        for (std::size_t r = 0; r < 15u; ++r) {
+            for (std::size_t c = 0; c < 4u; ++c) {
+                params.warpRows[r][c] = warp->warpRows[r][c];
+            }
+        }
+    } else {
+        params.warp[0] = float(geometry.cropX()) + 0.5f * float(width_);
+        params.warp[1] = float(geometry.cropY()) + 0.5f * float(height_);
+        params.warp[2] = 1.0f;
+        params.warp[3] = 1.0f / std::max(float(height_), 1.0f);
+        for (std::size_t k = 0; k < rawrcam::geometry::kStabilizerSlices; ++k) {
+            params.warpRows[k * 3u + 0][0] = 1.0f;
+            params.warpRows[k * 3u + 1][1] = 1.0f;
+            params.warpRows[k * 3u + 2][2] = 1.0f;
+        }
+    }
     std::memcpy(params_[frameSlot].mapped, &params, sizeof(params));
 
     VkDescriptorImageInfo raw{VK_NULL_HANDLE, useBuffer ? dummyRaw_.view : frame.rawView, VK_IMAGE_LAYOUT_GENERAL};
@@ -420,7 +463,7 @@ void VideoFastPath::record(VkCommandBuffer command, uint32_t frameSlot, const Vi
     push.lscWidth = frame.lensShadingWidth;
     push.lscHeight = frame.lensShadingHeight;
     push.monitorEnabled = monitorEnabled ? 1u : 0u;
-    vkCmdBindPipeline(command, VK_PIPELINE_BIND_POINT_COMPUTE, turned ? turnPipeline_ : pipeline_);
+    vkCmdBindPipeline(command, VK_PIPELINE_BIND_POINT_COMPUTE, selectedPipeline);
     vkCmdBindDescriptorSets(command, VK_PIPELINE_BIND_POINT_COMPUTE, pipelineLayout_, 0, 1, &sets_[frameSlot], 0,
                             nullptr);
     vkCmdPushConstants(command, pipelineLayout_, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(push), &push);

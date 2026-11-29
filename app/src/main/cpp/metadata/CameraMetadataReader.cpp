@@ -298,6 +298,9 @@ std::optional<FrameMetadataSnapshot> readFrameMetadataSnapshot(const ACameraMeta
     if (const auto exposure = entry(result, ACAMERA_SENSOR_EXPOSURE_TIME);
         exposure && exposure->data.i64 && exposure->count >= 1)
         out.exposureTimeNs = exposure->data.i64[0];
+    if (const auto skew = entry(result, ACAMERA_SENSOR_ROLLING_SHUTTER_SKEW);
+        skew && skew->data.i64 && skew->count >= 1 && skew->data.i64[0] > 0)
+        out.rollingShutterSkewNs = skew->data.i64[0];
     if (const auto sensitivity = entry(result, ACAMERA_SENSOR_SENSITIVITY);
         sensitivity && sensitivity->data.i32 && sensitivity->count >= 1)
         out.sensitivity = sensitivity->data.i32[0];

@@ -47,7 +47,8 @@ class VideoDemosaic final {
         std::array<float, 9> cameraToLinearSrgb{};
     };
 
-    void record(VkCommandBuffer command, uint32_t frameSlot, const Frame& frame);
+    void record(VkCommandBuffer command, uint32_t frameSlot, const Frame& frame, int32_t cropShiftX = 0,
+                int32_t cropShiftY = 0);
     VkImageView outputView(uint32_t frameSlot) const noexcept { return outputs_[frameSlot].view; }
     VkImage outputImage(uint32_t frameSlot) const noexcept { return outputs_[frameSlot].image; }
     VkImageView clipStateView(uint32_t frameSlot) const noexcept { return clipStates_[frameSlot].view; }

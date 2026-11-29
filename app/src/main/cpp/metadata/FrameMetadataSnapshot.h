@@ -84,6 +84,7 @@ struct FrameMetadataSnapshot {
     RectI scalerCropRegion{};
     RectI rawCropRegion{};
     int64_t exposureTimeNs = 0;
+    int64_t rollingShutterSkewNs = 0;  // SENSOR_ROLLING_SHUTTER_SKEW (0 = unreported).
     int32_t sensitivity = 0;  // CaptureResult reported sensitivity.
 
     // Exact settings from the framework-owned copy of ACaptureRequest that

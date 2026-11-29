@@ -34,8 +34,8 @@ layout(local_size_x = VIDEO_QT, local_size_y = VIDEO_QT, local_size_z = 1) in;
 #define VIDEO_QUAD_CELL_RING 4
 #define VIDEO_RGB_CELL_RING 3
 #else
-#define VIDEO_QUAD_CELL_RING 2
-#define VIDEO_RGB_CELL_RING 1
+#define VIDEO_QUAD_CELL_RING 3
+#define VIDEO_RGB_CELL_RING 2
 #endif
 // The RGB tile reuses the shared memory of the plane and the RAW cache (built into registers first, then written
 // after a barrier), which keeps the workgroup's shared memory near the plain pass's and its occupancy up.
@@ -46,21 +46,38 @@ layout(local_size_x = VIDEO_QT, local_size_y = VIDEO_QT, local_size_z = 1) in;
 #endif
 
 layout(std140, binding = 2) uniform FastParams {
-    vec4 gains;   // rgb: WB gains; w: common channel ceiling (HL off clamp)
-    vec4 shaper;  // x: toe offset c; y: log2(c); z: 1 / (log2(max + c) - log2(c)); w: LUT size n
-    uvec4 yuv0;   // yOffsetWords, yStrideWords, cOffsetWords, cStrideWords
-    uvec4 yuv1;   // swapUV, monitorEnabled, meterEnabled
-    vec4 warp;    // VIDEO_FAST_WARP: scale * cos, scale * sin of the rotation; x, y shift in sensor pixels
+    vec4 gains;        // rgb: WB gains; w: common channel ceiling (HL off clamp)
+    vec4 shaper;       // x: toe offset c; y: log2(c); z: 1 / (log2(max + c) - log2(c)); w: LUT size n
+    uvec4 yuv0;        // yOffsetWords, yStrideWords, cOffsetWords, cStrideWords
+    uvec4 yuv1;        // swapUV, monitorEnabled, meterEnabled
+    vec4 warp;         // cx, cy (sensor pixels), focalPx, invOutHeight (1 / outHeight)
+    vec4 warpRows[15]; // 5 vertical rolling-shutter slices x 3 rows of 3x3 M_k = scale * R_shake(t_k)^T
 } fp;
 #include "video_quad_core.glsl"
 
 #ifdef VIDEO_FAST_WARP
-// Sensor position sampled for output position o (sensor pixels, centres at +0.5): rotation (and the levelling zoom,
-// scale < 1) about the record crop's centre, then the shift. Image axes: x right, y down; a positive angle turns x towards y.
+vec2 evalHomography(vec2 o, float rn) {
+    float s = clamp(rn, 0.0, 1.0) * 4.0;
+    int idx = min(int(floor(s)), 3);
+    float f = s - float(idx);
+    int b0 = idx * 3;
+    int b1 = b0 + 3;
+    vec3 r0 = mix(fp.warpRows[b0 + 0].xyz, fp.warpRows[b1 + 0].xyz, f);
+    vec3 r1 = mix(fp.warpRows[b0 + 1].xyz, fp.warpRows[b1 + 1].xyz, f);
+    vec3 r2 = mix(fp.warpRows[b0 + 2].xyz, fp.warpRows[b1 + 2].xyz, f);
+    vec3 v = vec3(o - fp.warp.xy, fp.warp.z);
+    float pz = max(dot(r2, v), fp.warp.z * 0.25);
+    float invZ = fp.warp.z / pz;
+    return fp.warp.xy + vec2(dot(r0, v), dot(r1, v)) * invZ;
+}
+
+// Sensor position sampled for output position o (sensor pixels, centres at +0.5): 3D pinhole perspective homography
+// interpolated across 5 vertical rolling-shutter slices, refined in 1 step to the sampled sensor row's readout time.
 vec2 warpSource(vec2 o) {
-    vec2 c = vec2(pc.cropX, pc.cropY) + 0.5 * vec2(pc.outWidth, pc.outHeight);
-    vec2 d = o - c;
-    return c + vec2(fp.warp.x * d.x - fp.warp.y * d.y, fp.warp.y * d.x + fp.warp.x * d.y) + fp.warp.zw;
+    float rn0 = (o.y - float(pc.cropY)) * fp.warp.w;
+    vec2 q0 = evalHomography(o, rn0);
+    float rn1 = (q0.y - float(pc.cropY)) * fp.warp.w;
+    return evalHomography(o, rn1);
 }
 
 ivec2 videoTileBase() {
@@ -117,7 +134,7 @@ void warpBuildRgb() {
 }
 
 vec3 warpRgbAt(ivec2 q) {
-    ivec2 local = q - gTileBase + ivec2(kRgbRing);
+    ivec2 local = clamp(q - gTileBase + ivec2(kRgbRing), ivec2(0), ivec2(kRgbSide - 1));
     int at = local.y * kRgbSide + local.x;
     vec2 rg = unpackHalf2x16(RGB_RG(at));
     vec2 b = unpackHalf2x16(RGB_B(at >> 1));

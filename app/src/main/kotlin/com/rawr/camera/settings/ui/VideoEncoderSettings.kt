@@ -252,10 +252,9 @@ private fun StabilisationGroup() {
     }
     SettingsGroup(
         title = "Stabilisation",
-        description = "Gyro stabilisation (gyro tracking from apos-fandango's Rawr X14U). Takes out hand shake (up/down, " +
-            "left/right) by moving the frame inside the sensor's spare area, so it needs a " +
-            "recording smaller than the sensor (4K or 1080p, not Open Gate) and works on the fast recording path " +
-            "only. The lens OIS is turned off while it runs. Don't stabilise the video again in Gyroflow."
+        description = "3D gyro stabilisation with sub-pixel perspective warp and rolling-shutter compensation. " +
+            "Stabilises pitch, yaw and roll inside the sensor's spare area (4K and 1080p; Open Gate keeps lens OIS " +
+            "on instead). Lens OIS is turned off while gyro stabilisation runs. Don't stabilise again in Gyroflow."
     ) {
         SettingsRow("Stabilisation", value = listOf("Off", "Standard", "Strong")[mode])
         CompactChoiceRow(listOf(0, 1, 2), mode, { listOf("Off", "Standard", "Strong")[it] }) {

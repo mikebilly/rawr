@@ -95,9 +95,9 @@ internal fun PhysicalCaptureLayout(
         }
     }
     LaunchedEffect(recordingNow) { if (!recordingNow) revealed = false }
-    // Gyro stabilisation (Settings > Video Encoder > Stabilisation): the gyro runs in video mode so its smoothed path
-    // is settled when recording starts; the recorder only applies it while recording.
-    StabilizerEffect(isVideo)
+    // Gyro stabilisation (Settings > Video Encoder > Stabilisation): runs in video modes that have spare sensor
+    // margin (4K / 1080p); Open Gate uses the full sensor and keeps hardware OIS active instead.
+    StabilizerEffect(videoBleed)
     // 17U: optional Do Not Disturb for the length of a recording (Settings > Video).
     val dndContext = androidx.compose.ui.platform.LocalContext.current
     androidx.compose.runtime.DisposableEffect(recordingNow) {
@@ -274,14 +274,24 @@ private fun StabilizerEffect(isVideo: Boolean) {
     var levelHorizon by androidx.compose.runtime.remember {
         androidx.compose.runtime.mutableStateOf(com.rawr.camera.video.StabilizerSensor.levelHorizon(context))
     }
+    var resumed by androidx.compose.runtime.remember {
+        androidx.compose.runtime.mutableStateOf(false)
+    }
     androidx.lifecycle.compose.LifecycleResumeEffect(Unit) {
         mode = com.rawr.camera.video.StabilizerSensor.mode(context)
         levelHorizon = com.rawr.camera.video.StabilizerSensor.levelHorizon(context)
-        onPauseOrDispose { }
+        resumed = true
+        onPauseOrDispose { resumed = false }
     }
     val sensor = androidx.compose.runtime.remember { com.rawr.camera.video.StabilizerSensor(context) }
-    androidx.compose.runtime.DisposableEffect(isVideo, mode, levelHorizon) {
-        sensor.configure(isVideo && mode > 0, com.rawr.camera.video.StabilizerSensor.smoothingSeconds(mode), levelHorizon)
+    androidx.compose.runtime.LaunchedEffect(resumed, isVideo, mode, levelHorizon) {
+        sensor.configure(
+            resumed && isVideo && mode > 0,
+            com.rawr.camera.video.StabilizerSensor.smoothingSeconds(mode),
+            levelHorizon
+        )
+    }
+    androidx.compose.runtime.DisposableEffect(Unit) {
         onDispose { sensor.close() }
     }
 }

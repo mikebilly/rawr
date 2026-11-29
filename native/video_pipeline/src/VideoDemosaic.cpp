@@ -495,7 +495,8 @@ void VideoDemosaic::destroy() noexcept {
     descriptorLayout_ = VK_NULL_HANDLE;
 }
 
-void VideoDemosaic::record(VkCommandBuffer command, uint32_t frameSlot, const Frame& frame) {
+void VideoDemosaic::record(VkCommandBuffer command, uint32_t frameSlot, const Frame& frame, int32_t cropShiftX,
+                           int32_t cropShiftY) {
     if (frameSlot >= outputs_.size() || (!frame.rawBuffer && !frame.rawView) || frame.cfa > 3u || frame.white <= 0.0f)
         throw std::invalid_argument("video demosaic frame invalid");
     const VkDevice device = context_.device;
@@ -619,8 +620,13 @@ void VideoDemosaic::record(VkCommandBuffer command, uint32_t frameSlot, const Fr
     // The fractional reduction demosaics the whole record area 1:1.
     push.outWidth = resample_ ? sourceWidth_ : outputWidth_;
     push.outHeight = resample_ ? sourceHeight_ : outputHeight_;
-    push.cropX = cropX_;
-    push.cropY = cropY_;
+    // Even-aligned shift inside [0, rawExtent - sourceExtent] keeps the CFA phase intact.
+    const int32_t maxCropX = std::max(0, int32_t(rawWidth_) - int32_t(sourceWidth_)) & ~1;
+    const int32_t maxCropY = std::max(0, int32_t(rawHeight_) - int32_t(sourceHeight_)) & ~1;
+    const uint32_t shiftedCropX = uint32_t(std::clamp(int32_t(cropX_) + (cropShiftX & ~1), 0, maxCropX));
+    const uint32_t shiftedCropY = uint32_t(std::clamp(int32_t(cropY_) + (cropShiftY & ~1), 0, maxCropY));
+    push.cropX = shiftedCropX;
+    push.cropY = shiftedCropY;
     push.pattern = frame.cfa;
     push.stridePixels = frame.rawStridePixels;
     push.bufferEnabled = useBuffer ? 1u : 0u;

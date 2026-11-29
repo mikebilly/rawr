@@ -1,5 +1,7 @@
 #pragma once
+#include <cstdint>
 #include <functional>
+#include <optional>
 
 #include "diagnostics/timing/GpuTimingTracker.h"
 #include "geometry/LensDistortion.h"
@@ -28,6 +30,11 @@ class VideoRecorder final {
         rawr::post::StillDistortionCorrection correction{};
         bool valid = false;
     } distortionCache_;
+    std::optional<VideoFastPath::Warp> computeStabilizerWarp(bool fastPathActive);
+    float horizonScale_ = 1.0f / 1.10f;
+    int64_t horizonScaleNs_ = 0;
+    int32_t fallbackShift_[2] = {0, 0};
+    int64_t fallbackShiftNs_ = 0;
     VideoProcessingResources& resources_;
     VideoOutput& output_;
 };
