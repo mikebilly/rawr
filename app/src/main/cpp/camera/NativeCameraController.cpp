@@ -1,3 +1,4 @@
+#include "geometry/StabilizerTuning.h"
 #include "camera/NativeCameraController.h"
 #include "camera/JavaCameraDriver.h"
 #include "capture/BurstLimits.h"
@@ -1042,6 +1043,7 @@ struct NativeCameraController::Impl final : CameraEventSink {
             : sharedControls ? (hadCamera ? &previousControl : (sharedStartIntent ? &*sharedStartIntent : nullptr))
             : saved != controlByCamera.end() ? &saved->second : nullptr;
         control = deviceSession.initialControls(route);
+        rawrcam::geometry::stabilizerOisReported().store(-1, std::memory_order_relaxed);  // new camera: unknown
         // The first repeating request is built before the next tick refreshes these: a reopen in video mode
         // must not start (and possibly record) with photo cadence and CONTINUOUS_PICTURE AF.
         control.videoMode = cadencePolicy.videoMode();
@@ -2199,6 +2201,8 @@ struct NativeCameraController::Impl final : CameraEventSink {
         std::lock_guard<std::mutex> lock(mutex);
         oisEnabledPreference = enabled;
         control.oisEnabled = enabled;
+        // Unknown until a result shows the new mode: a recording starting meanwhile must not trust the old one.
+        rawrcam::geometry::stabilizerOisReported().store(-1, std::memory_order_relaxed);
         diag(std::string("CAMERA_OIS_PREFERENCE enabled=") + (enabled ? "true" : "false") +
              " supported=" + (control.capabilities.oisSupported ? "true" : "false"));
         submitRepeatingLocked();

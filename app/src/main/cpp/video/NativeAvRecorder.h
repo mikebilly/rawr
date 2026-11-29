@@ -118,6 +118,7 @@ private:
     std::thread videoThread_;
     std::atomic<bool> audioRunning_{false};
     std::atomic<int64_t> audioCutoffBootNs_{0};
+    std::atomic<bool> encodedAudioPacketsAtomic_{false};  // some audio reached the encoder or file
     std::atomic<bool> stopRequested_{false};
     bool started_ = false;
     mutable std::mutex muxerMutex_;

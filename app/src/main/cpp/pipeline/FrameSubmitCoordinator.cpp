@@ -188,7 +188,7 @@ void FrameSubmitCoordinator::releaseLookahead() noexcept {
 
 void FrameSubmitCoordinator::drainLookahead() noexcept {
     const int64_t windowNs = lookaheadDrainBudgetNs_.load(std::memory_order_relaxed);
-    if (windowNs <= 0 || !videoOutput_ || !videoOutput_->ready()) return;
+    if (windowNs <= 0) return;  // no ring in this recording, or its drain already ran
     std::unique_lock<std::mutex> lock(lookaheadDrainMutex_);
     lookaheadDrain_.store(1);
     const auto budget = std::chrono::nanoseconds(std::min<int64_t>(windowNs + 400'000'000, 2'000'000'000));
@@ -246,6 +246,11 @@ rawrcam::video::VideoLookahead* FrameSubmitCoordinator::lookaheadForRecording() 
     lookaheadIntervalRejects_ = 0;
     lookaheadDrained_ = false;
     lookaheadDrainBudgetNs_.store(0, std::memory_order_relaxed);
+    {
+        // A drain left over from the previous recording (timed out mid-step) must not stop this one.
+        std::lock_guard<std::mutex> lock(lookaheadDrainMutex_);
+        if (lookaheadDrain_.load() != 1) lookaheadDrain_.store(0);
+    }
     const int frames = rawrcam::geometry::stabilizerTuning().lookaheadFrames;
     // Only when the warp can apply to this recording's geometry: otherwise the ring would cost memory, a late
     // viewfinder and the clip's last frames for nothing.
@@ -867,7 +872,7 @@ void FrameSubmitCoordinator::submitSplitVideoAndMonitor(const SubmitParams& para
     // afterwards the frame from N frames ago is rendered and encoded with its own timestamp.
     bool lookaheadWarmup = false;
     bool lookaheadPushed = false;
-    bool lookaheadDrainFinished = false;
+    bool lookaheadDrainLastDue = false;  // this frame is the stop frame: the drain ends once it is queued
     const rawrcam::video::VideoLookahead::Delayed* delayed = nullptr;
     uint64_t presentTimestampNs = static_cast<uint64_t>(encoderTimestampNs(metadata, params.timestampNs));
     try {
@@ -905,10 +910,15 @@ void FrameSubmitCoordinator::submitSplitVideoAndMonitor(const SubmitParams& para
             }
             int drain = lookaheadDrain_.load();
             if (drain == 1) {
-                // Stop requested: this live frame is the last one the clip gets.
-                lookaheadDrainLastPts_ = presentTimestampNs;
-                lookaheadDrain_.store(2);
-                drain = 2;
+                // Stop requested: this live frame is the last one the clip gets. (A timed-out drain may have
+                // reset the request meanwhile: only take it if it is still there.)
+                int expected = 1;
+                if (lookaheadDrain_.compare_exchange_strong(expected, 2)) {
+                    lookaheadDrainLastPts_ = presentTimestampNs;
+                    drain = 2;
+                } else {
+                    drain = expected;
+                }
             }
             rawrcam::video::VideoLookahead::Delayed meta{};
             meta.cameraToAp1 = cameraToAp1;
@@ -924,7 +934,6 @@ void FrameSubmitCoordinator::submitSplitVideoAndMonitor(const SubmitParams& para
             lookaheadPushed = true;
             if (due && (lookaheadDrained_ || (drain == 2 && due->encoderTimestampNs > lookaheadDrainLastPts_))) {
                 // Past the stop point: rendered for the viewfinder only.
-                if (!lookaheadDrained_) lookaheadDrainFinished = true;
                 lookaheadDrained_ = true;
                 due = nullptr;
             }
@@ -944,13 +953,13 @@ void FrameSubmitCoordinator::submitSplitVideoAndMonitor(const SubmitParams& para
                 const double interval = lookaheadIntervalNs_ > 0.0 ? lookaheadIntervalNs_ : 16666667.0;
                 delayedTiming.lookaheadNs = int64_t(interval * double(ring->frames()));
                 rawrcam::geometry::stabilizerLiveFrame().store(delayedTiming);
-                if (drain == 2 && due->encoderTimestampNs == lookaheadDrainLastPts_) {
-                    lookaheadDrained_ = true;
-                    lookaheadDrainFinished = true;
-                }
+                if (drain == 2 && due->encoderTimestampNs == lookaheadDrainLastPts_) lookaheadDrainLastDue = true;
             }
-            const double interval = lookaheadIntervalNs_ > 0.0 ? lookaheadIntervalNs_ : 16666667.0;
-            lookaheadDrainBudgetNs_.store(int64_t(interval * double(ring->frames() + 2u)), std::memory_order_relaxed);
+            if (!lookaheadDrained_ && drain == 0) {
+                const double interval = lookaheadIntervalNs_ > 0.0 ? lookaheadIntervalNs_ : 16666667.0;
+                lookaheadDrainBudgetNs_.store(int64_t(interval * double(ring->frames() + 2u)),
+                                              std::memory_order_relaxed);
+            }
         }
         // Lens profile, mirror and DCP describe the frame actually rendered (the delayed one with look-ahead).
         const auto& renderMeta = delayed && delayed->metadata ? *delayed->metadata : metadata;
@@ -1052,7 +1061,8 @@ void FrameSubmitCoordinator::submitSplitVideoAndMonitor(const SubmitParams& para
                                                  presentTimestampNs);
         }
     }
-    if (lookaheadDrainFinished) {
+    if (lookaheadDrainLastDue) lookaheadDrained_ = true;  // only once its frame really went to the encoder
+    if (lookaheadDrained_ && lookaheadDrain_.load() == 2) {
         {
             std::lock_guard<std::mutex> lock(lookaheadDrainMutex_);
             if (lookaheadDrain_.load() == 2) lookaheadDrain_.store(3);

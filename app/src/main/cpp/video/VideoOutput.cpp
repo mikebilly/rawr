@@ -229,13 +229,13 @@ bool VideoOutput::acquire(uint32_t frameSlot, uint32_t* imageIndex, uint64_t fra
     if (!ready() || frameSlot >= available_.size()) return false;
     if (yuv_) {
         std::unique_lock<std::mutex> lock(yuvMutex_);
-        // Cancelled images become free once the frame that used them has finished on the GPU.
-        while (!cancelledImages_.empty() &&
-               vkGetFenceStatus(context_.device(), yuvFences_[cancelledImages_.front()]) == VK_SUCCESS) {
-            yuvFrames_[cancelledImages_.front()] = {};
-            cancelledImages_.pop_front();
-        }
         const auto findFree = [this] {
+            // Cancelled images become free once the frame that used them has finished on the GPU.
+            while (!cancelledImages_.empty() &&
+                   vkGetFenceStatus(context_.device(), yuvFences_[cancelledImages_.front()]) == VK_SUCCESS) {
+                yuvFrames_[cancelledImages_.front()] = {};
+                cancelledImages_.pop_front();
+            }
             for (uint32_t k = 0; k < kYuvImages; ++k) {
                 const uint32_t candidate = (nextYuvIndex_ + k) % kYuvImages;
                 if (!yuvFrames_[candidate].inUse) return candidate;
@@ -726,7 +726,11 @@ void VideoOutput::stopYuv() noexcept {
     const bool active = yuv_ || writer_ || feeder_.joinable() || packPipeline_ || !ownedImages_.empty();
     if (!active) return;
     {
-        std::lock_guard<std::mutex> lock(yuvMutex_);
+        std::unique_lock<std::mutex> lock(yuvMutex_);
+        // Frames already rendered (e.g. the last ones a stabiliser look-ahead drain finished) still go to the
+        // encoder: give the feeder a bounded moment to hand them over before it stops.
+        if (feeder_.joinable())
+            yuvCv_.wait_for(lock, std::chrono::milliseconds(200), [this] { return pendingImages_.empty(); });
         yuvStopping_ = true;
     }
     yuvCv_.notify_all();

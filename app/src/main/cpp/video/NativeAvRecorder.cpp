@@ -448,7 +448,9 @@ void NativeAvRecorder::onAudioBlock(const AudioInput::Block& block) {
     // Audio stops where the user stopped (markStop): the stabiliser look-ahead drain keeps the recorder running a
     // little longer to finish the video's last frames, and that tail must not outlast the video.
     int frames = block.frames;
-    if (const int64_t cutoffNs = audioCutoffBootNs_.load(std::memory_order_relaxed); cutoffNs > 0) {
+    // (Not before any audio was written: a clip stopped that early would then have no audio track and fail.)
+    const int64_t cutoffNs = audioCutoffBootNs_.load(std::memory_order_relaxed);
+    if (cutoffNs > 0 && encodedAudioPacketsAtomic_.load(std::memory_order_relaxed)) {
         const int64_t allowed = (cutoffNs - block.firstFrameBootNs) * kSampleRate / 1'000'000'000LL;
         frames = static_cast<int>(std::clamp<int64_t>(allowed, 0, block.frames));
         if (frames <= 0) return;
@@ -503,6 +505,7 @@ void NativeAvRecorder::onAudioBlock(const AudioInput::Block& block) {
             if (firstAudioPtsUs_ < 0) firstAudioPtsUs_ = block.firstFrameBootNs / 1'000;
             lastAudioPtsUs_ = block.firstFrameBootNs / 1'000;
             ++encodedAudioPackets_;
+            encodedAudioPacketsAtomic_.store(true, std::memory_order_relaxed);
             return;
         }
         int consumed = 0;
@@ -527,6 +530,7 @@ void NativeAvRecorder::onAudioBlock(const AudioInput::Block& block) {
                              static_cast<uint64_t>(std::max<int64_t>(0, ptsUs)), 0),
                          "queue AAC PCM");
             consumed += part;
+            encodedAudioPacketsAtomic_.store(true, std::memory_order_relaxed);
             audioEndUs_ = (block.firstFrameBootNs + consumed * 1'000'000'000LL / kSampleRate) / 1'000;
             drainAudio(false);
         }

@@ -49,7 +49,10 @@ extern "C" JNIEXPORT void JNICALL Java_com_rawr_camera_video_NativeStabilizer_se
     rawrcam::geometry::setAppStabilizerTuning(tuning);
     // The engine follows the hybrid setting outside recordings too, so a recording that keeps it does not start
     // with a reset (switching the mode clears the stabiliser's history).
-    rawrcam::geometry::stabilizerEngine().setOisHybrid(rawrcam::geometry::stabilizerTuning().oisHybrid);
+    // Same gate as the recorder's latch (VideoRecorder.cpp): the lens must not be reported without OIS.
+    rawrcam::geometry::stabilizerEngine().setOisHybrid(
+        rawrcam::geometry::stabilizerTuning().oisHybrid &&
+        rawrcam::geometry::stabilizerOisReported().load(std::memory_order_relaxed) != 0);
 }
 
 // What the stabiliser actually uses (app values with any adb property on top): {wideRoll, oisHybrid, lookahead, diag}.

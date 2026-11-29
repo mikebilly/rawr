@@ -70,6 +70,7 @@ std::optional<VideoFastPath::Warp> VideoRecorder::computeStabilizerWarp(bool fas
     const int64_t recording = output_.startedAtNs();
     if (recording != tuningRecording_) {
         tuningRecording_ = recording;
+        lastValidMotion_ = {};  // never carry a correction over from the previous clip
         tuning_ = stabilizerTuning();
         tuning_.oisHybrid = tuning_.oisHybrid && stabilizerOisReported().load(std::memory_order_relaxed) != 0;
     }
@@ -99,7 +100,9 @@ std::optional<VideoFastPath::Warp> VideoRecorder::computeStabilizerWarp(bool fas
     bool heldMotion = false;
     if (motion.valid) {
         lastValidMotion_ = motion;
-    } else if (lastValidMotion_.valid) {
+        lastValidMotionNs_ = query.midTimeNs;
+    } else if (lastValidMotion_.valid && query.midTimeNs >= lastValidMotionNs_ &&
+               query.midTimeNs - lastValidMotionNs_ < 300'000'000) {
         motion = lastValidMotion_;
         heldMotion = true;
     }

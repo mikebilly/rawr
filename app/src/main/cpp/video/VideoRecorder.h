@@ -42,6 +42,7 @@ class VideoRecorder final {
     float smoothedRoomX_ = 0.0f, smoothedRoomY_ = 0.0f, smoothedRoomRoll_ = 0.0f;
     int64_t stabEnvNs_ = 0;
     rawrcam::geometry::StabilizerFrameMotion lastValidMotion_{};  // held (fading) over frames with no motion
+    int64_t lastValidMotionNs_ = 0;
     int64_t tuningRecording_ = -1;  // recording the tuning below was read for (VideoOutput::startedAtNs)
     rawrcam::geometry::StabilizerTuning tuning_{};
     int32_t fallbackShift_[2] = {0, 0};
