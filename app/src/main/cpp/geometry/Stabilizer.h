@@ -625,8 +625,12 @@ struct StabilizerGeometryInput {
 
     const float roomX = std::max(0.0f, halfW + marginX - scale * halfW);
     const float roomY = std::max(0.0f, halfH + marginY - scale * halfH);
-    outRoomXRad = roomX / g.focalPx;
-    outRoomYRad = roomY / g.focalPx;
+    const float activeRoll = motion.valid ? std::min(std::fabs(motion.midShake.z), levelling ? maxRoll : std::min(maxRoll * 0.35f, 0.035f)) : 0.0f;
+    const float cr = std::cos(activeRoll), sr = std::sin(activeRoll);
+    const float effRoomX = std::max(0.0f, halfW + marginX - scale * (halfW * cr + halfH * sr));
+    const float effRoomY = std::max(0.0f, halfH + marginY - scale * (halfW * sr + halfH * cr));
+    outRoomXRad = effRoomX / g.focalPx;
+    outRoomYRad = effRoomY / g.focalPx;
     // Without horizon levelling, reserve at least 65% of margin for pitch/yaw and cap roll tremor at ~2 deg.
     outRoomRollRad = levelling ? maxRoll : std::min(maxRoll * 0.35f, 0.035f);
 
@@ -700,13 +704,13 @@ struct StabilizerGeometryInput {
         }
         writeSlices(trial);
         outMaxTileExc = 0.0f;
-        for (std::size_t k = 0; k < kStabilizerSlices; ++k) {
-            const float rn = float(k) / float(kStabilizerSlices - 1);
+        for (int sIdx = 0; sIdx <= 8; ++sIdx) {
+            const float rn = float(sIdx) / 8.0f;
             const float oy = float(g.cropY) + 0.5f + rn * float(g.sourceHeight - 1u);
             for (float ox : xSamples) {
                 float sx1 = 0.0f, sy1 = 0.0f;
                 evalRefined(ox, oy, rn, sx1, sy1);
-                if (sx1 < minSrcX || sx1 > maxSrcX || sy1 < minSrcY || sy1 > maxSrcY) return false;
+                if (sx1 < minSrcX + 1.0f || sx1 > maxSrcX - 1.0f || sy1 < minSrcY + 1.0f || sy1 > maxSrcY - 1.0f) return false;
                 // Check worst-case intra-tile excursion relative to a 16-px half-tile center
                 // so warpRgbAt never clips its shared-memory RGB ring (even on ultrawide f=1500).
                 const float tileCenterX = std::clamp(ox, float(g.cropX) + 16.0f, float(g.cropX + g.sourceWidth) - 16.0f);
