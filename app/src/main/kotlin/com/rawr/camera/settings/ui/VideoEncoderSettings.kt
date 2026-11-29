@@ -262,12 +262,11 @@ private fun StabilisationLabGroup() {
         effective = com.rawr.camera.video.StabilizerSensor.effectiveLab()
     }
     val used = effective
-    val overridden = used != null && used != lab
     SettingsGroup(
         title = "Stabilisation lab",
         description = "Test build only. Experimental parts of the gyro stabilisation, for comparing clips. " +
             "Changes apply from the next recording." +
-            if (overridden && used != null) " Some values are overridden by adb (debug.rawr.stab_* properties): " +
+            if (used != null && used != lab) " Some values are overridden by adb (debug.rawr.stab_* properties): " +
                 "the stabiliser uses ${labSummary(used)}." else ""
     ) {
         SettingsSwitchRow(
