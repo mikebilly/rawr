@@ -14,6 +14,7 @@
 #include "image_scopes/types.h"
 #include "session/SessionEngine.h"
 #include "tonemap/TonemapMath.h"
+#include "geometry/StabilizerTuning.h"
 
 namespace rawrcam::session {
 
@@ -145,7 +146,12 @@ void SessionFrameCallbacks::updateRawrAe(const image_scopes::SceneExposureStatsD
     }
     // A tapped spot meters with the default highlight handling.
     const auto meterPolicy = context.spotActive ? ae::MeterPolicy{} : ae::meterPolicyFor(context.config.metering);
-    if (const auto step = rawrAe_.update(f, settings, context.userEv, meterPolicy, ae::filterPolicyForSpeed(context.video ? 0 : context.config.speed)))
+    // Video upstream: the Slow filter. Rawr 17U fork, responsive video AE (Stabilisation lab, debug.rawr.video_ae_fast):
+    // the user's speed, and the sensor leads a darkening so highlights do not clip during the fade.
+    const bool responsiveVideo = context.video && rawrcam::geometry::stabilizerTuning().videoAeResponsive;
+    auto filterPolicy = ae::filterPolicyForSpeed(context.video && !responsiveVideo ? 0 : context.config.speed);
+    filterPolicy.sensorLeadsDarkening = responsiveVideo;
+    if (const auto step = rawrAe_.update(f, settings, context.userEv, meterPolicy, filterPolicy))
         controller->setRawrAeRequest(step->request.shutterNs, step->request.iso);
 }
 
@@ -423,9 +429,12 @@ std::optional<rawrcam::pipeline::FrameDiagnosticsPort::SceneKeyFeedback> Session
         if (rawrAe_.primed() && rawrAe_.last())
             curve.liftEv = std::max(0.0f, curve.liftEv + rawrAe_.last()->metered.nightOffsetEv);
     }
-    curve.liftEv = autoKeySmoother_.update(curve.liftEv, timestampNs, recording);
-    curve.keyEv = keySmoother_.update(curve.keyEv, timestampNs, recording);
-    curve.highlightEv = highlightSmoother_.update(curve.highlightEv, timestampNs, recording);
+    // Recording eases the tone curve over 1 s (upstream); responsive video AE keeps the 0.3 s viewfinder pace, so
+    // the curve settles with the exposure instead of drifting on for seconds after it.
+    const bool slowTone = recording && !rawrcam::geometry::stabilizerTuning().videoAeResponsive;
+    curve.liftEv = autoKeySmoother_.update(curve.liftEv, timestampNs, slowTone);
+    curve.keyEv = keySmoother_.update(curve.keyEv, timestampNs, slowTone);
+    curve.highlightEv = highlightSmoother_.update(curve.highlightEv, timestampNs, slowTone);
     curve.liftEv = std::min(curve.liftEv, tonemap::adaptiveToneMaxLift(curve));
     {
         std::lock_guard<std::mutex> lock(engine_->autoKeyMutex_);

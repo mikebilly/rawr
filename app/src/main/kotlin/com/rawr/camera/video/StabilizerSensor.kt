@@ -130,6 +130,7 @@ internal class StabilizerSensor(context: Context) : SensorEventListener {
         private const val KEY_LAB_OIS_HYBRID = "stab_lab_ois_hybrid"
         private const val KEY_LAB_LOOKAHEAD = "stab_lab_lookahead"
         private const val KEY_LAB_OIS_DIAG = "stab_lab_ois_diag"
+        private const val KEY_LAB_VIDEO_AE = "stab_lab_video_ae_responsive"
 
         /** Look-ahead choices in frames; 0 = off. The smoothing window itself is capped at 0.15 s (native). */
         val LOOKAHEAD_CHOICES = listOf(0, 6, 10, 20)
@@ -138,7 +139,9 @@ internal class StabilizerSensor(context: Context) : SensorEventListener {
             val wideRoll: Boolean = true,
             val oisHybrid: Boolean = false,
             val lookaheadFrames: Int = 0,
-            val oisDiagnostics: Boolean = com.rawr.camera.BuildConfig.DEBUG
+            val oisDiagnostics: Boolean = com.rawr.camera.BuildConfig.DEBUG,
+            /** Rawr AE in video: responsive (true) or upstream's slow, eased behaviour. */
+            val videoAeResponsive: Boolean = true
         )
 
         fun lab(context: Context): Lab {
@@ -147,7 +150,8 @@ internal class StabilizerSensor(context: Context) : SensorEventListener {
                 wideRoll = p.getBoolean(KEY_LAB_WIDE_ROLL, true),
                 oisHybrid = p.getBoolean(KEY_LAB_OIS_HYBRID, false),
                 lookaheadFrames = p.getInt(KEY_LAB_LOOKAHEAD, 0).let { if (it in LOOKAHEAD_CHOICES) it else 0 },
-                oisDiagnostics = p.getBoolean(KEY_LAB_OIS_DIAG, com.rawr.camera.BuildConfig.DEBUG)
+                oisDiagnostics = p.getBoolean(KEY_LAB_OIS_DIAG, com.rawr.camera.BuildConfig.DEBUG),
+                videoAeResponsive = p.getBoolean(KEY_LAB_VIDEO_AE, true)
             )
         }
 
@@ -158,6 +162,7 @@ internal class StabilizerSensor(context: Context) : SensorEventListener {
                 .putBoolean(KEY_LAB_OIS_HYBRID, lab.oisHybrid)
                 .putInt(KEY_LAB_LOOKAHEAD, lab.lookaheadFrames)
                 .putBoolean(KEY_LAB_OIS_DIAG, lab.oisDiagnostics)
+                .putBoolean(KEY_LAB_VIDEO_AE, lab.videoAeResponsive)
                 .apply()
             pushLab(context)
         }
@@ -165,7 +170,9 @@ internal class StabilizerSensor(context: Context) : SensorEventListener {
         fun pushLab(context: Context) {
             val lab = lab(context)
             runCatching {
-                NativeStabilizer.setTuning(lab.wideRoll, lab.oisHybrid, lab.lookaheadFrames, lab.oisDiagnostics)
+                NativeStabilizer.setTuning(
+                    lab.wideRoll, lab.oisHybrid, lab.lookaheadFrames, lab.oisDiagnostics, lab.videoAeResponsive
+                )
             }
             StabilizerState.setOisHybrid(effectiveLab()?.oisHybrid ?: lab.oisHybrid)
         }
@@ -173,7 +180,7 @@ internal class StabilizerSensor(context: Context) : SensorEventListener {
         /** The values the stabiliser really uses (an adb debug.rawr.stab_* property overrides the app), or null. */
         fun effectiveLab(): Lab? = runCatching {
             val v = NativeStabilizer.effectiveTuning()
-            Lab(v[0] != 0, v[1] != 0, v[2], v[3] != 0)
+            Lab(v[0] != 0, v[1] != 0, v[2], v[3] != 0, v.getOrElse(4) { 1 } != 0)
         }.getOrNull()
 
         /** Adaptive SO(3) smoothing time constant: Standard (1.8 s) handles steady, walking, running & pans; Strong (2.4 s) is extra locked-in. */

@@ -40,12 +40,14 @@ extern "C" JNIEXPORT void JNICALL Java_com_rawr_camera_video_NativeStabilizer_se
                                                                                       jboolean wideRoll,
                                                                                       jboolean oisHybrid,
                                                                                       jint lookaheadFrames,
-                                                                                      jboolean oisDiagnostics) {
+                                                                                      jboolean oisDiagnostics,
+                                                                                      jboolean videoAeResponsive) {
     rawrcam::geometry::StabilizerTuning tuning;
     tuning.wideRoll = wideRoll == JNI_TRUE;
     tuning.oisHybrid = oisHybrid == JNI_TRUE;
     tuning.lookaheadFrames = int(lookaheadFrames);
     tuning.oisDiagnostics = oisDiagnostics == JNI_TRUE;
+    tuning.videoAeResponsive = videoAeResponsive == JNI_TRUE;
     rawrcam::geometry::setAppStabilizerTuning(tuning);
     // The engine follows the hybrid setting outside recordings too, so a recording that keeps it does not start
     // with a reset (switching the mode clears the stabiliser's history).
@@ -55,12 +57,13 @@ extern "C" JNIEXPORT void JNICALL Java_com_rawr_camera_video_NativeStabilizer_se
         rawrcam::geometry::stabilizerOisReported().load(std::memory_order_relaxed) != 0);
 }
 
-// What the stabiliser actually uses (app values with any adb property on top): {wideRoll, oisHybrid, lookahead, diag}.
+// What is actually used (app values with any adb property on top): {wideRoll, oisHybrid, lookahead, diag, videoAe}.
 extern "C" JNIEXPORT jintArray JNICALL Java_com_rawr_camera_video_NativeStabilizer_effectiveTuning(JNIEnv* env,
                                                                                                  jobject) {
     const auto t = rawrcam::geometry::stabilizerTuning();
-    const jint values[4] = {t.wideRoll ? 1 : 0, t.oisHybrid ? 1 : 0, jint(t.lookaheadFrames), t.oisDiagnostics ? 1 : 0};
-    jintArray out = env->NewIntArray(4);
-    if (out) env->SetIntArrayRegion(out, 0, 4, values);
+    const jint values[5] = {t.wideRoll ? 1 : 0, t.oisHybrid ? 1 : 0, jint(t.lookaheadFrames), t.oisDiagnostics ? 1 : 0,
+                            t.videoAeResponsive ? 1 : 0};
+    jintArray out = env->NewIntArray(5);
+    if (out) env->SetIntArrayRegion(out, 0, 5, values);
     return out;
 }

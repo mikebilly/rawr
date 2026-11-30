@@ -282,16 +282,18 @@ private fun StabilisationLabGroup() {
     val used = effective
     SettingsGroup(
         title = "Stabilisation lab",
-        description = "Test build only. Experimental parts of the gyro stabilisation, for comparing clips. " +
-            "Each recording keeps the values it started with." +
-            if (used != null && used != lab) " Some values are overridden by adb (debug.rawr.stab_* properties): " +
+        description = "Test build only. Experimental parts of the gyro stabilisation and video exposure, for " +
+            "comparing clips. " +
+            "Stabiliser values are fixed for each recording when it starts." +
+            if (used != null && used != lab) " Some values are overridden by adb (debug.rawr.stab_* or " +
+                "video_ae_fast properties): " +
                 "the stabiliser uses ${labSummary(used)}." else ""
     ) {
         SettingsSwitchRow(
             title = "Wide roll correction",
             checked = lab.wideRoll,
-            supportingText = "Without Level horizon, lets the frame counter-rotate about 3.4 degrees instead of " +
-                "about 1.1, so walking sway is removed. Off is the previous behaviour.",
+            supportingText = "Without Level horizon, lets the frame counter-rotate up to about 4.6 degrees " +
+                "instead of about 1.1, so walking sway is removed. Off is the previous behaviour.",
             testTag = SettingsTestTags.row("VideoEncoder", "stab_lab_wide_roll")
         ) { update(lab.copy(wideRoll = it)) }
         SettingDivider()
@@ -310,10 +312,11 @@ private fun StabilisationLabGroup() {
         ) { update(lab.copy(lookaheadFrames = it)) }
         SettingDivider()
         SettingsSwitchRow(
-            title = "OIS hybrid",
+            title = "OIS hybrid (experimental)",
             checked = lab.oisHybrid,
             supportingText = "Keeps lens OIS on: the lens takes fast shake, the gyro warp only slow motion and roll. " +
-                "Experimental: without lens-position data the split is estimated and can leave wobble.",
+                "Not recommended: without lens-position data the split is only estimated; it simulated worse " +
+                "and looks worse on the 17 Ultra (wobble). Left in for anyone who can feed it OIS data.",
             testTag = SettingsTestTags.row("VideoEncoder", "stab_lab_ois_hybrid")
         ) { update(lab.copy(oisHybrid = it)) }
         SettingDivider()
@@ -323,13 +326,23 @@ private fun StabilisationLabGroup() {
             supportingText = "Writes the camera's OIS vendor data to logcat (tag RawrOisDiag), once a second.",
             testTag = SettingsTestTags.row("VideoEncoder", "stab_lab_ois_diag")
         ) { update(lab.copy(oisDiagnostics = it)) }
+        SettingDivider()
+        SettingsSwitchRow(
+            title = "Responsive video exposure",
+            checked = lab.videoAeResponsive,
+            supportingText = "Rawr AE in video: follows your AE speed instead of always Slow, darkens the sensor at " +
+                "once when the scene brightens (the picture still fades smoothly, but highlights no longer blow " +
+                "out during the fade) and settles the tone curve with the exposure. Off is the previous behaviour.",
+            testTag = SettingsTestTags.row("VideoEncoder", "stab_lab_video_ae")
+        ) { update(lab.copy(videoAeResponsive = it)) }
     }
 }
 
 private fun labSummary(lab: com.rawr.camera.video.StabilizerSensor.Companion.Lab): String =
     "wide roll ${if (lab.wideRoll) "on" else "off"}, look-ahead " +
         "${if (lab.lookaheadFrames == 0) "off" else "${lab.lookaheadFrames}"}, OIS hybrid " +
-        "${if (lab.oisHybrid) "on" else "off"}, OIS log ${if (lab.oisDiagnostics) "on" else "off"}"
+        "${if (lab.oisHybrid) "on" else "off"}, OIS log ${if (lab.oisDiagnostics) "on" else "off"}, " +
+        "responsive exposure ${if (lab.videoAeResponsive) "on" else "off"}"
 
 /** Gyro stabilisation: gyro integrator and shake track from apos-fandango's Rawr X14U; the rest is this fork's. */
 @Composable
