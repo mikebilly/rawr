@@ -283,10 +283,10 @@ StabilizerGeometryInput geometry4k(bool wideRoll) {
 }
 
 void testWideRollBudget() {
-    // The budget helper: old cap ~1.1 deg (35% of the 0.055 rad search bound), wide 60% capped at ~3.4 deg.
+    // The budget helper: old cap ~1.1 deg (35% of the 0.055 rad search bound), wide 80% capped at ~4.6 deg.
     assert(near(unlevelledRollRoom(0.055f, false), 0.01925f, 1.0e-5f));
-    assert(near(unlevelledRollRoom(0.10f, true), 0.060f, 1.0e-5f));
-    assert(near(unlevelledRollRoom(0.05f, true), 0.030f, 1.0e-5f));
+    assert(near(unlevelledRollRoom(0.12f, true), 0.080f, 1.0e-5f));
+    assert(near(unlevelledRollRoom(0.05f, true), 0.040f, 1.0e-5f));
 
     // A walking roll sway of 0.05 rad (2.9 deg) without horizon levelling.
     StabilizerFrameMotion motion{};
@@ -298,7 +298,7 @@ void testWideRollBudget() {
     const auto widePlan = solveStabilizerWarp(geometry4k(true), motion, 1.0f / 1.10f, rx, ry, rrWide);
     assert(oldPlan.active && widePlan.active && oldPlan.subpixel && widePlan.subpixel);
     assert(near(rrOld, 0.01925f, 1.0e-3f));
-    assert(near(rrWide, 0.060f, 1.0e-3f));
+    assert(near(rrWide, 0.080f, 1.0e-3f));
     // Old: the roll is clipped to ~1.1 deg, most of the sway stays in the video. Wide: corrected in full.
     assert(near(std::fabs(oldPlan.appliedRollRad), 0.01925f, 1.0e-3f));
     assert(near(std::fabs(widePlan.appliedRollRad), 0.05f, 1.0e-3f));

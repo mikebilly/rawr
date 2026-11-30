@@ -526,10 +526,11 @@ class StabilizerEngine {
         const float limPitch = (roomY_ > 0.0f ? roomY_ : 0.035f) * 0.94f;
         const float limYaw = (roomX_ > 0.0f ? roomX_ : 0.035f) * 0.94f;
         const float limRoll = (roomRoll_ > 0.0f ? roomRoll_ : 0.030f) * 0.94f;
-        auto softAndClamp = [&](float& sComp, float& pOut, float limit) {
+        // [knee]: no pull below knee x limit, the cubic easing over the rest (still continuous, no wall).
+        auto softAndClamp = [&](float& sComp, float& pOut, float limit, float knee = 0.0f) {
             if (!(limit > 0.0f)) return;
-            // Continuous cubic margin easing across [0, limit] (no sudden threshold wall or snap!).
-            const float ratio = std::clamp(std::fabs(sComp) / limit, 0.0f, 1.0f);
+            // Continuous cubic margin easing across [knee x limit, limit] (no sudden threshold wall or snap!).
+            const float ratio = std::clamp((std::fabs(sComp) / limit - knee) / (1.0f - knee), 0.0f, 1.0f);
             const float pull = 1.0f - std::exp(-dt * (ratio * ratio * ratio) / 0.12f);
             if (pull > 0.0f) {
                 pOut += pull * sComp;
@@ -546,7 +547,9 @@ class StabilizerEngine {
         softAndClamp(shake.x, pullVec.x, limPitch);
         softAndClamp(shake.y, pullVec.y, limYaw);
         if (!(levelHorizon_ && horizonRenderable_)) {
-            softAndClamp(shake.z, pullVec.z, limRoll);
+            // Roll eases only past half its room: easing from zero pulled the smooth path along with every
+            // stride's sway (a 2.5 deg sway sits at ~75% of the room), which showed as a side-to-side tilt.
+            softAndClamp(shake.z, pullVec.z, limRoll, 0.5f);
         }
         if (pulled) {
             qSmooth_ = (qSmooth_ * Quat::expMap(pullVec)).normalized();
@@ -711,14 +714,16 @@ struct StabilizerGeometryInput {
     bool levelHorizon = false;
     float focalPx = 0.0f;                        // Focal length in RAW pixels
     float stabZoom = 1.0f;                       // Extra crop zoom (e.g. 1.06 Standard, 1.12 Strong) for margin
-    // Without horizon levelling: roll may use up to ~3.4 deg (60% of what fits) instead of the old ~1.1 deg cap.
-    // Walking sways the phone +-2-3 deg of roll per step; the old cap let most of it through.
+    // Without horizon levelling: roll may use up to ~4.6 deg (80% of what fits) instead of the old ~2 deg cap.
+    // Walking sways the phone +-2-4 deg of roll per stride; a smaller cap let a visible side-to-side tilt through.
     bool wideRoll = false;
 };
 
 // Roll room without horizon levelling, from the largest roll that fits the crop (maxRoll).
 [[nodiscard]] inline float unlevelledRollRoom(float maxRoll, bool wideRoll) noexcept {
-    return wideRoll ? std::min(maxRoll * 0.60f, 0.060f) : std::min(maxRoll * 0.35f, 0.035f);
+    // Wide: 80% / 0.08 rad (tmp/audit_sim roll sway, Nov 30): walking tilt 0.57 -> 0.03 deg rms (+-2.5 deg sway),
+    // 1.58 -> 0.71 (+-4 deg); 100% gained little more and cost running +15% pitch/yaw shake (it takes their room).
+    return wideRoll ? std::min(maxRoll * 0.80f, 0.080f) : std::min(maxRoll * 0.35f, 0.035f);
 }
 
 // Solves the per-frame 3D rolling-shutter homography + exact 15-point boundary margin guarantee,
