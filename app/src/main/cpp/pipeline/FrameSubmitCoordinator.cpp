@@ -29,6 +29,7 @@
 #include "metadata/MetadataDiagnostics.h"
 #include "pipeline/FrameSlotPool.h"
 #include "pipeline/RawCpuUploadPool.h"
+#include "pipeline/Raw16CpuCompatPolicy.h"
 #include "pipeline/RawDevelopRecorder.h"
 #include "presentation/SwapchainRenderer.h"
 #include "raw_preview/RawPreview.hpp"
@@ -167,6 +168,16 @@ void FrameSubmitCoordinator::configure(const FrameSubmitConfiguration& config) {
     cpuUpload_.configure(config_.rawWidth, config_.rawHeight);
     cpuUpload_.configureRemosaic(config_.cfaBlock, config_.cfa, config_.cfaQuality, config_.cfaBlack);
     cpuIngressActive_.store(false, std::memory_order_relaxed);
+    // RAW16 geometries with no usable GPU ingress on this device read on the CPU for this
+    // configuration only (pipeline/Raw16CpuCompatPolicy.h); a lens switch re-evaluates it.
+    {
+        char device[PROP_VALUE_MAX]{};
+        char compat[PROP_VALUE_MAX]{};
+        __system_property_get("ro.product.device", device);
+        const char setting = __system_property_get("debug.rawr.raw16_cpu_compat", compat) > 0 ? compat[0] : '\0';
+        raw16CpuCompatLatched_.store(
+            rawrcam::pipeline::raw16CpuCompat(device, config_.rawWidth, setting), std::memory_order_relaxed);
+    }
     raw16GpuCopyDeferredLogged_ = false;
     pipelineAuditMetadataCount_ = 0;
     capturePort_.configureMultiframe(config_.rawWidth, config_.rawHeight, config_.cfa);
@@ -527,8 +538,8 @@ rawrcam::vulkan::ImportedRaw& FrameSubmitCoordinator::ingestRaw(const SubmitPara
     const bool raw10 = format == rawrcam::geometry::RawPixelFormat::Raw10;
     // A block-CFA lens skips the zero-copy image import: consumers must read
     // the remosaiced copy, never the camera's block mosaic.
-    if (!raw10 && !cpuIngressRequired() && !raw16ImageImportLatched_.load(std::memory_order_relaxed) &&
-        config_.cfaBlock <= 1u) {
+    if (!raw10 && !cpuIngressRequired() && !raw16CpuCompatRequired() &&
+        !raw16ImageImportLatched_.load(std::memory_order_relaxed) && config_.cfaBlock <= 1u) {
         try {
             rawrcam::vulkan::ImportedRaw& raw =
                 resources_.importer()->import(params.ahb, config_.rawWidth, config_.rawHeight, importedRawUsage(),
@@ -556,7 +567,7 @@ rawrcam::vulkan::ImportedRaw& FrameSubmitCoordinator::ingestRaw(const SubmitPara
     }
     // RAW16 whose image import was rejected: copy the imported camera buffer
     // into the pool's owned R16 image on the GPU.
-    if (!raw10 && !cpuIngressRequired() && config_.diagnosticMode == 0u) {
+    if (!raw10 && !cpuIngressRequired() && !raw16CpuCompatRequired() && config_.diagnosticMode == 0u) {
         auto pack = [&]() -> rawrcam::vulkan::ImportedRaw& {
             auto twin = bridge_.pack(vulkanContext_.device(), vulkanContext_.getAhbProperties(), slotIndex,
                                      params.ahb, params.acquireFenceFd, config_.rawWidth, config_.rawHeight);
@@ -751,7 +762,9 @@ rawrcam::vulkan::ImportedRaw& FrameSubmitCoordinator::ingestRaw(const SubmitPara
         cpuIngressLogged_ = true;
         const std::string line = std::string("RAW_INGRESS_CPU_UPLOAD active=true format=") +
                                  (raw10 ? "RAW10" : "RAW16") +
-                                 " forced=" + (forceCpuIngress_.load(std::memory_order_relaxed) ? "true" : "false");
+                                 " forced=" + (forceCpuIngress_.load(std::memory_order_relaxed) ? "true" : "false") +
+                                 (raw16CpuCompatRequired() ? std::string(" reason=") + rawrcam::pipeline::kRaw16CpuCompatReason
+                                                           : std::string());
         LOGI("%s", line.c_str());
         lifecyclePort_.postDiagnostic(line);
     }

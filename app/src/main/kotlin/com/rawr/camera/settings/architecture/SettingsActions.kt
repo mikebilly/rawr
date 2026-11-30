@@ -67,6 +67,8 @@ data class SetCaptureControlLayout(val layout: CaptureControlLayout) : SettingsA
 data class SetGridMode(val value: GridMode) : SettingsApplicationAction
 
 data class SetViewfinderDivisor(val divisor: Int) : SettingsApplicationAction
+/** Rawr 17U fork: the Video viewfinder's resolution. */
+data class SetVideoViewfinderDivisor(val divisor: Int) : SettingsApplicationAction
 
 data class SetLensBarGrouping(val value: LensBarGrouping) : SettingsApplicationAction
 

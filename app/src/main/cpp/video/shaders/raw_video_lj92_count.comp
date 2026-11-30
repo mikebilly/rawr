@@ -1,0 +1,32 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+// Pass 1: bits per block of 1024 samples, the tile's SSSS histogram (the next frame's table) and its largest value.
+layout(local_size_x = 256) in;
+#include "raw_video_lj92_common.glsl"
+shared uint partial[kThreads];
+shared uint hist[17];
+void main() {
+    uint tile = gl_WorkGroupID.y, block = gl_WorkGroupID.x, t = gl_LocalInvocationID.x;
+    if (t < 17u) hist[t] = 0u;
+    barrier();
+    uint n = tileSamples(tile), base = block * kBlock + t * kPerThread, sum = 0u, mx = 0u;
+    for (uint k = 0u; k < kPerThread; ++k) {
+        uint s = base + k;
+        if (s >= n) break;
+        int d = diffAt(tile, s);
+        uint sz = ssssOf(d);
+        sum += tables[tile * kTable + 17u + sz];
+        atomicAdd(hist[sz], 1u);
+        uint y = s / pc.width;
+        mx = max(mx, sampleAt(tile * pc.tileRows + y, s - y * pc.width));
+    }
+    partial[t] = sum;
+    barrier();
+    for (uint stride = kThreads / 2u; stride > 0u; stride >>= 1u) {
+        if (t < stride) partial[t] += partial[t + stride];
+        barrier();
+    }
+    if (t == 0u) blocks[tile * pc.blocksPerTile + block] = partial[0];
+    if (t < 17u && hist[t] != 0u) atomicAdd(freq[tile * 18u + t], hist[t]);
+    if (mx != 0u) atomicMax(freq[tile * 18u + 17u], mx);
+}

@@ -7,6 +7,9 @@
 #include "diagnostics/logging/RuntimeTraceRecorder.h"
 #include "metadata/CameraMetadataReader.h"
 #include "imaging/LoficGrab.h"
+#ifdef __ANDROID__
+#include "video/RawVideoWriter.h"  // Rawr 17U fork: RAW video
+#endif
 #include "metadata/MetadataDiagnostics.h"
 
 namespace rawrcam::camera {
@@ -44,6 +47,20 @@ CameraResultActions CameraResultProcessor::process(const CameraRequest* requestC
         frame->effectiveWhiteLevel = staticLevels->white;
         frame->effectiveWhiteLevelSource = metadata::EffectiveWhiteLevelSource::ProfileStatic;
     }
+#ifdef __ANDROID__
+    // Rawr 17U fork: RAW video keeps each frame's levels and colour with the frame (the converter's DNG tags).
+    if (frame && video::RawVideoWriter::instance().active()) {
+        std::array<float, 3> neutral = frame->neutralColorPoint;
+        if (!frame->hasNeutralColorPoint) {
+            const auto& g = frame->colorCorrectionGainsRggb;
+            const float green = 0.5f * (g[1] + g[2]);
+            neutral = {g[0] > 0 ? green / g[0] : 0.0f, 1.0f, g[3] > 0 ? green / g[3] : 0.0f};
+        }
+        video::RawVideoWriter::instance().offerMeta(int64_t(frame->timestampNs), frame->blackLevelPhysicalRggb,
+                                                    frame->effectiveWhiteLevel, neutral, frame->sensitivity,
+                                                    frame->exposureTimeNs);
+    }
+#endif
     if (frame && cameraContext && cameraContext->rawPacked14) {
         // LOFIC photos: the frame's ISO, shutter and as-shot neutral (else the inverse of the AWB gains).
         std::array<float, 3> neutral = frame->neutralColorPoint;

@@ -3,6 +3,7 @@
 
 #include <android/hardware_buffer.h>
 #include <android/log.h>
+#include <sys/system_properties.h>
 #include <camera/NdkCameraMetadataTags.h>
 
 #include <algorithm>
@@ -112,6 +113,7 @@ void CameraDeviceSession::releaseRequestOutputs(bool orphan) noexcept {
         companionTargeted_ = false;
         companionFromProfile_ = false;
         auxJpegReader_ = nullptr;
+    monitorConfigured_ = monitorTargeted_ = false;
         auxJpegConfigured_ = false;
         releaseLoficReaders(true);
         return;
@@ -129,6 +131,7 @@ void CameraDeviceSession::releaseRequestOutputs(bool orphan) noexcept {
     stillKeys_.clear();
     companionWindow_ = nullptr;
     companionTargeted_ = false;
+    monitorConfigured_ = monitorTargeted_ = false;
     if (companionReader_) AImageReader_delete(companionReader_);
     companionReader_ = nullptr;
     companionFromProfile_ = false;
@@ -689,6 +692,34 @@ bool CameraDeviceSession::detachCompanionTarget(const Diagnostic& diag) {
     companionTargeted_ = false;
     return true;
 }
+bool CameraDeviceSession::setMonitorTargeted(bool targeted, const Diagnostic& diag) {
+    if (!monitorConfigured_ || !monitorWindow_ || !request_ || monitorTargeted_ == targeted) return false;
+    const RequestStatus s = targeted ? request_->addTarget(monitorWindow_) : request_->removeTarget(monitorWindow_);
+    diag(std::string("CAMERA_RAW_VIDEO_MONITOR targeted=") + (targeted ? "1" : "0") + " status=" + statusText(s));
+    if (!ok(s)) return false;
+    // Rawr 17U fork: the monitor's tone (the camera's processed picture, brighter than the RAW viewfinder's look).
+    // Gamma 1.8 while recording (tested 1.8-5.0: 5.0 was the closest in low light but far too bright in normal light;
+    // 1.8 chosen; a gamma cannot match the viewfinder's curve exactly).
+    // debug.rawr.rawvideo.monitorgamma = gamma x10 (10-80) overrides; 0 = the camera's own.
+    // Only processed outputs take a tonemap: the RAW frames being recorded are untouched.
+    {
+        char value[PROP_VALUE_MAX] = {};
+        const int gammaX10 = __system_property_get("debug.rawr.rawvideo.monitorgamma", value) > 0 ? std::atoi(value) : 18;
+        if (gammaX10 >= 10 && gammaX10 <= 80) {
+            const uint8_t mode = targeted ? uint8_t(ACAMERA_TONEMAP_MODE_GAMMA_VALUE) : uint8_t(ACAMERA_TONEMAP_MODE_FAST);
+            const RequestStatus m = request_->setU8(ACAMERA_TONEMAP_MODE, 1, &mode);
+            RequestStatus g = m;
+            if (targeted) {
+                const float gamma = float(gammaX10) / 10.f;
+                g = request_->setFloat(ACAMERA_TONEMAP_GAMMA, 1, &gamma);
+            }
+            diag("CAMERA_RAW_VIDEO_MONITOR_TONE gamma=" + std::to_string(targeted ? gammaX10 : 0) +
+                 " mode=" + statusText(m) + " value=" + statusText(g));
+        }
+    }
+    monitorTargeted_ = targeted;
+    return true;
+}
 SessionRecipeFacts CameraDeviceSession::recipeFacts(const std::optional<LensRoute>& selected,
                                                     const SessionRecipe& recipe,
                                                     RequestTemplate repeatingTemplate) const {
@@ -806,6 +837,15 @@ bool CameraDeviceSession::createSession(ANativeWindow* window, const std::option
         companionFacts_.reset();
     }
 
+    // Rawr 17U fork: RAW video's monitor surface (sized by the app to an output size the camera lists).
+    monitorConfigured_ = monitorTargeted_ = false;
+    if (monitorWindow_ && !lofic && selected) {
+        outputs.push_back({monitorWindow_, physicalCameraId, 0});
+        monitorConfigured_ = true;
+        diag("CAMERA_RAW_VIDEO_MONITOR configured size=" + std::to_string(ANativeWindow_getWidth(monitorWindow_)) + "x" +
+             std::to_string(ANativeWindow_getHeight(monitorWindow_)));
+    }
+
     if (lofic) {
         // The spec's video output: PRIVATE with video-encode usage, 4:3 2880x2160 or 16:10 3840x2160.
         const bool wide = rawHeight && double(rawWidth) / rawHeight > 1.45;
@@ -850,6 +890,7 @@ bool CameraDeviceSession::createSession(ANativeWindow* window, const std::option
         callbackContext->outputWindows.push_back(o.window);
         callbackContext->outputLabels.push_back(o.window == rawWindow_         ? "raw"
                                                 : o.window == companionWindow_ ? "companion"
+                                                : o.window == monitorWindow_ && monitorConfigured_ ? "raw_video_monitor"
                                                 : o.window == captureWindow_   ? "capture"
                                                 : o.window == loficVideoWindow_ ? "lofic_video"
                                                 : o.window == loficShortWindow_ ? "lofic_short"
@@ -1012,6 +1053,7 @@ bool CameraDeviceSession::createSession(ANativeWindow* window, const std::option
         dumpCaptureRequest(request_.get(), "repeating_start", diag);
     }
     diag("CAMERA_NDK_SESSION_RUNNING companion=" + std::string(companionWindow_ ? "1" : "0") +
+         " rawVideoMonitor=" + (monitorConfigured_ ? "1" : "0") +
          " photoStream=" + (captureConfigured_ ? (separatePhotoSession_ ? "separate" : "1") : "0") + " auxJpeg=" + (auxJpegConfigured_ ? "1" : "0") +
          " template=" + (repeatingTemplate == RequestTemplate::StillCapture ? "still"
                          : repeatingTemplate == RequestTemplate::Record    ? "record"
@@ -1269,6 +1311,34 @@ bool CameraDeviceSession::captureFullSize(CameraRequestPipeline& pipeline, const
             if (request->setI32(ACAMERA_CONTROL_AF_REGIONS, 5, region.data.i32) != ACAMERA_OK)
                 return false;
         }
+        // A white balance the viewfinder fixed (Manual WB, or the 12 MP view's gains carried into 3x 50 MP) goes
+        // on the still too: the fresh template runs the camera's AWB, which in the 3x 50 MP session never moves
+        // from its start gains (yellow indoors, Nov 27). Auto white balance leaves the template as it was.
+        RequestEntry awb{};
+        if (request_->get(ACAMERA_CONTROL_AWB_MODE, &awb) == ACAMERA_OK && awb.count == 1 && awb.data.u8 &&
+            awb.data.u8[0] == ACAMERA_CONTROL_AWB_MODE_OFF) {
+            RequestEntry color{}, gains{}, transform{};
+            const bool have = request_->get(ACAMERA_COLOR_CORRECTION_GAINS, &gains) == ACAMERA_OK &&
+                              gains.count == 4 && gains.data.f &&
+                              request_->get(ACAMERA_COLOR_CORRECTION_TRANSFORM, &transform) == ACAMERA_OK &&
+                              transform.count == 9 && transform.data.r;
+            bool copied = have;
+            if (have) {
+                const uint8_t colorMode =
+                    request_->get(ACAMERA_COLOR_CORRECTION_MODE, &color) == ACAMERA_OK && color.count == 1 &&
+                            color.data.u8
+                        ? color.data.u8[0]
+                        : uint8_t(ACAMERA_COLOR_CORRECTION_MODE_TRANSFORM_MATRIX);
+                copied = ok(request->setU8(ACAMERA_CONTROL_AWB_MODE, 1, awb.data.u8)) &&
+                         ok(request->setU8(ACAMERA_COLOR_CORRECTION_MODE, 1, &colorMode)) &&
+                         ok(request->setFloat(ACAMERA_COLOR_CORRECTION_GAINS, 4, gains.data.f)) &&
+                         ok(request->setRational(ACAMERA_COLOR_CORRECTION_TRANSFORM, 9, transform.data.r));
+            }
+            if (!keysLogged)
+                diag(std::string("CAMERA_STILL_WB_COPY ") + (copied ? "ok" : "failed") +
+                     (have ? " gains=" + std::to_string(gains.data.f[0]) + "," + std::to_string(gains.data.f[3])
+                           : std::string(" missing")));
+        }
         // Only the user's MF mode owns a lens-distance request. An AF result's
         // distance is telemetry, not a reason to switch to manual on shutter.
         if (afMode == ACAMERA_CONTROL_AF_MODE_OFF && control.capabilities.manualFocusSupported) {
@@ -1309,6 +1379,7 @@ void CameraDeviceSession::releaseViewfinderOutputs() noexcept {
     companionTargeted_ = false;
     companionFromProfile_ = false;
     companionDetachable_ = false;
+    monitorConfigured_ = monitorTargeted_ = false;
     if (companionReader_) AImageReader_delete(companionReader_);
     companionReader_ = nullptr;
     auxJpegConfigured_ = false;

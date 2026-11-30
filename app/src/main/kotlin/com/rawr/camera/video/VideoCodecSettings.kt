@@ -12,7 +12,8 @@ import androidx.compose.runtime.mutableStateOf
  * preferences (not in the settings backup), as the Photography Kit settings.
  */
 object VideoCodecSettings {
-    enum class Codec(val label: String) { Hevc("HEVC"), Apv("APV") }
+    /** RAW: the sensor's frames, losslessly compressed, to a .rraw file (RawVideoRecorder); in testing. */
+    enum class Codec(val label: String) { Hevc("HEVC"), Apv("APV"), Raw("RAW") }
 
     private const val PREFS = "rawr_video_codec"
     const val APV_MAX_MBPS = 2100
@@ -54,6 +55,9 @@ object VideoCodecSettings {
     /** The APV bitrate a recording at [width]x[height] and [fps] asks for, in Mb/s (as HevcEncoderSetup). */
     fun apvMbps(width: Int, height: Int, fps: Int): Int =
         minOf(APV_MAX_MBPS.toLong(), (apvBpp.toDouble() * width * height * fps / 1e6).toLong()).toInt()
+
+    /** The codecs this phone offers: APV only with a hardware APV encoder. */
+    fun available(): List<Codec> = Codec.entries.filter { it != Codec.Apv || hasHardwareApvEncoder() }
 
     fun hasHardwareApvEncoder(): Boolean = hardwareApv ?: runCatching {
         MediaCodecList(MediaCodecList.REGULAR_CODECS).codecInfos.any {

@@ -67,12 +67,17 @@ internal fun CaptureTopBar(
     ) {
         if (state.captureMode == CaptureMode.Video) {
             TopBarSlot {
+                // Rawr 17U fork: RAW video is always Open Gate: the button shows OPEN and does not cycle.
+                val rawCodec =
+                    com.rawr.camera.video.VideoCodecSettings.codec == com.rawr.camera.video.VideoCodecSettings.Codec.Raw
+                val shownResolution = if (rawCodec) VideoResolutionMode.OPEN_GATE else state.videoResolution
                 VideoTopBarChoice(
-                    icon = state.videoResolution.topBarIcon(),
-                    label = state.videoResolution.topBarLabel(),
+                    icon = shownResolution.topBarIcon(),
+                    label = shownResolution.topBarLabel(),
                     testTag = CaptureTestTags.TOPBAR_VIDEO_RESOLUTION,
-                    description = "Video resolution ${state.videoResolution.label}. Tap to change.",
-                    enabled = !videoLocked,
+                    description = if (rawCodec) "RAW video records Open Gate."
+                    else "Video resolution ${state.videoResolution.label}. Tap to change.",
+                    enabled = !videoLocked && !rawCodec,
                     orientation = state.orientation,
                     rotateLabel = false,
                     onClick = {
@@ -256,13 +261,18 @@ internal data class AspectChoice(val id: String, val label: String, val shortLab
 @Composable
 private fun VideoAspectTopBarChoice(state: CaptureUiState, dispatch: CaptureDispatch, enabled: Boolean) {
     val options = com.rawr.camera.video.VideoAspect.entries
+    // Rawr 17U fork: RAW video records the whole Open Gate frame; crop it to an aspect when editing. Shown as Full and
+    // greyed out (the choice kept for the other codecs).
+    val rawCodec =
+        com.rawr.camera.video.VideoCodecSettings.codec == com.rawr.camera.video.VideoCodecSettings.Codec.Raw
+    val shown = if (rawCodec) com.rawr.camera.video.VideoAspect.Native else state.videoAspect
     AspectTopBarChoice(
         state = state,
-        enabled = enabled,
+        enabled = enabled && !rawCodec,
         icon = Icons.Outlined.MovieFilter,
         kind = "Video",
         testPrefix = "topbar_video_aspect",
-        current = state.videoAspect.let { AspectChoice(it.id, it.label, it.shortLabel, it.group) },
+        current = shown.let { AspectChoice(it.id, it.label, it.shortLabel, it.group) },
         options = options.map { AspectChoice(it.id, it.label, it.shortLabel, it.group) },
         groups = com.rawr.camera.video.VideoAspect.groups
     ) { id -> options.firstOrNull { it.id == id }?.let { dispatch(com.rawr.camera.architecture.SetVideoAspect(it)) } }

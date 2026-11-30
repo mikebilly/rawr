@@ -1494,5 +1494,9 @@
  "TINT": "TINT",
  "Also a JPEG or DNG taken with Rawr": "Também um JPEG ou DNG tirado com o Rawr",
  "FROM PHOTO": "DE FOTO",
- "Shutter Sound": "Som do obturador"
+ "Shutter Sound": "Som do obturador",
+ "Viewfinder Resolution (Photo)": "Resolução do visor (Foto)",
+ "Viewfinder Resolution (Video)": "Resolução do visor (Vídeo)",
+ "Lower resolution reduces GPU load and heat. Photos are not affected.": "Resolução mais baixa reduz a carga da GPU e o calor. As fotos não são afetadas.",
+ "In Video mode. Fast leaves the GPU to the recording (RAW at 60 fps). Video files are not affected.": "No modo Vídeo. Fast deixa a GPU para a gravação (RAW a 60 fps). Os ficheiros de vídeo não são afetados."
 }

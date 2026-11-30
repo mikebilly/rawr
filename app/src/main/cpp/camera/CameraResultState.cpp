@@ -51,7 +51,8 @@ std::optional<CameraPriorityAudit> CameraResultState::observe(CameraControlState
             if ((!state.tapAfActive && state.focusMode != FocusControlMode::LockedAuto) ||
                 state.focusTriggerTimestampNs != 0 || state.focusMode == FocusControlMode::Manual) {
                 state.focusTimestampNs = ts;
-                state.afState = result.afState;
+                // AF-L held by distance: AF is off, so the driver reports INACTIVE; keep the lock's own state.
+                if (!state.afLockHoldDiopters) state.afState = result.afState;
                 state.appliedAfMode = result.afMode;
                 state.lensState = result.lensState;
                 if (result.focusDistance) state.appliedFocusDistance = result.focusDistance;

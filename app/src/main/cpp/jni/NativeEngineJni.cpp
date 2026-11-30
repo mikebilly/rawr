@@ -1,5 +1,6 @@
 #include <android/asset_manager_jni.h>
 #include <android/log.h>
+#include <android/native_window_jni.h>
 #include <sys/system_properties.h>
 #include <tonemap/TonemapMath.h>
 
@@ -11,6 +12,7 @@
 #include <string>
 #include <vector>
 
+#include "camera/TapFocusHold.h"
 #include "camera/CameraProbe.h"
 #include "camera/CameraMetadataTags.h"
 #include "camera/VendorCameraGate.h"
@@ -205,6 +207,11 @@ extern "C" JNIEXPORT void JNICALL Java_com_rawr_camera_integration_NativePreview
     gPhotoAspectNum.store(valid ? static_cast<uint32_t>(num) : 0u, std::memory_order_relaxed);
     gPhotoAspectDen.store(valid ? static_cast<uint32_t>(den) : 0u, std::memory_order_relaxed);
 }
+// Rawr 17U fork: Settings > Capture > Tap focus holds for (ms; 0 = until the next tap). From apos-fandango's X14U (dd8556fa).
+extern "C" JNIEXPORT void JNICALL Java_com_rawr_camera_integration_NativePreviewEngine_setTapFocusHold(JNIEnv*, jobject,
+                                                                                                     jint holdMs) {
+    rawrcam::camera::tapFocusHoldMs().store(holdMs > 0 ? int(holdMs) : 0, std::memory_order_relaxed);
+}
 extern "C" JNIEXPORT jlong JNICALL Java_com_rawr_camera_integration_NativePreviewEngine_create(
     JNIEnv* env, jobject, jstring filesDir, jstring nativeLibraryDir, jstring customDriverPath) {
     rawrcam::vulkan::dispatch::configure(jString(env, nativeLibraryDir), jString(env, customDriverPath));
@@ -309,6 +316,16 @@ extern "C" JNIEXPORT jboolean JNICALL Java_com_rawr_camera_integration_NativePre
                                                                                                            jlong h,
                                                                                                            jint fps) {
     return rawrcam::session::setRecordingFps(handle(h), fps) ? JNI_TRUE : JNI_FALSE;
+}
+// Rawr 17U fork: RAW video's monitor surface (the app's SurfaceView, sized to a camera output size); null removes it.
+extern "C" JNIEXPORT void JNICALL Java_com_rawr_camera_integration_NativePreviewEngine_setRawVideoMonitor(
+    JNIEnv* env, jobject, jlong h, jobject surface) {
+    ANativeWindow* window = surface ? ANativeWindow_fromSurface(env, surface) : nullptr;
+    rawrcam::session::setRawVideoMonitor(handle(h), window);
+}
+extern "C" JNIEXPORT jboolean JNICALL Java_com_rawr_camera_integration_NativePreviewEngine_setRawVideoMonitorActive(
+    JNIEnv*, jobject, jlong h, jboolean on) {
+    return rawrcam::session::setRawVideoMonitorActive(handle(h), on == JNI_TRUE) ? JNI_TRUE : JNI_FALSE;
 }
 extern "C" JNIEXPORT void JNICALL Java_com_rawr_camera_integration_NativePreviewEngine_setScopeDeviceRotationDegrees(
     JNIEnv*, jobject, jlong h, jint rotation) {

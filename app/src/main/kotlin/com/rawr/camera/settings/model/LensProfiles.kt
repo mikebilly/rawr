@@ -80,7 +80,9 @@ data class LensExposure(
     val shutterMaxNs: Long = 0L
 )
 
-const val EXTENDED_SHUTTER_MAX_NS = 25_000_000_000L
+// Rawr 17U fork: 120 s (Ed's 25 s). The 17U honours 30, 60 and 120 s exposures in full (29 Nov: 120 s took 120.8 s from the
+// request, the photo at 122.3 s); CameraRouting.h matches.
+const val EXTENDED_SHUTTER_MAX_NS = 120_000_000_000L
 const val EXTENDED_ISO_MAX = 409_600
 
 /**

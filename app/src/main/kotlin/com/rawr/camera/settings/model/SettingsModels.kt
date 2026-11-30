@@ -805,6 +805,9 @@ data class SettingsValues(
     // Preview-only look-stage (tonemap or film) downsample divisor, 1..4.
     // Film always runs at 2 or more. Never touches stills, video, or EXIF.
     val viewfinderDivisor: Int = 2,
+    // Rawr 17U fork: the Video viewfinder's own, Fast by default: video (RAW at 60 fps above all) shares the GPU
+    // with the viewfinder; photos keep High.
+    val videoViewfinderDivisor: Int = 4,
     val lensBarGrouping: LensBarGrouping = LensBarGrouping.Auto,
     val lensBarSize: LensBarSize = LensBarSize.Normal,
     val armedOverlays: Set<OverlayMode> =

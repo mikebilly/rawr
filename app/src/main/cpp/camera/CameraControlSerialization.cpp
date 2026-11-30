@@ -51,6 +51,7 @@ std::string serializeCameraControlState(const CameraControlState& st) {
       << ",\"lensId\":" << quoted(c.lensId) << ",\"rawWidth\":" << c.rawWidth << ",\"rawHeight\":" << c.rawHeight
       << ",\"keptWidth\":" << c.keptWidth << ",\"keptHeight\":" << c.keptHeight
       << ",\"keptWidthHighFps\":" << c.keptWidthHighFps << ",\"keptHeightHighFps\":" << c.keptHeightHighFps
+      << ",\"keptRowsEnd\":" << c.keptRowsEnd << ",\"keptRowsEndHighFps\":" << c.keptRowsEndHighFps
       << ",\"cameraProfile\":" << quoted(c.cameraProfileId)
       << ",\"profileLenses\":[";
     for (size_t i = 0; i < c.profileLenses.size(); ++i)

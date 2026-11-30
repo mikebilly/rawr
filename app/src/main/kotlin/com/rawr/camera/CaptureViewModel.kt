@@ -306,6 +306,11 @@ class CaptureViewModel(application: Application) : AndroidViewModel(application)
             }
         }
         viewModelScope.launch {
+            // Rawr 17U fork: Settings > Capture > Tap focus holds for (from apos-fandango's X14U, dd8556fa).
+            com.rawr.camera.settings.model.TapFocusSettings.load(getApplication())
+            com.rawr.camera.settings.model.TapFocusSettings.holdMs.collect { previewCoordinator.setTapFocusHold(it) }
+        }
+        viewModelScope.launch {
             // Rawr 17U fork: the tele's optical zoom (75 to 100 mm) to the camera. The native side keeps it across lens
             // changes and applies it only on lenses that carry the zoom key (the 4.3x lenses).
             controller.state.map { it.teleZoomMm }.distinctUntilChanged().collect { mm ->

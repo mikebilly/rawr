@@ -395,7 +395,7 @@ internal fun ExtendedExposureGroup(exposure: LensExposure, onChange: (LensExposu
             onChange(exposure.copy(isoMax = v.toInt().coerceIn(0, EXTENDED_ISO_MAX)))
         }
         if (exposure.extended) {
-            LevelField("Longest shutter (s)", exposure.shutterMaxNs / 1e9f, "Up to 25 s. 0 keeps the camera's limit") { v ->
+            LevelField("Longest shutter (s)", (exposure.shutterMaxNs / 1e9).toFloat(), "Up to 120 s. 0 keeps the camera's limit") { v ->
                 onChange(exposure.copy(shutterMaxNs = (v.toDouble() * 1e9).toLong().coerceIn(0L, EXTENDED_SHUTTER_MAX_NS)))
             }
         }

@@ -45,6 +45,8 @@ internal object PriorityToggleState {
 /** The switch can run here: Photo mode and both priority modes available on this lens. */
 internal fun CaptureUiState.priorityToggleAvailable(): Boolean =
     captureMode == CaptureMode.Photo &&
+        // Not while the camera opens (the placeholder lists every mode): the switch would show, then go.
+        capabilities.shutter.initialCandidateId != "pending" &&
         ExposureMode.ShutterPriority in capabilities.supportedExposureModes &&
         ExposureMode.IsoPriority in capabilities.supportedExposureModes
 

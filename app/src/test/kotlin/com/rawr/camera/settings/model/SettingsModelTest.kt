@@ -95,6 +95,7 @@ class SettingsModelTest {
         assertEquals(ControlSurfaceStyle.Basic, v.controlSurfaceStyle)
         assertEquals(GridMode.Thirds, v.gridMode)
         assertEquals(2, v.viewfinderDivisor)
+        assertEquals(4, v.videoViewfinderDivisor)
         assertTrue(v.showDcpQuickSelect)
         // Output.
         assertEquals("dng.lossless", v.dngCompressionId)

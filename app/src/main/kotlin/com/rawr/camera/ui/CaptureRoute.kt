@@ -15,6 +15,7 @@ import com.rawr.camera.integration.RawPreviewCoordinator
 import com.rawr.camera.model.FilmSimQuickState
 import com.rawr.camera.model.RenderProfileQuickState
 import com.rawr.camera.model.controlProjection
+import com.rawr.camera.model.effectiveVideoFps
 import com.rawr.camera.model.monitorProjection
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.map
@@ -63,7 +64,18 @@ fun CaptureRoute(
         CapturePreview(
             nativeContent = true,
             deviceRotationDegrees = deviceRotationDegrees,
-            content = { RawPreviewSurface(previewCoordinator, it) },
+            content = { modifier ->
+                // Rawr 17U fork: RAW video shows the camera's own picture while it records (RawVideoMonitorSurface).
+                androidx.compose.foundation.layout.Box(modifier) {
+                    RawPreviewSurface(previewCoordinator, androidx.compose.ui.Modifier.matchParentSize())
+                    val rawVideo = state.captureMode == com.rawr.camera.model.CaptureMode.Video &&
+                        com.rawr.camera.video.VideoCodecSettings.codec == com.rawr.camera.video.VideoCodecSettings.Codec.Raw
+                    if (rawVideo) {
+                        RawVideoMonitorSurface(previewCoordinator, state.effectiveVideoFps(),
+                            androidx.compose.ui.Modifier.matchParentSize())
+                    }
+                }
+            },
             faceOverlay = {
                 val faceFlow = androidx.compose.runtime.remember(controller) {
                     controller.state.map { it.faceDetections }.distinctUntilChanged()
@@ -100,6 +112,7 @@ fun CaptureRoute(
         onDeviceRotationChanged = {
             previewCoordinator.setCaptureDeviceRotationDegrees(it)
             deviceRotationDegrees = it
+            DeviceLandscapeSide.rotationDegrees = it
         }
     )
     androidx.compose.runtime.CompositionLocalProvider(LocalAuxSensors provides auxSensors) {

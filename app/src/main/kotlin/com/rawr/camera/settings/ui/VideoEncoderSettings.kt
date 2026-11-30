@@ -1,6 +1,10 @@
 package com.rawr.camera.settings.ui
 
 import androidx.compose.runtime.Composable
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.mutableStateOf
+import com.rawr.camera.storage.launchPicker
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
@@ -47,18 +51,32 @@ internal fun VideoEncoderSettings(state: SettingsUiState, dispatch: SettingsDisp
             val apvSupported = remember { com.rawr.camera.video.VideoCodecSettings.hasHardwareApvEncoder() }
             val codecs = VideoCodecSettings
             val apvOn = apvSupported && codecs.codec == VideoCodecSettings.Codec.Apv
-            if (apvSupported) {
+            val rawOn = codecs.codec == VideoCodecSettings.Codec.Raw
+            run {
                 SettingDivider()
                 SettingsRow(
                     "Codec",
                     value = codecs.codec.label,
-                    supportingText = "APV (Advanced Professional Video): 4:2:2 10-bit, every frame a key frame, on this " +
-                        "phone's hardware encoder - for grading and editing. " +
-                        "Files are large (4K60 about 14 GB a minute) and open in DaVinci Resolve, FFmpeg and Klipp."
+                    supportingText = (if (apvSupported) "APV (Advanced Professional Video): 4:2:2 10-bit, every frame " +
+                        "a key frame, on this phone's hardware encoder - for grading and editing. Files are large " +
+                        "(4K60 about 14 GB a minute) and open in DaVinci Resolve, FFmpeg and Klipp.\n" else "") +
+                        "RAW (testing): the sensor's frames as the lens reads them (Open Gate on a 4:3 lens), " +
+                        "losslessly compressed, with the sound, to one .rraw file in Documents/Rawr RAW - about " +
+                        "11 GB a minute at 4096x3072 30 fps. At 60 fps it records 3408x2560 (the 4:3 Open Gate area of the " +
+                        "60 fps sensor mode), about 17 GB a minute: the phone's storage keeps up for about 2 minutes in a row, " +
+                        "then needs a few minutes' pause (BUFFER next to REC warns before frames are lost). 30 fps keeps up: " +
+                        "a 20-minute take (205 GB) lost no frame. " +
+                        "Convert a clip to CinemaDNG (a folder of DNGs and a WAV) below."
                 )
-                CompactChoiceRow(VideoCodecSettings.Codec.entries, codecs.codec, { it.label }) { codecs.setCodec(context, it) }
+                CompactChoiceRow(VideoCodecSettings.available(), codecs.codec, { it.label }) { codecs.setCodec(context, it) }
             }
-            if (apvOn) {
+            if (rawOn) {
+                SettingDivider()
+                SettingsRow("RAW video", value = "Lossless JPEG (LJ92), no bitrate to set",
+                    supportingText = "The bit depth, bitrate, LOG and look settings below are for HEVC and APV; " +
+                        "RAW keeps the sensor data as it is.")
+                RawVideoConvertRows()
+            } else if (apvOn) {
                 SettingDivider()
                 SettingsRow(
                     "APV bitrate",
@@ -350,4 +368,45 @@ private fun StabilisationGroup() {
             com.rawr.camera.video.StabilizerSensor.setLevelHorizon(context, it)
         }
     }
+}
+
+/** Rawr 17U fork: RAW video clips to CinemaDNG (RawVideoConversion). */
+@Composable
+private fun RawVideoConvertRows() {
+    val context = androidx.compose.ui.platform.LocalContext.current
+    val conversion = com.rawr.camera.video.RawVideoConversion
+    val state by conversion.state.collectAsState()
+    var lj92 by remember { mutableStateOf(conversion.compressed(context)) }
+    val clips = remember(state.running) { conversion.clips(context).take(12) }
+    val picker = rememberLauncherForActivityResult(com.rawr.camera.storage.PickFile()) { uri ->
+        if (uri != null) conversion.start(context, conversion.clipFromUri(context, uri))
+    }
+    SettingDivider()
+    SettingsRow("CinemaDNG", value = if (lj92) "Lossless JPEG (as recorded)" else "Uncompressed",
+        supportingText = "Each frame becomes a DNG with its own levels, white balance, ISO and shutter, in " +
+            "Documents/Rawr RAW/<clip>_CinemaDNG, with the sound as a WAV of the same length. Lossless JPEG keeps the " +
+            "recording's size and opens in DaVinci Resolve and Adobe apps; uncompressed (about 2.5x larger) is for " +
+            "apps that do not read compressed DNG.")
+    CompactChoiceRow(listOf(true, false), lj92, { if (it) "Lossless JPEG" else "Uncompressed" }) {
+        lj92 = it
+        conversion.setCompressed(context, it)
+    }
+    if (state.running) {
+        SettingDivider()
+        SettingsRow("Converting ${state.clip}",
+            value = if (state.total > 0) "${state.done} of ${state.total} frames - tap to cancel" else state.message,
+            onClick = { conversion.cancel() })
+    } else if (state.message.isNotEmpty()) {
+        SettingDivider()
+        SettingsRow(state.clip, value = state.message)
+    }
+    clips.forEach { clip ->
+        SettingDivider()
+        SettingsRow(clip.name, value = "%.1f GB - tap to convert".format(clip.bytes / 1e9), enabled = !state.running,
+            onClick = { conversion.start(context, clip) })
+    }
+    SettingDivider()
+    SettingsRow("Convert another .rraw", value = if (clips.isEmpty()) "No clips of this install found" else "Pick a file",
+        enabled = !state.running,
+        onClick = { picker.launchPicker(context, arrayOf("application/octet-stream", "*/*")) })
 }

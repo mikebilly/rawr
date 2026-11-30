@@ -593,6 +593,7 @@ class SettingsPreferencesRepository(context: Context, private val defaults: Sett
             persistentEngineEnabled = p[Keys.persistentEngineEnabled] ?: d.persistentEngineEnabled,
             filmSimEnabled = p[Keys.filmSimEnabled] ?: d.filmSimEnabled,
             viewfinderDivisor = (p[Keys.viewfinderDivisor] ?: d.viewfinderDivisor).coerceIn(1, 4),
+            videoViewfinderDivisor = (p[Keys.videoViewfinderDivisor] ?: d.videoViewfinderDivisor).coerceIn(1, 4),
             filmSimLook = FilmSimCodec.decodeLook(p[Keys.filmSimLook]) ?: d.filmSimLook,
             selectedFilmPresetId = p[Keys.selectedFilmPresetId],
             filmPresets = FilmSimCodec.decodePresets(p[Keys.filmPresets]),
@@ -840,6 +841,7 @@ class SettingsPreferencesRepository(context: Context, private val defaults: Sett
         p[Keys.persistentEngineEnabled] = v.persistentEngineEnabled
         p[Keys.filmSimEnabled] = v.filmSimEnabled
         p[Keys.viewfinderDivisor] = v.viewfinderDivisor.coerceIn(1, 4)
+        p[Keys.videoViewfinderDivisor] = v.videoViewfinderDivisor.coerceIn(1, 4)
         p[Keys.filmSimLook] = FilmSimCodec.encodeLook(v.filmSimLook)
         if (v.selectedFilmPresetId == null) {
             p.remove(Keys.selectedFilmPresetId)
@@ -1232,6 +1234,7 @@ class SettingsPreferencesRepository(context: Context, private val defaults: Sett
         val persistentEngineEnabled = booleanPreferencesKey("persistent_engine_enabled")
         val filmSimEnabled = booleanPreferencesKey("film_sim_enabled")
         val viewfinderDivisor = intPreferencesKey("viewfinder_divisor")
+        val videoViewfinderDivisor = intPreferencesKey("video_viewfinder_divisor")
         val filmSimLook = stringPreferencesKey("film_sim_look")
         val selectedFilmPresetId = stringPreferencesKey("selected_film_preset_id")
         val filmPresets = stringPreferencesKey("film_presets")

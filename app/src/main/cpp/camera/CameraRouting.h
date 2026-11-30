@@ -101,7 +101,8 @@ struct ExposureOverride {
     int32_t isoMax = 0;
     int64_t shutterMaxNs = 0;
 };
-inline constexpr int64_t kExtendedShutterMaxNs = 25'000'000'000LL;
+// Rawr 17U fork: 30 s (Ed's 25 s; the 17 Ultra's camera app offers 30 s with the same exposure request).
+inline constexpr int64_t kExtendedShutterMaxNs = 120'000'000'000LL;  // Rawr 17U fork: 120 s (LensProfiles.kt)
 // AHARDWAREBUFFER_USAGE_GPU_DATA_BUFFER, the only usage bit the vivo full-size
 // RAW modes accept besides none (profile buffers "usage": "gpuDataBuffer").
 inline constexpr uint64_t kReaderUsageGpuDataBuffer = 1ull << 24;

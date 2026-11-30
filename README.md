@@ -46,7 +46,8 @@
 
 Everything the fork adds, kept here also once Ed has taken it into Rawr: those items say *(Already in
 Rawr: Ed's #N)*, with the pull request it came in. Entry by entry, with how each was checked:
-[CHANGELOG.md](CHANGELOG.md). Synced with Ed's main up to #169 (27 Nov 2026).
+[CHANGELOG.md](CHANGELOG.md). Synced with Ed's main up to #169 (27 Nov 2026). Where each feature lives in the code,
+its commits and whether it is generic or 17U-only: [Porting notes](#porting-notes-for-ed-and-other-forks).
 
 **Photo: 50 and 200 MP**
 - **50 MP RAW** on the main, tele and ultra-wide cameras: the viewfinder streams the binned 4:3 RAW at 30 fps
@@ -83,6 +84,11 @@ Rawr: Ed's #N)*, with the pull request it came in. Entry by entry, with how each
   demo app): a **1x LOFIC** lens (Settings > Photo > Capture > LOFIC Lens, off by default) whose photo merges the
   LOFIC Long and Short of one frame into a float DNG and a JPEG through the Renderer, with adaptive exposure for
   the Short's headroom, and a separate **LOFIC Camera** screen with his three setups.
+- **Long exposure up to 120 s** (Settings > Lenses > a lens > Advanced; 25 s before): the 17U takes 30, 60 and 120 s
+  in full. The countdown ends with the photo (the 17U reports a frame's start when it ends, so the countdown ran
+  about 25 s past a 30 s photo), and the notification reads "Taking photos" while the exposure runs.
+- **Full-size photos keep the manual white balance** of the viewfinder (the full-size still ran the camera's own
+  auto WB). From apos-fandango's Rawr X14U (5d963407).
 
 **Lenses and controls**
 - One lens button per focal length (0.6x, 1x, tele) with a
@@ -113,6 +119,11 @@ Rawr: Ed's #N)*, with the pull request it came in. Entry by entry, with how each
   > Viewfinder & controls > Photography Kit (also on the settings home once a grip has been attached) chooses
   what the dial, lever, red button and half press do. Without USB permission the shutter and lever work as keys.
 - Each lens can keep its own frame count, look, tone and film.
+- **Tap focus holds for** (Settings > Photo > Capture): 2, 4, 6, 10, 20 or 30 s, or until the next tap, before
+  continuous AF takes over again (4 s, as before, by default). From apos-fandango's Rawr X14U (dd8556fa).
+- **AF-L holds the lens by distance** once it has focused, where the camera reports a calibrated focus distance
+  (some Xiaomi cameras drop an AF lock after a few seconds and refocus). From apos-fandango's Rawr X14U (f0b4127a,
+  the native part).
 - Manual ISO shows the standard numbers on the third stops (80, 160, 320, 640, 1250 instead of 79, 159,
   317, 635, 1270).
 - **Top sheet:** the quick panel (AE / metering, highlights, detail, frames per lens) and the eye panels
@@ -149,6 +160,13 @@ Rawr: Ed's #N)*, with the pull request it came in. Entry by entry, with how each
 - **Scopes:** translucent, borderless cards with the mode in the corner (LUMA, RGB, PARADE, VECTOR), lines at
   0/50/100% and clipping in red, and an **RGB PARADE** waveform mode; they hide while a film card is held.
 - **Scrub readout:** a slim capsule near the top of the viewfinder while a control is scrubbed.
+- **Viewfinder Resolution (Photo)** and **(Video)** in Settings > Display, each its own: Photo High, Video Fast by
+  default, so the GPU goes to the recording.
+- **Back to the viewfinder in about a second** after leaving Rawr (gallery, home screen): the 17U often never reports
+  the camera session closed, and Rawr waited 4 s for it before opening the camera again (now 1.2 s; the camera is
+  closed either way).
+- **Phone turned to the right:** the controls' text turns with the side the phone is turned to (it was upside down;
+  reported by @kavascript).
 - **Shutter Sound** (off by default): the system's camera sounds for photos and for the start and end of a
   recording, the start tone played before the microphone opens. Asked for by @iG0Lka_ru. On phones whose system
   asks for the sound (some regions require it), **Follow System Shutter Rule** decides whether that wins over
@@ -182,6 +200,16 @@ Rawr: Ed's #N)*, with the pull request it came in. Entry by entry, with how each
   from the sources at build time.
 
 **Video**
+- **RAW video (testing)** (Settings > Video > Codec: RAW): the sensor's RAW frames, losslessly compressed (lossless
+  JPEG / LJ92, as in compressed CinemaDNG) on the GPU with Vulkan compute (CPU NEON fallback, bit-identical; the
+  first frame of each take is decoded back and checked), written with the sound to one `.rraw` file; each frame
+  carries its black and white levels, neutral, ISO and shutter. Open Gate only: the whole 4:3 sensor at 30 fps
+  (4096x3072 on the 17U), the 4:3 Open Gate area above 30 fps (3408x2560), so framing to 16:9 or any aspect is done
+  in editing. The viewfinder shows the camera's own processed stream while recording (no RAW development per
+  frame), a **BUFFER nn%** readout warns before frames are lost, and Settings > Video > RAW > CinemaDNG converts a
+  clip to DNGs and a WAV for DaVinci Resolve. On the 17U: 30 fps for 20 min 18 s in one take (36,420 of 36,420
+  frames, 205 GB, ~5 W); 60 fps about 2 minutes, then a pause of a few minutes - the phone's storage slows down
+  after about 35 GB written in a row (not the heat).
 - **4K60 10-bit without dropped frames:** a fast path that demosaics, shades, white-balances, applies the
   look and writes P010/NV12 for the encoder in one GPU pass (0 dropped frames over 3 minutes, phone at
   ~4-5 W instead of ~8-12 W), with the encoder fed straight from the GPU.
@@ -230,6 +258,49 @@ Rawr: Ed's #N)*, with the pull request it came in. Entry by entry, with how each
   Ultra DNGs from other apps) and remosaics it; large uncompressed DNGs open; optional Renderer icon in the
   app drawer and Settings > System > Renderer. In Android's share and open-with list it carries the build's
   name ("Rawr 17U Renderer"), so several installed Rawr builds can be told apart.
+
+### Porting notes (for Ed and other forks)
+
+Where each fork feature lives, so it can be taken one at a time. "First commit" is where it starts on
+`xiaomi-17u` (`git log --grep` with the feature's name finds the follow-ups, and every CHANGELOG entry names what
+changed). **Generic** runs on any phone Rawr supports; **17U** depends on the Xiaomi 17 Ultra's camera (its vendor
+tags, sensor modes or HAL behaviour) and is gated by lens profile or phone; **Needs** names what it depends on.
+Credits are in the commits and in the code comments.
+
+| Feature | Main code | First commit | Scope |
+|---|---|---|---|
+| RAW video (LJ92 on the GPU, `.rraw`, CinemaDNG) | `cpp/video/RawVideoWriter`, `RawVideoGpu`, `shaders/raw_video_lj92_*.comp`, `RawVideoConvert`; `jni/RawVideoJni.cpp`, `jni/RawLj92Fast.h` (NEON); `video/RawVideoRecorder.kt` (`RawVideoArea`), `video/RawVideoConversion.kt`, `ui/RawVideoMonitorSurface.kt`; `SessionEngine::setVideoRawFrame`, `CameraDeviceSession::setMonitorTargeted` | 7b8bb6fe | Generic (Vulkan compute; NEON fallback). Open Gate sizes come from the lens's `VideoResolutionMode.OPEN_GATE` |
+| Long exposure to 120 s, countdown ends with the photo | `LensProfiles.kt` (`EXTENDED_SHUTTER_MAX_NS`), `CameraRouting.h` (`kExtendedShutterMaxNs`), `NativeCameraController::cameraCaptureStarted` (first-frame start clamp), `StillProcessingService.kt` | 64c1427c | Generic; the late start callback was seen on the 17U |
+| Viewfinder Resolution Photo / Video | `SettingsModels.kt` (`viewfinderDivisor`, `videoViewfinderDivisor`), `CaptureSettingsSync.kt`, `DisplaySettings.kt` | 9f2caff7 | Generic |
+| Camera stop waits 1.2 s | `NativeCameraController.cpp` (`stopRetireTimeout`, `debug.rawr.stop_close_ms`) | 54758dd4 | Generic; the missing close callback is the 17U's |
+| Landscape right text | `CapturePrimitives.kt` (`DeviceLandscapeSide`), `CaptureRoute.kt` | a186b428 | Generic |
+| Full-size stills keep manual WB | `CameraDeviceSession.cpp` (`CAMERA_STILL_WB_COPY`) | 26029f8a (apos-fandango 5d963407) | Generic |
+| Tap focus holds for | `TapFocusHold.h`, `TapFocusPolicy.h`, `CameraFocusControls.cpp`, `TapFocusSettings.kt`, `CaptureSettings.kt` | 5630ff51 (apos-fandango dd8556fa) | Generic |
+| AF-L hold by distance | `NativeCameraController` (`holdLockedFocusLocked`), `StillFocus.h`, `CameraRequestControls.cpp`, `CameraResultState.cpp` | f26ea408 (apos-fandango f0b4127a) | Generic; engages where focus distance is calibrated |
+| APV video | `cpp/video/HevcEncoderSetup`, `MovMuxer`, `ApvLogMetadata.h`, `VideoEncoderPrewarm*` | e8bd1884 | Needs a hardware APV encoder |
+| Photography Kit grip | `GripUsbReader.kt`, `GripSettings.kt`, `GripAttachActivity.kt`, `PhotographyKitSettings.kt` | fccdfd93 | Xiaomi grip over USB (any phone it attaches to) |
+| 1x 50>25 | `cpp/capture/ReducedRaw`, `StillBinnedCorner.h`, `profiles/xiaomi_17_ultra.json`, `LensProfileCodec.kt` | be1747d0 | Generic (lens profile photo output Half) |
+| LOFIC lens and LOFIC Camera | `cpp/imaging/LoficGrab`, `jni/LoficJni.cpp`, `kotlin/.../lofic/*` | 537375aa, 4f2e0d98, 75853e98 | 17U; needs Anton Tretiakov's LOFIC RAW root module |
+| Dynamic Range Local (Steve) | `ProcessingRecipe.h`, `StillRenderSequence.cpp`, `RendererEngine.cpp` | a36bfa3e | Generic |
+| S/I Toggle | `model/PriorityToggle.kt`, `PriorityToggleActions.kt`, `CaptureCompactControls.kt` | f98e3548 | Generic |
+| HDR+ Bracketed (Ed's merge, reworked by Steve) | `capture/multiframe/Bracket*`, `MultiframeCaptureCoordinator` | 1e6a6194 | Generic; `-Prawr.hdrb=false` leaves it out |
+| Watch Remote, Voice Shutter, shutter sound rule (Steve) | `wear/` (Rawr Remote), `integration/WatchRemote.kt`, `WatchRemoteProtocol.kt`; `integration/CameraSounds.kt` | 6a98ae3f; shutter sound 604ba56a | Generic (Watch Remote needs Wear OS) |
+| Tele optical zoom 75-100 mm | `model/TeleOpticalZoom.kt`, `ui/TeleZoomControl.kt`, `ui/TeleZoomEdgeControls.kt`, `CameraDeviceSession.cpp` | 778ee536 | 17U (vendor tags found by Anton Tretiakov) |
+| Photo aspect ratios | `model/PhotoAspect.kt`, `encoding/jpeg/JpegAspectCrop.h`, `JpegCaptureWriter.cpp`, `CaptureTopBar.kt` | 485a3603 | Generic |
+| Video aspect ratios (cinema) | `video/VideoAspect.kt`, `video_pipeline/VideoCrop.h`, `SessionEngine.cpp` | 57372f10, 6026a5b5 | Generic |
+| 4K60 10-bit fast path | `cpp/video/VideoFastPath`, `shaders/video_fast_yuv.comp`, `VideoRecorder.cpp` | 70181e75 | Generic shaders; tuned on the 17U |
+| Gyro stabilisation, Level horizon | `geometry/Stabilizer.h`, `jni/StabilizerJni.cpp`, `video/StabilizerSensor.kt` | 507f4e87, d6251961 | Generic (apos-fandango's gyro integrator) |
+| Clean recording view, DND while recording | `CaptureLayout.kt` (and the recording rate of the scopes) | 36752802 | Generic |
+| Top sheet | `ui/ViewfinderQuickRail.kt`, `CaptureViewfinder.kt` | 1f66f6e1 | Generic |
+| Film sheet, hold to compare, ALL PARAMS | `ui/FilmStockSheet.kt`, `ui/FilmStrip.kt`, `CaptureFilmEvent.kt` | 06d22725, 6eceae7e, afc69cc5 | Generic |
+| Look from a photo (recipe in JPEGs) | `settings/preferences/PhotoRecipe.kt`, `settings/ui/LookFiles.kt`, `JpegExif.cpp` | cdaba1c7 | Generic |
+| LOOK button and look sheet | `ui/LookSheet.kt`, `TonemapStrip.kt`, `CaptureControls.kt` | 98d0ecf7 | Generic |
+| Settings search (build-time index) | `settings/ui/SettingsSearch.kt`, index task in `app/build.gradle.kts` | 86fa8c72 | Generic |
+| WB strip, Pick neutral | `ui/WhiteBalanceSheet.kt`, `WhiteBalancePanel.kt`; `CameraWhiteBalanceControls.cpp`, `SessionFrameCallbacks.cpp` | 23cb118a, 660a5547 | Generic |
+| Languages with export / import | `settings/ui/LanguageSettings.kt`, i18n JSONs, template task in `app/build.gradle.kts` | 4f3578d5 | Generic |
+| Lens bar grouping and size | `ui/LensGroups.kt`, `DisplaySettings.kt` | 89e6c7d9 | Generic |
+| Manual ISO standard numbers; shutter marked speeds | `integration/NativeCapabilityProjection.kt` | bb261bd7, b0f51138 | Generic |
+| Auxiliary sensors, light meter, Gyroflow log (the-marox #1) | `integration/AuxSensors.kt`, `video/GyroflowLogger.kt`, `metadata/AmbientMetadata.h` | 7eb2e738 | Generic where the sensors exist |
 
 ### How 50 and 200 MP are reached
 

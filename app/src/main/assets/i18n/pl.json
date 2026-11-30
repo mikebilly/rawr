@@ -1494,5 +1494,9 @@
  "Capture-screen label, up to 12 characters (e.g. 35, UW, 3x)": "Etykieta na ekranie zdjęć, do 12 znaków (np. 35, UW, 3x)",
  "Also a JPEG or DNG taken with Rawr": "Także JPEG lub DNG zrobiony w Rawr",
  "FROM PHOTO": "ZE ZDJĘCIA",
- "Shutter Sound": "Dźwięk migawki"
+ "Shutter Sound": "Dźwięk migawki",
+ "Viewfinder Resolution (Photo)": "Rozdzielczość wizjera (Zdjęcia)",
+ "Viewfinder Resolution (Video)": "Rozdzielczość wizjera (Wideo)",
+ "Lower resolution reduces GPU load and heat. Photos are not affected.": "Niższa rozdzielczość zmniejsza obciążenie GPU i nagrzewanie. Zdjęcia się nie zmieniają.",
+ "In Video mode. Fast leaves the GPU to the recording (RAW at 60 fps). Video files are not affected.": "W trybie wideo. Fast zostawia GPU dla nagrywania (RAW 60 kl./s). Pliki wideo się nie zmieniają."
 }

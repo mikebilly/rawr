@@ -83,6 +83,11 @@ CameraControlState readInitialCameraControlState(const ACameraMetadata* characte
             static_cast<int32_t>(hiCrop ? route.stream.width - hiX : route.stream.width);
         state.capabilities.keptHeightHighFps =
             static_cast<int32_t>(hiCrop ? route.stream.height - hiY : route.stream.height);
+        state.capabilities.keptRowsEnd =
+            static_cast<int32_t>(route.stream.height - std::min<uint32_t>(route.stream.height, route.cropBottom));
+        state.capabilities.keptRowsEndHighFps = static_cast<int32_t>(
+            route.stream.height -
+            std::min<uint32_t>(route.stream.height, std::max(route.cropBottom, route.highFpsCropBottom)));
     }
 
     if (const auto e = entry(characteristics, ACAMERA_SENSOR_INFO_SENSITIVITY_RANGE);

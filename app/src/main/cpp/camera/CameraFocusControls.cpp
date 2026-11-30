@@ -4,6 +4,7 @@
 #include <cmath>
 
 #include "camera/StillFocus.h"
+#include "camera/TapFocusHold.h"
 
 namespace rawrcam::camera {
 
@@ -56,7 +57,7 @@ void CameraFocusControls::acceptTap(CameraControlState& state, const CameraTapFo
     region_ = plan.region;
     state.tapAfActive = true;
     tapPolicy_.acceptedTap(state.focusMode == FocusControlMode::Continuous && !state.capabilities.tapAfHoldsUntilNextTap,
-                           nowMs);
+                           nowMs, tapFocusHoldMs().load(std::memory_order_relaxed));
     faceSteering_ = false;
     tapKept_ = false;
     state.tapKept = false;

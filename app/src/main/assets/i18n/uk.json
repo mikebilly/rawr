@@ -1494,5 +1494,9 @@
  "Capture-screen label, up to 12 characters (e.g. 35, UW, 3x)": "Підпис на екрані зйомки, до 12 символів (напр. 35, UW, 3x)",
  "Also a JPEG or DNG taken with Rawr": "Також JPEG або DNG, знятий у Rawr",
  "FROM PHOTO": "З ФОТО",
- "Shutter Sound": "Звук затвора"
+ "Shutter Sound": "Звук затвора",
+ "Viewfinder Resolution (Photo)": "Роздільність видошукача (Фото)",
+ "Viewfinder Resolution (Video)": "Роздільність видошукача (Відео)",
+ "Lower resolution reduces GPU load and heat. Photos are not affected.": "Менша роздільність зменшує навантаження на GPU і нагрів. Фото не змінюються.",
+ "In Video mode. Fast leaves the GPU to the recording (RAW at 60 fps). Video files are not affected.": "У режимі відео. Fast залишає GPU для запису (RAW при 60 к/с). Відеофайли не змінюються."
 }

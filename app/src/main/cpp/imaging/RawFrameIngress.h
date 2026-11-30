@@ -49,6 +49,7 @@ class RawFrameIngress final {
     void onImageAvailable(AImageReader* reader);
     void drainLocked(AImageReader* reader);
     std::mutex drainMutex_;
+    uint32_t rawVideoViewfinderSkip_ = 0;  // Rawr 17U fork: RAW video, viewfinder at half rate
     uint64_t acquiredCount_ = 0, releasedCount_ = 0, slotLimitHits_ = 0;
     uint32_t loficRowsCounter_ = 0;  // Rawr 17U fork: samples the LOFIC Long's rows every 90th frame
     void logImageDescription(AImage* image);

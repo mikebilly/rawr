@@ -134,7 +134,10 @@ internal class CaptureSettingsSync(
         }
         // Film simulation is a photo look; the Video viewfinder must not apply it.
         syncSetting({ it.filmSimEnabled && !it.isVideo }) { previewCoordinator.setFilmSim(it) }
-        syncSetting({ it.viewfinderDivisor }) { previewCoordinator.setViewfinderDivisor(it) }
+        // Rawr 17U fork: Photo and Video each keep their own viewfinder resolution.
+        syncSetting({ if (it.isVideo) it.videoViewfinderDivisor else it.viewfinderDivisor }) {
+            previewCoordinator.setViewfinderDivisor(it)
+        }
         syncSetting({ it.filmSimLook }) { look ->
             previewCoordinator.setFilmSimLook(look.toFloatArray(), look.toIntArray())
         }
@@ -231,6 +234,8 @@ internal class CaptureSettingsSync(
      * polling it for a few seconds, and gives up once Video is left.
      */
     private fun prewarmVideoEncoder(resolution: VideoResolutionMode) {
+        // Rawr 17U fork: RAW video uses no encoder (Settings > Video > Codec: RAW).
+        if (com.rawr.camera.video.VideoCodecSettings.codec == com.rawr.camera.video.VideoCodecSettings.Codec.Raw) return
         // Rawr 17U fork: the native side prepares an APV encoder instead when APV is chosen (Settings > Video > Codec).
         com.rawr.camera.video.NativeAvEngine().nativeSetCodec(
             com.rawr.camera.video.VideoCodecSettings.apv(), com.rawr.camera.video.VideoCodecSettings.apvBppHundredths()

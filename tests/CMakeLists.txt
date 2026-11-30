@@ -283,6 +283,8 @@ rawr_test(full_res_recipe_test
   "${APP}/geometry/LensDistortion.cpp")
 rawr_test(gles_bridge_policy_test
   "${RAWR_ROOT}/tests/native/gles_bridge_policy_test.cpp")
+rawr_test(raw16_cpu_compat_policy_test
+  "${RAWR_ROOT}/tests/native/raw16_cpu_compat_policy_test.cpp")
 rawr_test(sensor_mode_fps_policy_test
   "${RAWR_ROOT}/tests/native/sensor_mode_fps_policy_test.cpp")
 rawr_test(edge_crop_test

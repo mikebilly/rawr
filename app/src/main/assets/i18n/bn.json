@@ -1877,5 +1877,9 @@
  "Capture-screen label, up to 12 characters (e.g. 35, UW, 3x)": "Capture-screen label, up to 12 characters (e.g. 35, UW, 3x)",
  "Also a JPEG or DNG taken with Rawr": "Rawr দিয়ে তোলা JPEG বা DNG-ও",
  "FROM PHOTO": "ছবি থেকে",
- "Shutter Sound": "শাটারের শব্দ"
+ "Shutter Sound": "শাটারের শব্দ",
+ "Viewfinder Resolution (Photo)": "ভিউফাইন্ডার রেজোলিউশন (ছবি)",
+ "Viewfinder Resolution (Video)": "ভিউফাইন্ডার রেজোলিউশন (ভিডিও)",
+ "Lower resolution reduces GPU load and heat. Photos are not affected.": "কম রেজোলিউশন GPU-এর চাপ ও তাপ কমায়। ছবিতে কোনো প্রভাব পড়ে না।",
+ "In Video mode. Fast leaves the GPU to the recording (RAW at 60 fps). Video files are not affected.": "ভিডিও মোডে। Fast রেকর্ডিংয়ের জন্য GPU ছেড়ে দেয় (60 fps-এ RAW)। ভিডিও ফাইলে কোনো প্রভাব পড়ে না।"
 }

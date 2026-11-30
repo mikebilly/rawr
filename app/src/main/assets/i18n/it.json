@@ -1494,5 +1494,9 @@
  "✓ Video": "✓ Video",
  "Also a JPEG or DNG taken with Rawr": "Anche un JPEG o DNG scattato con Rawr",
  "FROM PHOTO": "DA FOTO",
- "Shutter Sound": "Suono dell'otturatore"
+ "Shutter Sound": "Suono dell'otturatore",
+ "Viewfinder Resolution (Photo)": "Risoluzione del mirino (Foto)",
+ "Viewfinder Resolution (Video)": "Risoluzione del mirino (Video)",
+ "Lower resolution reduces GPU load and heat. Photos are not affected.": "Una risoluzione più bassa riduce il carico della GPU e il calore. Le foto non cambiano.",
+ "In Video mode. Fast leaves the GPU to the recording (RAW at 60 fps). Video files are not affected.": "In modalità Video. Fast lascia la GPU alla registrazione (RAW a 60 fps). I file video non cambiano."
 }

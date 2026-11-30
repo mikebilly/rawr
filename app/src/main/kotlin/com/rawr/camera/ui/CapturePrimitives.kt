@@ -9,6 +9,7 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.rememberUpdatedState
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
@@ -122,8 +123,18 @@ internal fun CompactTopBarPalette(
     }
 }
 
+/**
+ * Rawr 17U fork: the physical landscape side (DeviceOrientationEffect's display rotation, set by CaptureRoute). Turned
+ * to the right (270) the controls' text turns the other way: always +90 left it upside down (report by @kavascript).
+ */
+internal object DeviceLandscapeSide {
+    var rotationDegrees by androidx.compose.runtime.mutableIntStateOf(0)
+    val turnDegrees: Float get() = if (rotationDegrees == 270) -90f else 90f
+}
+
+// The turn is read in the layer block: a change of side redraws the layer only.
 internal fun Modifier.uprightInLandscape(orientation: Orientation): Modifier =
-    if (orientation == Orientation.Landscape) graphicsLayer(rotationZ = 90f) else this
+    if (orientation == Orientation.Landscape) graphicsLayer { rotationZ = DeviceLandscapeSide.turnDegrees } else this
 
 /**
  * As uprightInLandscape, but the turned size is what the parent reserves. graphicsLayer alone only
@@ -144,7 +155,7 @@ internal fun Modifier.uprightPanelInLandscape(orientation: Orientation): Modifie
                 y = (placeable.width - placeable.height) / 2
             )
         }
-    }.graphicsLayer(rotationZ = 90f)
+    }.graphicsLayer { rotationZ = DeviceLandscapeSide.turnDegrees }
 
 @Composable
 internal fun CaptureTopPanel(

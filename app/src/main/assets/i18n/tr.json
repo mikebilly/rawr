@@ -1877,5 +1877,9 @@
  "½ × FPS": "½ × FPS",
  "Also a JPEG or DNG taken with Rawr": "Rawr ile çekilmiş bir JPEG veya DNG de olur",
  "FROM PHOTO": "FOTOĞRAFTAN",
- "Shutter Sound": "Deklanşör sesi"
+ "Shutter Sound": "Deklanşör sesi",
+ "Viewfinder Resolution (Photo)": "Vizör Çözünürlüğü (Fotoğraf)",
+ "Viewfinder Resolution (Video)": "Vizör Çözünürlüğü (Video)",
+ "Lower resolution reduces GPU load and heat. Photos are not affected.": "Düşük çözünürlük GPU yükünü ve ısınmayı azaltır. Fotoğraflar etkilenmez.",
+ "In Video mode. Fast leaves the GPU to the recording (RAW at 60 fps). Video files are not affected.": "Video modunda. Fast, GPU'yu kayda bırakır (60 fps RAW). Video dosyaları etkilenmez."
 }

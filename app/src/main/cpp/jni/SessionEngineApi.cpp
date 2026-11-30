@@ -187,6 +187,18 @@ void setAePriorityDisabled(EngineHandle h, bool disabled) noexcept {
     if (h) engine(h)->cameraControls().setAePriorityDisabled(disabled);
 }
 bool setRecordingFps(EngineHandle h, int fps) noexcept { return h && engine(h)->cameraControls().setRecordingFps(fps); }
+void setRawVideoMonitor(EngineHandle h, ANativeWindow* window) noexcept {
+    if (!h) {
+        if (window) ANativeWindow_release(window);
+        return;
+    }
+    // Present while video mode has the RAW codec: the viewfinder frames what RAW records.
+    engine(h)->setVideoRawFrame(window != nullptr);
+    engine(h)->cameraControls().setRawVideoMonitor(window);
+}
+bool setRawVideoMonitorActive(EngineHandle h, bool on) noexcept {
+    return h && engine(h)->cameraControls().setRawVideoMonitorActive(on);
+}
 void setPreviewForeground(EngineHandle h, bool foreground) noexcept {
     if (h) engine(h)->cameraControls().setForeground(foreground);
 }

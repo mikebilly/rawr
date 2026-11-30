@@ -12,6 +12,7 @@
 #ifdef __ANDROID__
 #include "imaging/LoficGrab.h"
 #include "imaging/RawPixelSource.h"
+#include "video/RawVideoWriter.h"
 #endif
 
 namespace rawrcam::imaging {
@@ -173,6 +174,17 @@ void RawFrameIngress::drainLocked(AImageReader* reader) {
         // The LOFIC lens's rows (module check, LoficModule.watch), every 90th frame: the Long is unpacked on the GPU,
         // so the CPU upload that counted them no longer sees it.
         else if (LoficGrab::instance().active() && (loficRowsCounter_++ % 90u) == 0u) offerLoficLong(image, ahb, fenceFd, -1);
+        // Rawr 17U fork: RAW video copies every frame here, in sensor order, before the viewfinder takes it.
+        if (video::RawVideoWriter::instance().active())
+            video::RawVideoWriter::instance().offerFrame(image, ahb, fenceFd, timestamp);
+        // Rawr 17U fork: RAW video above 30 fps - the viewfinder takes every other frame (debug.rawr.rawvideo.vfskip) (half its GPU and memory work;
+        // the camera missed frames while both took 60 fps), the recorder every frame.
+        if (video::RawVideoWriter::instance().active() && video::RawVideoWriter::instance().viewfinderEvery() > 1 &&
+            (rawVideoViewfinderSkip_++ % video::RawVideoWriter::instance().viewfinderEvery()) != 0u) {
+            if (fenceFd >= 0) close(fenceFd);
+            AImage_delete(image);
+            continue;
+        }
 #endif
         if (frameCallback_) {
             frameCallback_(AcquiredRawFrame{image, ahb, fenceFd, static_cast<uint64_t>(timestamp), generation_});

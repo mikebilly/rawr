@@ -83,6 +83,9 @@ struct CameraControlCapabilities {
     // Same above 30 fps (image.cropEdgesHighFps, max with cropEdges): Open Gate at 60 fps.
     int32_t keptWidthHighFps = 0;
     int32_t keptHeightHighFps = 0;
+    // Rawr 17U fork: the row past the last image row (the HAL pads the bottom; above 30 fps more), for RAW video.
+    int32_t keptRowsEnd = 0;
+    int32_t keptRowsEndHighFps = 0;
     // Active camera profile and its UI lenses as (lensId, label).
     std::string cameraProfileId;
     std::vector<std::pair<std::string, std::string>> profileLenses;
@@ -319,6 +322,10 @@ struct CameraControlState {
     // viewfinder holds the lens at the pre-still distance (diopters) for a few frames: a remosaic still
     // switches the sensor mode and the HAL resets the lens, so continuous AF hunted from infinity.
     std::optional<float> viewfinderFocusHold;
+    // X14U (Nov 29): AF-L held by distance (diopters). On the combined camera 0 (1x DCG / other apertures, 0.5x) the
+    // Xiaomi driver lets go of AF_MODE_AUTO after ~3-4 s and refocuses; once the lock has focused, the lens is held
+    // with AF off at the distance it reported. Cleared by a new tap or a focus mode change (invalidateFocus).
+    std::optional<float> afLockHoldDiopters;
     // Camera2 CONTROL_POST_RAW_SENSITIVITY_BOOST result (100 == 1x).
     // Copied per repeating CaptureResult alongside appliedSensitivity so the
     // monitor can show the boost multiplier; null before the first result.

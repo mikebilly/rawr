@@ -168,6 +168,11 @@ struct NativeCameraController::Impl final : CameraEventSink {
     // error with no onClosed) and the caller force-retires instead of
     // blocking cameraWorker forever.
     static constexpr std::chrono::milliseconds kStopRetireTimeout{4000};
+    std::chrono::milliseconds stopRetireTimeout() const {
+        const std::string prop = systemProperty("debug.rawr.stop_close_ms");
+        const int ms = prop.empty() ? 1200 : std::atoi(prop.c_str());
+        return std::chrono::milliseconds(std::clamp(ms, 200, 4000));
+    }
     static constexpr std::chrono::milliseconds kFailedDeviceCloseWait{100};
     bool active = false;
     bool starting = false;
@@ -263,7 +268,11 @@ struct NativeCameraController::Impl final : CameraEventSink {
         // indefinite wait wedged cameraWorker forever -> all later starts
         // queued behind it never ran -> black viewfinder with live UI until
         // process restart. Force retirement so the next start recovers.
-        if (!retireSessionLocked(lock, kStopRetireTimeout, "CAMERA_STOP")) {
+        // Rawr 17U fork: the 17U often never reports the session closed on stop (leaving the app): every such stop
+        // waited the whole 4 s, and coming straight back (gallery, home) showed a black viewfinder until then (Nov 29:
+        // CAMERA_STOP_CLOSE_TIMEOUT on most pauses). The device close below ends the session anyway: wait 1.2 s.
+        // debug.rawr.stop_close_ms (200-4000) to tune.
+        if (!retireSessionLocked(lock, stopRetireTimeout(), "CAMERA_STOP")) {
             forceRetireSessionLocked(lock, "CAMERA_STOP");
         }
         teardownCameraResourcesLocked(lock);
@@ -1462,6 +1471,15 @@ struct NativeCameraController::Impl final : CameraEventSink {
             const int64_t candidate = sensorBootMs - suspendSkewMs;
             if (candidate > 0 && candidate <= now) frameStartMs = candidate;
         }
+        // Rawr 17U fork: the 17U calls back at the end of a 30 s frame with a timestamp ~4 s before the callback (not
+        // the exposure start): the ring then added another exposure and counted ~25 s past the photo. A callback a
+        // whole exposure (or more) after the submit means the frame is over: it cannot have started later than
+        // one exposure before now. The burst's first frame only (later ones start an exposure or more after it).
+        if (const int64_t submitAtMs = longExposureSubmitMs.load(std::memory_order_relaxed);
+            submitAtMs > 0 && now - submitAtMs >= longExposureNs.load(std::memory_order_relaxed) / 1000000 &&
+            longExposureStartsLeft.load(std::memory_order_relaxed) >= longExposureCount.load(std::memory_order_relaxed))
+            frameStartMs = std::max(submitAtMs,
+                                    std::min(frameStartMs, now - longExposureNs.load(std::memory_order_relaxed) / 1000000));
         // Ring start stays at the press (first submit wins); only correct the
         // total to submit-to-true-end. The end is set on the last start of a
         // burst (see StartsLeft below).
@@ -1493,6 +1511,13 @@ struct NativeCameraController::Impl final : CameraEventSink {
         }
         if (framesLeft <= 1)
             longExposureEndMs.store(frameStartMs + frameMs + kReadoutMarginMs, std::memory_order_relaxed);
+        // Rawr 17U fork: the ring's timing per long frame (the 17U's 30 s shot finished while the ring still counted).
+        diag("CAMERA_LONG_EXPOSURE_STARTED tag=" + std::to_string(tag) + " callbackAfterSubmitMs=" +
+             std::to_string(submitMs > 0 ? now - submitMs : -1) + " startAfterSubmitMs=" +
+             std::to_string(submitMs > 0 ? frameStartMs - submitMs : -1) + " fromSensor=" +
+             std::string(frameStartMs != now ? "1" : "0") + " ringTotalMs=" +
+             std::to_string(longExposureTotalMs.load(std::memory_order_relaxed)) + " framesLeft=" +
+             std::to_string(framesLeft));
     }
     void cameraCaptureFailed(uint64_t callbackGeneration, int64_t frameNumber) override {
         // Set once at construction; the receiver checks the generation.
@@ -2282,6 +2307,35 @@ struct NativeCameraController::Impl final : CameraEventSink {
              " shutterNs=" + std::to_string(control.requestedExposureTimeNs));
         submitRepeatingLocked();
     }
+    // Rawr 17U fork: RAW video's monitor surface (CameraDeviceSession::setMonitorWindow). A new window (or none) needs
+    // a new session; the old window is released once the session no longer uses it. Takes ownership of [window].
+    void setRawVideoMonitorValue(ANativeWindow* window) {
+        std::unique_lock<std::mutex> lock(mutex);
+        ANativeWindow* old = deviceSession.monitorWindow();
+        if (window == old) {
+            if (window) ANativeWindow_release(window);
+            return;
+        }
+        deviceSession.setMonitorWindow(window);
+        diag(std::string("CAMERA_RAW_VIDEO_MONITOR window=") + (window ? "set" : "none") + " restart=" +
+             (active && !starting ? "1" : "0"));
+        if (active && !starting) {
+            active = false;
+            if (!retireSessionLocked(lock, kStopRetireTimeout, "CAMERA_RAW_VIDEO_MONITOR_RESTART"))
+                forceRetireSessionLocked(lock, "CAMERA_RAW_VIDEO_MONITOR_RESTART");
+            teardownCameraResourcesLocked(lock);
+            active = true;
+            startLocked(lock);
+        }
+        if (old) ANativeWindow_release(old);
+    }
+    bool setRawVideoMonitorActiveValue(bool on) {
+        std::lock_guard<std::mutex> lock(mutex);
+        if (!deviceSession.setMonitorTargeted(on, [this](const std::string& line) { diag(line); })) return false;
+        (void)submitRepeatingLocked();
+        return true;
+    }
+
     bool setRecordingFpsValue(int fps) {
         std::lock_guard<std::mutex> lock(mutex);
         if (fps == 0) {
@@ -2571,6 +2625,40 @@ struct NativeCameraController::Impl final : CameraEventSink {
             diag("CAMERA_CONTROL_REQUEST tapAfCleared reason=explicit_clear");
             submitRepeatingLocked();
         }
+        holdLockedFocusLocked();
+    }
+    // X14U (Nov 29): AF-L, once its scan has ended (focused or not), holds the lens at the distance it reported, with
+    // AF off: on camera 0 routes the driver refocused an AUTO lock after ~3-4 s. Only where the distance readout is
+    // calibrated (otherwise the lens would move); elsewhere AF-L stays the plain AUTO lock.
+    void holdFocusHere() {
+        std::lock_guard<std::mutex> lock(mutex);
+        if (fullSizeSequence.busy() || retainFullSizeFocus) {
+            pendingFocus = [this] { holdFocusHere(); };
+            return;
+        }
+        auto& c = control;
+        if (c.focusMode != FocusControlMode::LockedAuto) return;
+        // Without a calibrated readout: the plain AUTO lock with no trigger (the lens stays unless the driver moves it).
+        if (!c.capabilities.manualFocusSupported || !c.capabilities.focusDistanceReadoutTrustworthy ||
+            !c.appliedFocusDistance || !std::isfinite(*c.appliedFocusDistance)) return;
+        c.afLockHoldDiopters = *c.appliedFocusDistance;
+        c.afState = ACAMERA_CONTROL_AF_STATE_FOCUSED_LOCKED;
+        diag("CAMERA_CONTROL_REQUEST afLockHold diopters=" + std::to_string(*c.afLockHoldDiopters) + " inPlace=1");
+        if (deviceSession.request() && deviceSession.session()) submitRepeatingLocked();
+    }
+    void holdLockedFocusLocked() {
+        auto& c = control;
+        if (c.focusMode != FocusControlMode::LockedAuto || c.afLockHoldDiopters) return;
+        if (!c.capabilities.manualFocusSupported || !c.capabilities.focusDistanceReadoutTrustworthy) return;
+        if (c.focusObservedEpoch != c.focusEpoch || c.focusTriggerTimestampNs == 0 ||
+            c.focusTimestampNs <= c.focusTriggerTimestampNs) return;
+        if (!c.afState || (*c.afState != ACAMERA_CONTROL_AF_STATE_FOCUSED_LOCKED &&
+                           *c.afState != ACAMERA_CONTROL_AF_STATE_NOT_FOCUSED_LOCKED)) return;
+        if (!c.appliedFocusDistance || !std::isfinite(*c.appliedFocusDistance)) return;
+        if (!deviceSession.request() || !deviceSession.session()) return;
+        c.afLockHoldDiopters = *c.appliedFocusDistance;
+        diag("CAMERA_CONTROL_REQUEST afLockHold diopters=" + std::to_string(*c.afLockHoldDiopters));
+        submitRepeatingLocked();
     }
     void focusAt(float nx, float ny, uint64_t requestId) {
         std::lock_guard<std::mutex> lock(mutex);
@@ -2778,6 +2866,8 @@ void NativeCameraController::setAePriorityDisabled(bool disabled) { impl_->setAe
 void NativeCameraController::setVideoMode(bool video, int fps) { impl_->setVideoModeValue(video, fps); }
 void NativeCameraController::setShutterAngleDegrees(double degrees) { impl_->setShutterAngle(degrees); }
 void NativeCameraController::tickControls(int64_t nowMs) { impl_->tickControls(nowMs); }
+void NativeCameraController::setRawVideoMonitor(ANativeWindow* window) { impl_->setRawVideoMonitorValue(window); }
+bool NativeCameraController::setRawVideoMonitorActive(bool on) { return impl_->setRawVideoMonitorActiveValue(on); }
 bool NativeCameraController::setRecordingFps(int fps) {
     // Camera route/DCG setup can expose control capabilities before the first
     // repeating request is accepted. Retry a bounded number of times without
@@ -2791,6 +2881,7 @@ bool NativeCameraController::setRecordingFps(int fps) {
 void NativeCameraController::setSpotMeteringTargetSensorNormalized(bool active, float x, float y) {
     impl_->setSpotMeteringTarget(x, y, active);
 }
+void NativeCameraController::holdFocusHere() { impl_->holdFocusHere(); }
 bool NativeCameraController::setFocusMode(FocusControlMode mode, uint64_t requestId) {
     return impl_->setFocusModeValue(mode, requestId);
 }

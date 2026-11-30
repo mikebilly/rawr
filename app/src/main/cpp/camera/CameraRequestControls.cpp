@@ -265,7 +265,10 @@ CameraControlApplyResult applyCameraControlState(CameraRequest* request, const C
     const bool focusHold = state.viewfinderFocusHold && std::isfinite(*state.viewfinderFocusHold) &&
                            state.focusMode == FocusControlMode::Continuous && !state.tapAfActive &&
                            state.capabilities.manualFocusSupported;
-    if (state.focusMode == FocusControlMode::Manual || focusHold) {
+    // AF-L that has focused: held by its distance (the driver may drop an AUTO lock on some routes).
+    const bool lockHold = state.focusMode == FocusControlMode::LockedAuto && state.afLockHoldDiopters &&
+                          std::isfinite(*state.afLockHoldDiopters) && state.capabilities.manualFocusSupported;
+    if (state.focusMode == FocusControlMode::Manual || focusHold || lockHold) {
         af = ACAMERA_CONTROL_AF_MODE_OFF;
     } else if (state.focusMode == FocusControlMode::LockedAuto || state.tapAfActive) {
         af = ACAMERA_CONTROL_AF_MODE_AUTO;
@@ -296,6 +299,10 @@ CameraControlApplyResult applyCameraControlState(CameraRequest* request, const C
 
     if (focusHold) {
         const float diopters = *state.viewfinderFocusHold;
+        const auto status = request->setFloat(ACAMERA_LENS_FOCUS_DISTANCE, 1, &diopters);
+        if (status != kRequestOk) result.focusStatus = status;
+    } else if (lockHold) {
+        const float diopters = *state.afLockHoldDiopters;
         const auto status = request->setFloat(ACAMERA_LENS_FOCUS_DISTANCE, 1, &diopters);
         if (status != kRequestOk) result.focusStatus = status;
     } else if ((state.focusMode == FocusControlMode::Manual) && state.capabilities.manualFocusSupported) {

@@ -135,6 +135,13 @@ void CameraControlSurface::setVideoMode(bool video, int fps) {
 bool CameraControlSurface::setRecordingFps(int fps) {
     return cameraController_ && cameraController_->setRecordingFps(fps);
 }
+void CameraControlSurface::setRawVideoMonitor(ANativeWindow* window) {
+    if (cameraController_) cameraController_->setRawVideoMonitor(window);
+    else if (window) ANativeWindow_release(window);
+}
+bool CameraControlSurface::setRawVideoMonitorActive(bool on) {
+    return cameraController_ && cameraController_->setRawVideoMonitorActive(on);
+}
 void CameraControlSurface::setShutterAngleDegrees(double degrees) {
     if (cameraController_) cameraController_->setShutterAngleDegrees(degrees);
 }

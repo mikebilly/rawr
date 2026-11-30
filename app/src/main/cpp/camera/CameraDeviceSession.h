@@ -147,6 +147,13 @@ class CameraDeviceSession final {
     // the running repeating request (resubmit to send it). False when the lens has no such key.
     void setOpticalZoomCode(std::optional<double> code) { opticalZoomCode_ = code; }
     bool applyOpticalZoomCode(const Diagnostic& diag);
+    // Rawr 17U fork: RAW video's monitor - a display surface (the app's SurfaceView) the camera's ISP fills while a RAW
+    // recording runs, so the viewfinder needs no RAW development then. Configured with the next session (not owned);
+    // targeted only while recording (setMonitorTargeted, then resubmit). Not with LOFIC.
+    void setMonitorWindow(ANativeWindow* window) noexcept { monitorWindow_ = window; }
+    [[nodiscard]] ANativeWindow* monitorWindow() const noexcept { return monitorWindow_; }
+    [[nodiscard]] bool monitorConfigured() const noexcept { return monitorConfigured_; }
+    bool setMonitorTargeted(bool targeted, const Diagnostic& diag);
 
    private:
     // The lens's profile keys with the optical zoom position above applied.
@@ -190,6 +197,8 @@ class CameraDeviceSession final {
     std::vector<CameraKeySetting> stillKeys_;
     std::string stillKeysCameraId_;
     std::string stillGate_;  // the recipe's vendor gate: its preset adds per-still keys and result probes
+    ANativeWindow* monitorWindow_ = nullptr;  // Rawr 17U fork: RAW video monitor (see setMonitorWindow)
+    bool monitorConfigured_ = false, monitorTargeted_ = false;
     AImageReader* companionReader_ = nullptr;
     ANativeWindow* companionWindow_ = nullptr;  // set once the companion is part of the session
     bool companionTargeted_ = false;

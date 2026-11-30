@@ -1,5 +1,6 @@
 #pragma once
 #include <android/asset_manager.h>
+#include <android/native_window.h>
 #include <jni.h>
 #include <spektrafilm/SpektraFilm.h>
 
@@ -71,6 +72,9 @@ void setExpectedMergeFrames(EngineHandle handle, uint32_t frames) noexcept;
 void setAutoMinFps(EngineHandle handle, int fps) noexcept;
 void setAePriorityDisabled(EngineHandle handle, bool disabled) noexcept;
 bool setRecordingFps(EngineHandle handle, int fps) noexcept;
+// Rawr 17U fork: RAW video's monitor surface (ownership passes on) and its targeting.
+void setRawVideoMonitor(EngineHandle handle, ANativeWindow* window) noexcept;
+bool setRawVideoMonitorActive(EngineHandle handle, bool on) noexcept;
 void setPreviewForeground(EngineHandle handle, bool foreground) noexcept;
 void setUiPresentationActive(EngineHandle handle, bool active) noexcept;
 void setInitialConfigReady(EngineHandle handle) noexcept;

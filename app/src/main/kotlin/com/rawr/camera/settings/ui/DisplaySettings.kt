@@ -74,6 +74,10 @@ internal fun DisplayControlsSettings(state: SettingsUiState, dispatch: SettingsD
             SettingDivider()
             ViewfinderResolutionRow(state.values.viewfinderDivisor) { dispatch.invoke(SetViewfinderDivisor(it)) }
             SettingDivider()
+            ViewfinderResolutionRow(state.values.videoViewfinderDivisor, video = true) {
+                dispatch.invoke(SetVideoViewfinderDivisor(it))
+            }
+            SettingDivider()
             LensBarGroupingRow(state.values.lensBarGrouping) { dispatch.invoke(SetLensBarGrouping(it)) }
             SettingDivider()
             LensBarSizeRow(state.values.lensBarSize) { dispatch.invoke(SetLensBarSize(it)) }
@@ -375,17 +379,19 @@ private fun LensBarSizeRow(value: LensBarSize, onSelect: (LensBarSize) -> Unit) 
 }
 
 @Composable
-private fun ViewfinderResolutionRow(divisor: Int, onSelect: (Int) -> Unit) {
+private fun ViewfinderResolutionRow(divisor: Int, video: Boolean = false, onSelect: (Int) -> Unit) {
     val expanded = remember { mutableStateOf(false) }
     // Divisor of the preview size the viewfinder look renders at. Film sim
     // never renders above High, so Full and High look the same there.
     val labels = mapOf(1 to "Full", 2 to "High", 3 to "Balanced", 4 to "Fast")
     Box {
         SettingsRow(
-            "Viewfinder Resolution",
+            if (video) "Viewfinder Resolution (Video)" else "Viewfinder Resolution (Photo)",
             labels.getValue(divisor.coerceIn(1, 4)),
-            supportingText = "Lower resolution reduces GPU load and heat. Photos and video are not affected.",
-            testTag = SettingsTestTags.row("DisplayControls", "viewfinder_resolution"),
+            supportingText = if (video)
+                "In Video mode. Fast leaves the GPU to the recording (RAW at 60 fps). Video files are not affected."
+            else "Lower resolution reduces GPU load and heat. Photos are not affected.",
+            testTag = SettingsTestTags.row("DisplayControls", if (video) "video_viewfinder_resolution" else "viewfinder_resolution"),
             onClick = { expanded.value = true }
         )
         DropdownMenu(expanded = expanded.value, onDismissRequest = { expanded.value = false }) {

@@ -67,7 +67,9 @@ internal fun PhysicalCaptureLayout(
     val compactControls = isVideo || state.captureLayout == CaptureControlLayout.Compact
     // 16:9 viewfinders run past the photo frame and behind the shutter
     // cluster; Open Gate is exactly the photo box, so nothing bleeds.
-    val videoBleed = isVideo && state.videoResolution != VideoResolutionMode.OPEN_GATE
+    // Rawr 17U fork: RAW video always records Open Gate (the viewfinder frames that, whatever the resolution chosen).
+    val rawCodec = com.rawr.camera.video.VideoCodecSettings.codec == com.rawr.camera.video.VideoCodecSettings.Codec.Raw
+    val videoBleed = isVideo && !rawCodec && state.videoResolution != VideoResolutionMode.OPEN_GATE
     // Photo 3:2 and 16:9 frames are taller than the 3:4 box held upright: they take the full width and bleed
     // behind the shutter cluster like 16:9 video, instead of a narrow box inside the photo frame. 1:1 and 5:4
     // fit the photo box; 2.39 and XPan would run past the screen and stay inside it.
@@ -284,9 +286,11 @@ private fun StabilizerEffect(isVideo: Boolean) {
         onPauseOrDispose { resumed = false }
     }
     val sensor = androidx.compose.runtime.remember { com.rawr.camera.video.StabilizerSensor(context) }
-    androidx.compose.runtime.LaunchedEffect(resumed, isVideo, mode, levelHorizon) {
+    // RAW video records sensor frames with no warp: the stabiliser stays off so OIS keeps the user's setting.
+    val rawCodec = com.rawr.camera.video.VideoCodecSettings.codec == com.rawr.camera.video.VideoCodecSettings.Codec.Raw
+    androidx.compose.runtime.LaunchedEffect(resumed, isVideo, mode, levelHorizon, rawCodec) {
         sensor.configure(
-            resumed && isVideo && mode > 0,
+            resumed && isVideo && mode > 0 && !rawCodec,
             com.rawr.camera.video.StabilizerSensor.smoothingSeconds(mode),
             levelHorizon,
             com.rawr.camera.video.StabilizerSensor.zoomFactor(mode)

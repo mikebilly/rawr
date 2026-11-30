@@ -20,8 +20,9 @@ Lens setup: capture stream on, RAW_SENSOR at the full size, stream use case 0x80
 both keys with scope Still only. With them in Session/Request scope the binned viewfinder
 comes out with a ~450 DN pedestal (pink).
 
-The use case and keys for the main and tele were taken from an existing Unspektrawesome
-lens profile; the UW values were found by testing.
+The main's stream use case (0x80103), vendor keys, 640x480 YUV and reader usage come from an
+existing Unspektrawesome lens profile (Main 23mm 50MP 30 FPS); the tele's keys too. The same use
+case on the tele and the UW values were found by testing.
 
 ## What the HAL needs
 

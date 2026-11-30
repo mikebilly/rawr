@@ -79,6 +79,8 @@
             </intent-filter>
         </activity-alias>
         <service android:name=".renderer.library.DngConvertService" android:exported="false" android:foregroundServiceType="dataSync|mediaProcessing" />
+        <!-- Rawr 17U fork: RAW video to CinemaDNG. -->
+        <service android:name=".video.RawVideoConvertService" android:exported="false" android:foregroundServiceType="dataSync|mediaProcessing" />
         <service android:name=".renderer.RendererService" android:exported="false" android:foregroundServiceType="dataSync|mediaProcessing" />
         <service
             android:name=".storage.StillProcessingService"

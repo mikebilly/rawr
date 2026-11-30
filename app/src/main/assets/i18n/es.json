@@ -1494,5 +1494,9 @@
  "Without a tap, requests keep the camera's own focus and exposure regions instead of an empty one, which crashes this camera's focus code": "Sin toque, las peticiones mantienen las regiones de enfoque y exposición de la propia cámara en lugar de una vacía, que bloquea el código de enfoque de esta cámara",
  "Also a JPEG or DNG taken with Rawr": "También un JPEG o DNG hecho con Rawr",
  "FROM PHOTO": "DE FOTO",
- "Shutter Sound": "Sonido del obturador"
+ "Shutter Sound": "Sonido del obturador",
+ "Viewfinder Resolution (Photo)": "Resolución del visor (Foto)",
+ "Viewfinder Resolution (Video)": "Resolución del visor (Vídeo)",
+ "Lower resolution reduces GPU load and heat. Photos are not affected.": "Una resolución menor reduce la carga de la GPU y el calor. Las fotos no se ven afectadas.",
+ "In Video mode. Fast leaves the GPU to the recording (RAW at 60 fps). Video files are not affected.": "En modo Vídeo. Fast deja la GPU a la grabación (RAW a 60 fps). Los archivos de vídeo no se ven afectados."
 }

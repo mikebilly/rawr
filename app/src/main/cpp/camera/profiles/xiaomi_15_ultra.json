@@ -197,6 +197,54 @@
       }
     },
     {
+      "id": "23mm DCG4",
+      "camera": {
+        "id": "2",
+        "physical": ""
+      },
+      "streams": {
+        "raw": {
+          "format": "RAW16",
+          "width": 4096,
+          "height": 3072
+        }
+      },
+      "session": {
+        "opMode": 37379
+      },
+      "vendorKeys": [
+        {
+          "tag": "org.codeaurora.qcamera3.sensor_meta_data.current_mode",
+          "type": "int32",
+          "scope": "request",
+          "values": [
+            24
+          ],
+          "enabled": true
+        }
+      ],
+      "image": {
+        "levels": {
+          "static": true,
+          "black": [
+            1023,
+            1023,
+            1023,
+            1023
+          ],
+          "white": 16383
+        },
+        "exposure": {
+          "extended": false,
+          "isoMax": 0,
+          "shutterMaxNs": 0
+        },
+        "cropEdges": {
+          "bottom": 512
+        }
+      }
+    },
+    {
       "id": "46mm ISZ",
       "camera": {
         "id": "2",
