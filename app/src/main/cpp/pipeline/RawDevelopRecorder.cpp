@@ -133,7 +133,7 @@ constexpr float kLoupePhotoLongEdge = 4096.0f;
 // look ahead for). `full` is the record window in RAW pixels. Render thread only. False: show it unstabilised.
 bool idleStabilizerWarp(uint32_t rawWidth, uint32_t rawHeight, const rawrcam::video::VideoKeptArea& keptArea,
                         const rawrcam::video::VideoSourceRect& full, uint32_t outWidth, uint32_t outHeight,
-                        rawrcam::geometry::PresentStabilizerWarp& out) {
+                        rawrcam::geometry::PresentStabilizerWarp& out, bool ownsEngine) {
     using namespace rawrcam::geometry;
     struct State {
         float lambda = 1.0f, roomX = 0.0f, roomY = 0.0f, roomRoll = 0.0f;
@@ -222,7 +222,7 @@ bool idleStabilizerWarp(uint32_t rawWidth, uint32_t rawHeight, const rawrcam::vi
     st.roomY = (st.roomY <= 0.0f || roomY < st.roomY) ? roomY : st.roomY + (roomY - st.roomY) * envRecover;
     st.roomRoll = (st.roomRoll <= 0.0f || roomRoll < st.roomRoll) ? roomRoll
                                                                   : st.roomRoll + (roomRoll - st.roomRoll) * envRecover;
-    engine.setRoom(st.roomX, st.roomY, st.roomRoll);
+    if (ownsEngine) engine.setRoom(st.roomX, st.roomY, st.roomRoll);  // a recording sets its own
     if (!plan.active) return false;
 
     out = {};
@@ -248,9 +248,11 @@ bool idleStabilizerWarp(uint32_t rawWidth, uint32_t rawHeight, const rawrcam::vi
                     0.0f, 0.0f, 1.0f};
     }
     // The lens OIS goes off now, before the press, not 0.3 s into the clip (NativeStabilizer.applied).
-    timespec now{};
-    clock_gettime(CLOCK_MONOTONIC, &now);
-    stabilizerAppliedNs().store(int64_t(now.tv_sec) * 1'000'000'000 + now.tv_nsec, std::memory_order_relaxed);
+    if (ownsEngine) {
+        timespec now{};
+        clock_gettime(CLOCK_MONOTONIC, &now);
+        stabilizerAppliedNs().store(int64_t(now.tv_sec) * 1'000'000'000 + now.tv_nsec, std::memory_order_relaxed);
+    }
     return true;
 }
 
@@ -979,7 +981,7 @@ RawDevelopRecordResult RawDevelopRecorder::record(const RawDevelopRecordInput& i
     if (in.idleVideoStabilize && recordWindow.width != 0 && !presented.lensWarp &&
         presented.lensMirror == 0u && !(rawrcam::camera::currentDigitalZoom() > 1.0f)) {
         (void)idleStabilizerWarp(in.rawWidth, in.rawHeight, recordKept, recordWindow, in.videoCropOutWidth,
-                                 in.videoCropOutHeight, stab);
+                                 in.videoCropOutHeight, stab, in.stabilizeOwnsEngine);
     }
     monitor_.present(presented, previewCrop.x, previewCrop.y, previewCrop.width, previewCrop.height);
     stab.active = false;

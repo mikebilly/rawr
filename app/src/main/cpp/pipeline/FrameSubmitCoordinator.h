@@ -301,6 +301,11 @@ class FrameSubmitCoordinator final {
     // not flash dark while they pass through.
     float previewPostGain(const rawrcam::metadata::FrameMetadataSnapshot& metadata);
     void submitSplitVideoAndMonitor(const SubmitParams& params, const AcquiredSubmit& acquired, bool& submitted);
+    // Rawr 17U fork: while a look-ahead recording renders a frame from 0.17 s ago, the viewfinder shows the live
+    // frame through the preview pass (stabilised in real time), as the stock camera does. Submitted last, it carries
+    // the slot fence. debug.rawr.live_monitor 0: the delayed recorded frame, as before.
+    void submitLiveMonitor(const SubmitParams& params, const AcquiredSubmit& acquired);
+    [[nodiscard]] static bool liveMonitorEnabled() noexcept;
     // Stabiliser look-ahead ring for the current recording, or nullptr when off (video/VideoLookahead.h).
     rawrcam::video::VideoLookahead* lookaheadForRecording();
     // Sets submitted=true once the queue submit succeeds; a later present
@@ -377,6 +382,8 @@ class FrameSubmitCoordinator final {
     // and then the delayed ones replayed the first 0.17 s and snapped by the warp difference at the switch.
     uint32_t lookaheadWarmupFrames_ = 0;
     bool lookaheadHoldMonitor_ = false;
+    bool liveMonitorPass_ = false;  // recordSubmitCommands is rendering the live viewfinder of a recording frame
+    bool liveMonitorFenceQueued_ = false;  // submitLiveMonitor queued the slot fence (its failure path must not)
     // VIDEO_START_DIAG (submit): the first 1.5 s of each recording.
     int64_t startDiagRecording_ = -1, startDiagBeginNs_ = 0, startDiagLastNs_ = 0, lookaheadBuildMs_ = -1;
     bool startDiagDone_ = true;

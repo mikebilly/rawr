@@ -985,6 +985,7 @@ void FrameSubmitCoordinator::submitSplitVideoAndMonitor(const SubmitParams& para
     bool lookaheadWarmup = false;
     bool lookaheadPushed = false;
     bool lookaheadDrainLastDue = false;  // this frame is the stop frame: the drain ends once it is queued
+    bool liveMonitor = false;            // the viewfinder shows the live frame (submitLiveMonitor)
     const rawrcam::video::VideoLookahead::Delayed* delayed = nullptr;
     uint64_t presentTimestampNs = static_cast<uint64_t>(encoderTimestampNs(metadata, params.timestampNs));
     try {
@@ -1070,7 +1071,8 @@ void FrameSubmitCoordinator::submitSplitVideoAndMonitor(const SubmitParams& para
                 if (drain == 2 && due->encoderTimestampNs == lookaheadDrainLastPts_) lookaheadDrainLastDue = true;
             }
             // push() returns nothing for the first frames() frames: hold the viewfinder while the next one is too.
-            lookaheadHoldMonitor_ = lookaheadWarmup && !lookaheadDrained_ && lookaheadWarmupFrames_ < ring->frames();
+            lookaheadHoldMonitor_ = !(liveMonitorEnabled() && directBuffer) && lookaheadWarmup && !lookaheadDrained_ &&
+                                    lookaheadWarmupFrames_ < ring->frames();
             if (!lookaheadDrained_ && drain == 0) {
                 const double interval = lookaheadIntervalNs_ > 0.0 ? lookaheadIntervalNs_ : 16666667.0;
                 lookaheadDrainBudgetNs_.store(int64_t(interval * double(ring->frames() + 2u)),
@@ -1138,7 +1140,11 @@ void FrameSubmitCoordinator::submitSplitVideoAndMonitor(const SubmitParams& para
         performanceTracker_.markFrameDone(current, slotIndex);
         vkCheck(vkEndCommandBuffer(current), "video end command");
         const VkSemaphore rendered = videoOutput_->rendered(slotIndex);
-        submitPart(current, lookaheadWarmup ? nullptr : &rendered, slot->fence);
+        // A live viewfinder pass follows (submitLiveMonitor): it carries the slot fence, which then also covers
+        // these parts (a fence covers everything submitted before it on the queue).
+        // Direct buffer reads only: with the bridge copy both passes would write and read the slot's copy image.
+        liveMonitor = lookaheadPushed && acquired.swapIndex.has_value() && directBuffer && liveMonitorEnabled();
+        submitPart(current, lookaheadWarmup ? nullptr : &rendered, liveMonitor ? VK_NULL_HANDLE : slot->fence);
     } catch (...) {
         // The ring copy is in the first part: if no part was queued it never ran.
         if (lookaheadPushed && partsSubmitted == 0 && lookahead_) lookahead_->rollback();
@@ -1195,6 +1201,32 @@ void FrameSubmitCoordinator::submitSplitVideoAndMonitor(const SubmitParams& para
         lifecyclePort_.postDiagnostic("VIDEO_PRESENT_FAIL result=" + std::to_string(videoPresent));
     }
 
+    if (liveMonitor) {
+        try {
+            submitLiveMonitor(params, acquired);
+        } catch (const std::exception& error) {
+            ++previewSkippedDuringVideo_;
+            lifecyclePort_.postDiagnostic(std::string("VIDEO_LIVE_MONITOR_FAIL ") + error.what());
+            // The slot fence was left for the live pass: retire it behind the video parts. The acquired swapchain
+            // image was never presented: the swapchain is rebuilt.
+            {
+                std::lock_guard<std::mutex> queueLock(queueSubmitMutex_);
+                VkSubmitInfo empty{};
+                empty.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
+                if (!liveMonitorFenceQueued_)
+                    (void)vkQueueSubmit(vulkanContext_.queue(), 1, &empty, slot->fence);
+            }
+            liveMonitorFenceQueued_ = false;
+            (void)vulkanContext_.waitIdle();
+            try {
+                lifecyclePort_.notifySwapchainOutOfDate();
+                frameSlots_.recreatePreviewSyncObjects(slotIndex);
+            } catch (const std::exception& recovery) {
+                lifecyclePort_.postDiagnostic(std::string("VIDEO_MONITOR_RECOVERY_FAIL ") + recovery.what());
+            }
+        }
+        return;
+    }
     if (!acquired.swapIndex) return;
     try {
         vkCheck(vkResetCommandBuffer(slot->command, 0), "video monitor reset command");
@@ -1261,6 +1293,87 @@ void FrameSubmitCoordinator::submitSplitVideoAndMonitor(const SubmitParams& para
     }
 }
 
+bool FrameSubmitCoordinator::liveMonitorEnabled() noexcept {
+    static const bool enabled = [] {
+        char value[PROP_VALUE_MAX] = {};
+        return !(__system_property_get("debug.rawr.live_monitor", value) > 0 && value[0] == '0');
+    }();
+    return enabled;
+}
+
+void FrameSubmitCoordinator::submitLiveMonitor(const SubmitParams& params, const AcquiredSubmit& acquired) {
+    auto* slot = acquired.slot;
+    const auto& metadata = *params.metadata;
+    liveMonitorFenceQueued_ = false;
+    // The preview pass of this (live) frame, as with no recording: no encoder image, its own command buffer.
+    AcquiredSubmit live = acquired;
+    live.videoIndex.reset();
+    liveMonitorPass_ = true;
+    RecordedSubmit recorded{};
+    try {
+        recorded = recordSubmitCommands(params, live);
+    } catch (...) {
+        liveMonitorPass_ = false;
+        throw;
+    }
+    liveMonitorPass_ = false;
+
+    // Waits for the swapchain image and (again) for the camera buffer: the video parts waited for it in their own
+    // batch, which does not order this one's reads.
+    std::array<VkSemaphore, 2> waits{};
+    std::array<VkPipelineStageFlags, 2> stages{};
+    uint32_t waitCount = 0;
+    waits[waitCount] = slot->imageAvailable;
+    stages[waitCount++] = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
+    if (params.acquireFenceFd >= 0) {
+        const int fd = dup(params.acquireFenceFd);
+        if (fd < 0) throw std::runtime_error("dup live monitor camera fence failed");
+        VkImportSemaphoreFdInfoKHR import{};
+        import.sType = VK_STRUCTURE_TYPE_IMPORT_SEMAPHORE_FD_INFO_KHR;
+        import.semaphore = slot->cameraAcquire;
+        import.flags = VK_SEMAPHORE_IMPORT_TEMPORARY_BIT;
+        import.handleType = VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_SYNC_FD_BIT;
+        import.fd = fd;
+        const VkResult result = vulkanContext_.importSemaphoreFd()(vulkanContext_.device(), &import);
+        if (result != VK_SUCCESS) {
+            close(fd);
+            vkCheck(result, "live monitor import camera fence");
+        }
+        waits[waitCount] = slot->cameraAcquire;
+        stages[waitCount++] = recorded.rawWaitStage;
+    }
+    VkSubmitInfo si{};
+    si.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
+    si.waitSemaphoreCount = waitCount;
+    si.pWaitSemaphores = waits.data();
+    si.pWaitDstStageMask = stages.data();
+    si.commandBufferCount = 1;
+    si.pCommandBuffers = &slot->command;
+    si.signalSemaphoreCount = 1;
+    si.pSignalSemaphores = &slot->renderFinished;
+    {
+        std::lock_guard<std::mutex> queueLock(queueSubmitMutex_);
+        // The slot fence: it retires the video parts too, and with them the camera buffer both passes read.
+        vkCheck(vkQueueSubmit(vulkanContext_.queue(), 1, &si, slot->fence), "live monitor queue submit");
+    }
+    liveMonitorFenceQueued_ = true;
+    VkResult present;
+    {
+        std::lock_guard<std::mutex> queueLock(queueSubmitMutex_);
+        present = swapchainRenderer_.present(vulkanContext_.queue(), slot->renderFinished, *acquired.swapIndex);
+    }
+    if ((present == VK_SUCCESS || present == VK_SUBOPTIMAL_KHR) && !metadata.hidePreview && metadata.cameraContext) {
+        swapchainRenderer_.noteLivePresentation(metadata.cameraContext->cameraContextGeneration, params.timestampNs);
+    }
+    if (present == VK_ERROR_OUT_OF_DATE_KHR) {
+        ++previewSkippedDuringVideo_;
+        lifecyclePort_.notifySwapchainOutOfDate();
+    } else if (present != VK_SUCCESS && present != VK_SUBOPTIMAL_KHR) {
+        vkCheck(present, "live monitor present");
+    }
+    liveMonitorFenceQueued_ = false;
+}
+
 FrameSubmitCoordinator::RecordedSubmit FrameSubmitCoordinator::recordSubmitCommands(const SubmitParams& params,
                                                                                     const AcquiredSubmit& acquired) {
     auto& trace = rawrcam::diagnostics::RuntimeTraceRecorder::instance();
@@ -1325,7 +1438,8 @@ FrameSubmitCoordinator::RecordedSubmit FrameSubmitCoordinator::recordSubmitComma
                                                          true,
                                                          {}};
     recordInput.meterScale = lofic.headroom;
-    recordInput.multiframeEnabled = capturePort_.multiframeEnabled();
+    // The live viewfinder of a recording frame: the recording's own pass meters and owns the multiframe ring.
+    recordInput.multiframeEnabled = !liveMonitorPass_ && capturePort_.multiframeEnabled();
     const bool ringDirect = recordInput.multiframeEnabled && config_.diagnosticMode == 0u &&
                             acquired.raw->importBufferAvailable && ringFromImportBuffer();
     // A frame the ring can only take through the bridge, while the bridge images are not allocated (skipped at
@@ -1360,7 +1474,7 @@ FrameSubmitCoordinator::RecordedSubmit FrameSubmitCoordinator::recordSubmitComma
     recordInput.highlightMethod = highlightMethod_;
     recordInput.highlightThreshold = highlightThreshold_;
     recordInput.highlightCompression = highlightCompression_;
-    recordInput.sceneExposureEnabled = diagnosticsPort_.sceneKeyMeteringEnabled();
+    recordInput.sceneExposureEnabled = !liveMonitorPass_ && diagnosticsPort_.sceneKeyMeteringEnabled();
     if (recordInput.sceneExposureEnabled) {
         recordInput.sceneSpot = diagnosticsPort_.sceneMeteringSpot();
         recordInput.sceneWeighting = diagnosticsPort_.sceneMeteringWeighting();
@@ -1409,7 +1523,8 @@ FrameSubmitCoordinator::RecordedSubmit FrameSubmitCoordinator::recordSubmitComma
         !(videoOutput_->stampsPresentTime() &&
           encoderTimestampNs(metadata, params.timestampNs) < videoOutput_->startedAtNs());
     recordInput.idleVideoStabilize = !recordInput.recordPrimaryVideo && recordInput.videoCropOutWidth != 0 &&
-                                     config_.diagnosticMode == 0u && !recordingStarted;
+                                     config_.diagnosticMode == 0u && (!recordingStarted || liveMonitorPass_);
+    recordInput.stabilizeOwnsEngine = !liveMonitorPass_;
     if (recordInput.idleVideoStabilize)
         markStabilizerFrame(metadata, params.timestampNs, config_.rawWidth, config_.rawHeight, false);
     const auto recordResult = resources_.recorder()->record(recordInput, pipelineAuditSubmitCount_);

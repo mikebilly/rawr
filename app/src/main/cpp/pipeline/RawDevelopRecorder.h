@@ -117,6 +117,8 @@ struct RawDevelopRecordInput {
     bool videoHighFps = false;
     // Rawr 17U fork: video mode, no recording: the viewfinder is gyro-stabilised like the recording will be.
     bool idleVideoStabilize = false;
+    // False while a recording runs (its live viewfinder): the recorder alone sets the engine's room and applied time.
+    bool stabilizeOwnsEngine = true;
     // Multiframe on a buffer-direct frame: fills the ring straight from the import buffer where the bridge copy would
     // run, so the bridge is skipped (unset: the ring takes the bridge copy afterwards).
     std::function<void(VkBuffer buffer, uint32_t rowLengthPixels)> pushMultiframeFromBuffer{};
