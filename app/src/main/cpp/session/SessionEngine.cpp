@@ -478,6 +478,21 @@ void SessionEngine::applyVideoCropLocked() {
     swapchainRenderer_.resetLogging();
 }
 
+rawrcam::geometry::NormalizedPoint SessionEngine::frameFromActiveShiftLocked() const {
+    rawrcam::geometry::NormalizedPoint shift{0.0f, 0.0f};
+    if (!lastCameraContext_ || !realtime_.configured()) return shift;
+    const uint32_t rawW = realtime_.rawWidth();
+    const uint32_t rawH = realtime_.rawHeight();
+    if (rawW < 2 || rawH < 2) return shift;
+    const auto kept = videoKeptAreaLocked(*lastCameraContext_);
+    if (!kept.valid()) return shift;
+    // The image area holds the sensor's centre (a higher frame rate reads fewer rows, from the middle): its offset
+    // from where a centred area of that size would sit. Symmetric edges give none.
+    shift.x = (float(kept.x) - 0.5f * float(rawW - kept.width)) / float(rawW);
+    shift.y = (float(kept.y) - 0.5f * float(rawH - kept.height)) / float(rawH);
+    return shift;
+}
+
 rawrcam::geometry::SourceCropRect SessionEngine::previewVideoCropRectLocked() const {
     rawrcam::geometry::SourceCropRect crop{};
     if (videoCropOutWidth_ == 0 || videoCropOutHeight_ == 0 || !realtime_.configured()) {
