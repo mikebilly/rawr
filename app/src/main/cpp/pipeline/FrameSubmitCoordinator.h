@@ -325,6 +325,8 @@ class FrameSubmitCoordinator final {
     std::unique_ptr<rawrcam::imaging::FramePairer> framePairer_;
     // Generation of the latest accepted image+metadata pair; read once by takePairedGeneration().
     std::atomic<uint64_t> pairedGeneration_{0};
+    // Rawr 17U fork: generation of the first image+metadata pair of this camera session (trimPairer).
+    std::atomic<uint64_t> firstPairGeneration_{0};
     std::atomic<bool> bridgeRequested_{false};
     FrameSubmitConfiguration config_{};
     bool configured_ = false;
