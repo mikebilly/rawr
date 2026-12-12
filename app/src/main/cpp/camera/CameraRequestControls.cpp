@@ -315,7 +315,10 @@ CameraControlApplyResult applyCameraControlState(CameraRequest* request, const C
     // experiments: a test clip then logs the gyro and the OIS tags together; the picture double-corrects).
     char keepOn[PROP_VALUE_MAX] = {};
     const bool oisKeepOn = __system_property_get("debug.rawr.ois_keep_on", keepOn) > 0 && keepOn[0] == '1';
-    const uint8_t ois = (state.capabilities.oisSupported && (state.oisEnabled || oisKeepOn))
+    // OIS + gyro fusion (geometry/OisCentre.h) keeps OIS on: the recorder subtracts what it corrected.
+    char fusion[PROP_VALUE_MAX] = {};
+    const bool oisFusion = __system_property_get("debug.rawr.ois_fusion", fusion) > 0 && fusion[0] == '1';
+    const uint8_t ois = (state.capabilities.oisSupported && (state.oisEnabled || oisKeepOn || oisFusion))
                             ? ACAMERA_LENS_OPTICAL_STABILIZATION_MODE_ON
                             : ACAMERA_LENS_OPTICAL_STABILIZATION_MODE_OFF;
     (void)request->setU8(ACAMERA_LENS_OPTICAL_STABILIZATION_MODE, 1, &ois);

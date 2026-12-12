@@ -15,6 +15,7 @@
 #include <sys/system_properties.h>
 
 #include "camera/Camera2PriorityCompat.h"
+#include "geometry/OisCentre.h"
 #include "geometry/Stabilizer.h"
 #include "geometry/StabilizerDiag.h"
 #include "geometry/StabilizerTuning.h"
@@ -270,6 +271,19 @@ CameraControlResult readCameraControlResult(const ACameraMetadata* result,
         rawrcam::geometry::stabilizerOisReported().store(e->data.u8[0] != 0 ? 1 : 0, std::memory_order_relaxed);
     logVendorOisDiagnostics(result);
     dumpVendorTags(result);
+    // Rawr 17U fork: OIS + gyro fusion (geometry/OisCentre.h): the reported principal point per frame, keyed like
+    // the recorder's frame timing (sensor time + half the exposure; the 17U stamps on CLOCK_BOOTTIME).
+    if (rawrcam::geometry::oisFusionSettings().on) {
+        const auto intrinsic = entry(result, ACAMERA_LENS_INTRINSIC_CALIBRATION);
+        const auto sensorTs = entry(result, ACAMERA_SENSOR_TIMESTAMP);
+        const auto exposure = entry(result, ACAMERA_SENSOR_EXPOSURE_TIME);
+        if (intrinsic && intrinsic->count >= 4 && intrinsic->type == ACAMERA_TYPE_FLOAT && sensorTs &&
+            sensorTs->count >= 1) {
+            const int64_t half = exposure && exposure->count >= 1 ? exposure->data.i64[0] / 2 : 0;
+            rawrcam::geometry::oisCentreLog().push(sensorTs->data.i64[0] + half, intrinsic->data.f[2],
+                                                   intrinsic->data.f[3]);
+        }
+    }
     if (const auto e = entry(result, ACAMERA_CONTROL_AF_MODE); e && e->data.u8 && e->count >= 1)
         observation.afMode = e->data.u8[0];
     if (const auto e = entry(result, ACAMERA_LENS_STATE); e && e->data.u8 && e->count >= 1)
