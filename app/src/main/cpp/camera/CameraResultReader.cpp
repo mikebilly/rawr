@@ -80,29 +80,36 @@ void dumpVendorTags(const ACameraMetadata* result) {
     ACameraMetadata_const_entry ts{};
     if (ACameraMetadata_getConstEntry(result, ACAMERA_SENSOR_TIMESTAMP, &ts) == ACAMERA_OK && ts.count >= 1)
         sensorNs = ts.data.i64[0];
+    static uint32_t resultTick = 0;
+    ++resultTick;
     for (int32_t i = 0; i < tagCount; ++i) {
         if (tags[i] < 0x80000000u) continue;
         ACameraMetadata_const_entry e{};
         if (ACameraMetadata_getConstEntry(result, tags[i], &e) != ACAMERA_OK || e.count == 0) continue;
         if (e.count > 16) {
-            // Large entries: com.xiaomi.ThridPartyGyroState.gyroData (0x822e0000, ~4 KB when the HAL fills it in
-            // answer to the request) in full as hex ("B" rows); any other only listed once ("L" rows).
+            // Large entries in full, as hex ("B" rows): com.xiaomi.ThridPartyGyroState.gyroData (0x822e0000, ~4 KB
+            // when the HAL fills it in answer to the request) on every result, the others on one result in 30 and the
+            // first time each is seen.
             char head[64];
-            if (tags[i] == 0x822e0000u && e.type == ACAMERA_TYPE_BYTE) {
-                std::snprintf(head, sizeof head, "B,%lld,%08x,%u,", (long long)sensorNs, tags[i], unsigned(e.count));
+            const bool firstSeen = last.find(tags[i]) == last.end();
+            if (firstSeen) last[tags[i]] = "seen";
+            const bool every = tags[i] == 0x822e0000u;
+            if (every || firstSeen || (resultTick % 30u) == 0u) {
+                // B,sensor_ns,tag,type,count,hex of the raw little-endian values
+                static const uint32_t typeSize[] = {1, 4, 4, 8, 8, 8};  // byte, int32, float, int64, double, rational
+                const uint32_t size = e.type < 6 ? typeSize[e.type] : 1;
+                const uint32_t bytes = std::min<uint32_t>(e.count * size, 64u * 1024u);
+                std::snprintf(head, sizeof head, "B,%lld,%08x,%u,%u,", (long long)sensorNs, tags[i], unsigned(e.type),
+                              unsigned(e.count));
                 std::string row(head);
-                row.reserve(row.size() + e.count * 2);
+                row.reserve(row.size() + bytes * 2);
                 static const char* hex = "0123456789abcdef";
-                for (uint32_t k = 0; k < e.count; ++k) {
-                    row += hex[e.data.u8[k] >> 4];
-                    row += hex[e.data.u8[k] & 15];
+                const auto* raw = static_cast<const uint8_t*>(static_cast<const void*>(e.data.u8));
+                for (uint32_t k = 0; k < bytes; ++k) {
+                    row += hex[raw[k] >> 4];
+                    row += hex[raw[k] & 15];
                 }
                 diag.vendor(row);
-            } else if (last.find(tags[i] | 0u) == last.end()) {
-                std::snprintf(head, sizeof head, "L,%lld,%08x,%u,%u", (long long)sensorNs, tags[i], unsigned(e.type),
-                              unsigned(e.count));
-                diag.vendor(head);
-                last[tags[i]] = "listed";
             }
             continue;
         }
