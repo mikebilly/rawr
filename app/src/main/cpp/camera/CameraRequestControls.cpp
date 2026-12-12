@@ -1,3 +1,4 @@
+#include <sys/system_properties.h>
 #include "camera/CameraRequestControls.h"
 
 #include <camera/NdkCameraMetadataTags.h>
@@ -310,7 +311,11 @@ CameraControlApplyResult applyCameraControlState(CameraRequest* request, const C
 
     // The app turns OIS off while the gyro stabilisation is applied to recorded frames (OIS + full EIS doubled the
     // fine jitter): CaptureSettingsSync, StabilizerState.applied.
-    const uint8_t ois = (state.capabilities.oisSupported && state.oisEnabled)
+    // Rawr 17U fork, debug.rawr.ois_keep_on=1: OIS stays on also under the gyro stabilisation (OIS lens-position
+    // experiments: a test clip then logs the gyro and the OIS tags together; the picture double-corrects).
+    char keepOn[PROP_VALUE_MAX] = {};
+    const bool oisKeepOn = __system_property_get("debug.rawr.ois_keep_on", keepOn) > 0 && keepOn[0] == '1';
+    const uint8_t ois = (state.capabilities.oisSupported && (state.oisEnabled || oisKeepOn))
                             ? ACAMERA_LENS_OPTICAL_STABILIZATION_MODE_ON
                             : ACAMERA_LENS_OPTICAL_STABILIZATION_MODE_OFF;
     (void)request->setU8(ACAMERA_LENS_OPTICAL_STABILIZATION_MODE, 1, &ois);

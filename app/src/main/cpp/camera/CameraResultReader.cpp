@@ -9,10 +9,14 @@
 #include <cstdio>
 #include <mutex>
 #include <string>
+#include <unordered_map>
 #include <vector>
+
+#include <sys/system_properties.h>
 
 #include "camera/Camera2PriorityCompat.h"
 #include "geometry/Stabilizer.h"
+#include "geometry/StabilizerDiag.h"
 #include "geometry/StabilizerTuning.h"
 
 namespace rawrcam::camera {
@@ -31,16 +35,76 @@ struct VendorTag {
     uint32_t tag;
     const char* name;
 };
+// Rawr 17U fork: the section numbers follow the firmware's registration order and move between builds: the old
+// ids (0x81aa.., 0x81f6.., 0x8007..) were an earlier firmware's; OS4.0.6.0 (dumpsys media.camera, Dec 13) has these.
+// The debug.rawr.ois_dump rows record every vendor tag whatever its number.
 constexpr VendorTag kOisVendorTags[] = {
-    {0x81aa0000u, "OIS.debug.readHallX"}, {0x81aa0001u, "OIS.debug.readHallY"},
-    {0x81aa0002u, "OIS.debug.setHallX"},  {0x81aa0003u, "OIS.debug.setHallY"},
-    {0x81aa0004u, "OIS.debug.gyroDataX"}, {0x81aa0005u, "OIS.debug.gyroDataY"},
+    {0x81ab0000u, "OIS.debug.readHallX"}, {0x81ab0001u, "OIS.debug.readHallY"},
+    {0x81ab0002u, "OIS.debug.setHallX"},  {0x81ab0003u, "OIS.debug.setHallY"},
+    {0x81ab0004u, "OIS.debug.gyroDataX"}, {0x81ab0005u, "OIS.debug.gyroDataY"},
     {0x80620001u, "oisverify.oisState"},  {0x80620002u, "oisverify.oisXAxisSR"},
-    {0x80620003u, "oisverify.oisYAxisSR"}, {0x81f60000u, "EISSensorMeta.isOisSupported"},
-    {0x81f60002u, "EISSensorMeta.ApoisXGain"}, {0x81f60003u, "EISSensorMeta.ApoisYGain"},
-    {0x81f60004u, "EISSensorMeta.ApoisSyncMode"}, {0x81f60005u, "EISSensorMeta.HWOisSyncMode"},
-    {0x80070006u, "quic.eisrealtime.EISOISMode"},
+    {0x80620003u, "oisverify.oisYAxisSR"}, {0x81f80000u, "EISSensorMeta.isOisSupported"},
+    {0x81f80002u, "EISSensorMeta.ApoisXGain"}, {0x81f80003u, "EISSensorMeta.ApoisYGain"},
+    {0x81f80004u, "EISSensorMeta.ApoisSyncMode"}, {0x81f80005u, "EISSensorMeta.HWOisSyncMode"},
+    {0x80150006u, "quic.eisrealtime.EISOISMode"}, {0x822e0000u, "ThridPartyGyroState.gyroData"},
 };
+
+// Rawr 17U fork, debug.rawr.ois_dump=1: while a recording's stabilisation log runs, every vendor tag of every result
+// whose value changed (small numeric entries only), as "V,sensor_ns,tag,type,values" rows of <clip>.stab.csv, beside
+// the gyro: a tag that follows the OIS lens shows up correlated with the hand's motion.
+void dumpVendorTags(const ACameraMetadata* result) {
+    static std::atomic<int64_t> checkedMs{0};
+    static std::atomic<bool> enabled{false};
+    const int64_t nowMs = std::chrono::duration_cast<std::chrono::milliseconds>(
+                              std::chrono::steady_clock::now().time_since_epoch())
+                              .count();
+    if (nowMs - checkedMs.load(std::memory_order_relaxed) > 1000) {
+        checkedMs.store(nowMs, std::memory_order_relaxed);
+        char value[PROP_VALUE_MAX] = {};
+        enabled.store(__system_property_get("debug.rawr.ois_dump", value) > 0 && value[0] == '1',
+                      std::memory_order_relaxed);
+    }
+    if (!result || !enabled.load(std::memory_order_relaxed)) return;
+    auto& diag = rawrcam::geometry::stabilizerDiag();
+    static std::mutex lastMutex;
+    static std::unordered_map<uint32_t, std::string> last;
+    std::lock_guard<std::mutex> lock(lastMutex);
+    if (!diag.active()) {
+        last.clear();  // each recording's log starts with every tag's value
+        return;
+    }
+    int32_t tagCount = 0;
+    const uint32_t* tags = nullptr;
+    if (ACameraMetadata_getAllTags(result, &tagCount, &tags) != ACAMERA_OK || !tags) return;
+    int64_t sensorNs = 0;
+    ACameraMetadata_const_entry ts{};
+    if (ACameraMetadata_getConstEntry(result, ACAMERA_SENSOR_TIMESTAMP, &ts) == ACAMERA_OK && ts.count >= 1)
+        sensorNs = ts.data.i64[0];
+    for (int32_t i = 0; i < tagCount; ++i) {
+        if (tags[i] < 0x80000000u) continue;
+        ACameraMetadata_const_entry e{};
+        if (ACameraMetadata_getConstEntry(result, tags[i], &e) != ACAMERA_OK || e.count == 0 || e.count > 16) continue;
+        std::string values;
+        char buf[40];
+        for (uint32_t k = 0; k < e.count; ++k) {
+            switch (e.type) {
+                case ACAMERA_TYPE_BYTE: std::snprintf(buf, sizeof buf, ",%u", unsigned(e.data.u8[k])); break;
+                case ACAMERA_TYPE_INT32: std::snprintf(buf, sizeof buf, ",%d", e.data.i32[k]); break;
+                case ACAMERA_TYPE_INT64: std::snprintf(buf, sizeof buf, ",%lld", (long long)e.data.i64[k]); break;
+                case ACAMERA_TYPE_FLOAT: std::snprintf(buf, sizeof buf, ",%.6g", double(e.data.f[k])); break;
+                case ACAMERA_TYPE_DOUBLE: std::snprintf(buf, sizeof buf, ",%.9g", e.data.d[k]); break;
+                default: buf[0] = '\0'; break;
+            }
+            values += buf;
+        }
+        if (values.empty()) continue;
+        auto& prev = last[tags[i]];
+        if (prev == values) continue;
+        prev = values;
+        std::snprintf(buf, sizeof buf, "V,%lld,%08x,%u", (long long)sensorNs, tags[i], unsigned(e.type));
+        diag.vendor(buf + values);
+    }
+}
 
 void formatEntry(std::string& out, const ACameraMetadata_const_entry& e) {
     const uint32_t shown = e.count < 6u ? e.count : 6u;
@@ -154,6 +218,7 @@ CameraControlResult readCameraControlResult(const ACameraMetadata* result,
     if (const auto e = entry(result, ACAMERA_LENS_OPTICAL_STABILIZATION_MODE); e && e->data.u8 && e->count >= 1)
         rawrcam::geometry::stabilizerOisReported().store(e->data.u8[0] != 0 ? 1 : 0, std::memory_order_relaxed);
     logVendorOisDiagnostics(result);
+    dumpVendorTags(result);
     if (const auto e = entry(result, ACAMERA_CONTROL_AF_MODE); e && e->data.u8 && e->count >= 1)
         observation.afMode = e->data.u8[0];
     if (const auto e = entry(result, ACAMERA_LENS_STATE); e && e->data.u8 && e->count >= 1)

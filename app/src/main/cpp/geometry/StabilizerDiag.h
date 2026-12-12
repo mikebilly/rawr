@@ -62,6 +62,7 @@ class StabilizerDiag {
         gyro_.reserve(1 << 16);
         frames_.reserve(1 << 13);
         warps_.reserve(1 << 13);
+        vendor_.clear();
     }
 
     [[nodiscard]] bool active() const noexcept {
@@ -106,12 +107,22 @@ class StabilizerDiag {
         warps_.push_back(w);
     }
 
+    // Rawr 17U fork (debug.rawr.ois_dump): Xiaomi vendor tag values per result, a "V,..." row each, for finding a
+    // tag that follows the OIS lens. Capped at 8 MB.
+    void vendor(const std::string& row) {
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (!active_) return;
+        if (vendor_.size() + row.size() > (8u << 20)) { overflow_ = true; return; }
+        vendor_ += row;
+        vendor_ += '\n';
+    }
+
     // Ends the log and returns it as CSV ("" when none was running).
     std::string finish() {
         std::vector<Sample> gyro, gravity;
         std::vector<StabDiagFrame> frames;
         std::vector<StabDiagWarp> warps;
-        std::string header, context;
+        std::string header, context, vendor;
         bool overflow = false;
         {
             std::lock_guard<std::mutex> lock(mutex_);
@@ -123,6 +134,7 @@ class StabilizerDiag {
             warps.swap(warps_);
             header.swap(header_);
             context.swap(context_);
+            vendor.swap(vendor_);
             lastContext_.clear();
             overflow = overflow_;
         }
@@ -169,6 +181,10 @@ class StabilizerDiag {
                           w.outH, w.sensorScale);
             out += line;
         }
+        if (!vendor.empty()) {
+            out += "# V,sensor_ns,tag_hex,type,values... (Xiaomi vendor tags, debug.rawr.ois_dump)\n";
+            out += vendor;
+        }
         return out;
     }
 
@@ -184,7 +200,7 @@ class StabilizerDiag {
     mutable std::mutex mutex_;
     bool active_ = false;
     bool overflow_ = false;
-    std::string header_, context_, lastContext_;
+    std::string header_, context_, lastContext_, vendor_;
     std::vector<Sample> gyro_, gravity_;
     std::vector<StabDiagFrame> frames_;
     std::vector<StabDiagWarp> warps_;

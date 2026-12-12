@@ -1078,6 +1078,33 @@ bool CameraDeviceSession::createSession(ANativeWindow* window, const std::option
         resultKeys_ = keys;
         resultKeysLensId_ = selected->lensId;
         resultKeysCameraId_ = selected->cameraId;
+        // Rawr 17U fork, debug.rawr.ois_request=1: ask the HAL for its OIS debug / gyro tags (by name: the numbers
+        // move between firmware builds), to see whether results then carry the OIS lens position. Never fails the
+        // session; CAMERA_KEY_INJECTION / CAMERA_KEY_RESULT log what was accepted and what came back.
+        {
+            char value[PROP_VALUE_MAX] = {};
+            if (__system_property_get("debug.rawr.ois_request", value) > 0 && value[0] == '1') {
+                std::vector<CameraKeySetting> probe;
+                const auto add = [&](const char* tag, CameraKeySetting::Type type) {
+                    CameraKeySetting k;
+                    k.tag = tag;
+                    k.type = type;
+                    k.scope = CameraKeySetting::Scope::Request;
+                    k.values = {1};
+                    probe.push_back(k);
+                };
+                using T = CameraKeySetting::Type;
+                for (const char* tag : {"xiaomi.OIS.debug.readHallX", "xiaomi.OIS.debug.readHallY",
+                                        "xiaomi.OIS.debug.gyroDataX", "xiaomi.OIS.debug.gyroDataY",
+                                        "com.mi.node.oisverify.SupportedFeature",
+                                        "com.xiaomi.EISSensorMeta.isOisSupported"})
+                    add(tag, T::Int32);
+                add("com.xiaomi.ThridPartyGyroState.gyroData", T::Byte);
+                (void)applyCameraKeySettings(request_.get(), characteristics_, probe, selected->cameraId.c_str(),
+                                             CameraKeySetting::Scope::Request, "ois_probe", diag);
+                for (auto& k : probe) resultKeys_.push_back(k);
+            }
+        }
         resultKeysPending_ = !resultKeys_.empty();
     }
     if (!pipeline.submit(session_.get(), request_.get(), control, metering))
