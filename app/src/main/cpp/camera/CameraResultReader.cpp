@@ -103,8 +103,9 @@ void dumpVendorTags(const ACameraMetadata* result) {
         std::snprintf(buf, sizeof buf, "S,%lld,%08x", (long long)sensorNs, tag);
         diag.vendor(buf + values);
     }
+    // Every tag of the result, Android's own and the vendor's (ACAMERA_SENSOR_TIMESTAMP aside: on every row).
     for (int32_t i = 0; i < tagCount; ++i) {
-        if (tags[i] < 0x80000000u) continue;
+        if (tags[i] == uint32_t(ACAMERA_SENSOR_TIMESTAMP)) continue;
         ACameraMetadata_const_entry e{};
         if (ACameraMetadata_getConstEntry(result, tags[i], &e) != ACAMERA_OK || e.count == 0) continue;
         if (e.count > 16) {
