@@ -82,6 +82,27 @@ void dumpVendorTags(const ACameraMetadata* result) {
         sensorNs = ts.data.i64[0];
     static uint32_t resultTick = 0;
     ++resultTick;
+    // Android's own per-frame lens state ("S" rows, on change): with OIS the principal point of the intrinsic
+    // calibration may follow the lens (the spec allows it per frame), and the pose with it.
+    for (const uint32_t tag : {uint32_t(ACAMERA_LENS_INTRINSIC_CALIBRATION), uint32_t(ACAMERA_LENS_POSE_TRANSLATION),
+                               uint32_t(ACAMERA_LENS_POSE_ROTATION), uint32_t(ACAMERA_LENS_DISTORTION),
+                               uint32_t(ACAMERA_LENS_FOCUS_DISTANCE), uint32_t(ACAMERA_LENS_FOCAL_LENGTH)}) {
+        ACameraMetadata_const_entry e{};
+        if (ACameraMetadata_getConstEntry(result, tag, &e) != ACAMERA_OK || e.count == 0 ||
+            e.type != ACAMERA_TYPE_FLOAT)
+            continue;
+        std::string values;
+        char buf[40];
+        for (uint32_t k = 0; k < e.count && k < 16; ++k) {
+            std::snprintf(buf, sizeof buf, ",%.7g", double(e.data.f[k]));
+            values += buf;
+        }
+        auto& prev = last[tag];
+        if (prev == values) continue;
+        prev = values;
+        std::snprintf(buf, sizeof buf, "S,%lld,%08x", (long long)sensorNs, tag);
+        diag.vendor(buf + values);
+    }
     for (int32_t i = 0; i < tagCount; ++i) {
         if (tags[i] < 0x80000000u) continue;
         ACameraMetadata_const_entry e{};
