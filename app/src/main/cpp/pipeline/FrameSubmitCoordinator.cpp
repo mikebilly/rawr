@@ -366,7 +366,15 @@ void FrameSubmitCoordinator::trimPairer() {
     // a 3-9 fps viewfinder from a 30 fps camera. It keeps up to kMaxPairerImagesLofic waiting (the reader's ingress
     // queue gives them up, SessionSurfaces createRawReader). The 15U's 95mm 50MP HR (a photo output plus a fixed
     // companion) does the same: PAIRER_PRESSURE logged every 4 s, ~30 drops/s, a stuttering viewfinder.
-    const bool late = packed14_.load(std::memory_order_relaxed) || lateResults_.load(std::memory_order_relaxed);
+    // Rawr 17U fork: until a session's first frame pairs, the companion YUV stream is still in the requests
+    // (NativeCameraController::framePaired detaches it on that first pair) and it makes the results late. At 60 fps
+    // a result more than one frame late meant every RAW was evicted before its result came: nothing paired, so the
+    // companion was never detached and the viewfinder stayed black for seconds to minutes after a resume (17U, video
+    // mode). Nothing is in flight before the first pair, so those reader images are free to wait here instead.
+    const bool firstPairPending =
+        firstPairGeneration_.load(std::memory_order_relaxed) != config_.generation;
+    const bool late = packed14_.load(std::memory_order_relaxed) || lateResults_.load(std::memory_order_relaxed) ||
+                      firstPairPending;
     const size_t maxImages = capturePort_.fullSizeStillPending() ? kMaxPairerImagesFullSize
                              : late ? kMaxPairerImagesLofic
                                     : kMaxPairerImages;
@@ -439,6 +447,7 @@ void FrameSubmitCoordinator::tryPair(uint64_t timestampNs) {
     rawrcam::imaging::MatchedFrame matched{};
     if (!framePairer_->takeMatched(timestampNs, &matched)) return;
     pairedGeneration_.store(config_.generation, std::memory_order_release);
+    firstPairGeneration_.store(config_.generation, std::memory_order_relaxed);
     rawrcam::diagnostics::RuntimeTraceRecorder::instance().record(
         rawrcam::diagnostics::RuntimeTraceStage::Paired, matched.timestampNs, matched.metadata.snapshot.frameOrdinal,
         -1, matched.metadata.snapshot.exposureTimeNs, matched.metadata.snapshot.sensitivity, 0, 0,
