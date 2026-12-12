@@ -83,7 +83,29 @@ void dumpVendorTags(const ACameraMetadata* result) {
     for (int32_t i = 0; i < tagCount; ++i) {
         if (tags[i] < 0x80000000u) continue;
         ACameraMetadata_const_entry e{};
-        if (ACameraMetadata_getConstEntry(result, tags[i], &e) != ACAMERA_OK || e.count == 0 || e.count > 16) continue;
+        if (ACameraMetadata_getConstEntry(result, tags[i], &e) != ACAMERA_OK || e.count == 0) continue;
+        if (e.count > 16) {
+            // Large entries: com.xiaomi.ThridPartyGyroState.gyroData (0x822e0000, ~4 KB when the HAL fills it in
+            // answer to the request) in full as hex ("B" rows); any other only listed once ("L" rows).
+            char head[64];
+            if (tags[i] == 0x822e0000u && e.type == ACAMERA_TYPE_BYTE) {
+                std::snprintf(head, sizeof head, "B,%lld,%08x,%u,", (long long)sensorNs, tags[i], unsigned(e.count));
+                std::string row(head);
+                row.reserve(row.size() + e.count * 2);
+                static const char* hex = "0123456789abcdef";
+                for (uint32_t k = 0; k < e.count; ++k) {
+                    row += hex[e.data.u8[k] >> 4];
+                    row += hex[e.data.u8[k] & 15];
+                }
+                diag.vendor(row);
+            } else if (last.find(tags[i] | 0u) == last.end()) {
+                std::snprintf(head, sizeof head, "L,%lld,%08x,%u,%u", (long long)sensorNs, tags[i], unsigned(e.type),
+                              unsigned(e.count));
+                diag.vendor(head);
+                last[tags[i]] = "listed";
+            }
+            continue;
+        }
         std::string values;
         char buf[40];
         for (uint32_t k = 0; k < e.count; ++k) {

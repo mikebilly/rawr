@@ -108,11 +108,11 @@ class StabilizerDiag {
     }
 
     // Rawr 17U fork (debug.rawr.ois_dump): Xiaomi vendor tag values per result, a "V,..." row each, for finding a
-    // tag that follows the OIS lens. Capped at 8 MB.
+    // tag that follows the OIS lens. Capped at 40 MB (the gyro blob is ~8 KB of hex a frame).
     void vendor(const std::string& row) {
         std::lock_guard<std::mutex> lock(mutex_);
         if (!active_) return;
-        if (vendor_.size() + row.size() > (8u << 20)) { overflow_ = true; return; }
+        if (vendor_.size() + row.size() > (40u << 20)) { overflow_ = true; return; }
         vendor_ += row;
         vendor_ += '\n';
     }
