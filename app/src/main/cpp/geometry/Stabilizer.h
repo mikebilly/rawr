@@ -263,6 +263,12 @@ class StabilizerEngine {
         return stabZoom_;
     }
 
+    // Look-ahead averaging window cap (Stabilisation lab / debug.rawr.stab_la_cap_ms), fixed per recording.
+    void setLookaheadCap(int64_t capNs) noexcept {
+        std::lock_guard<std::mutex> lock(mutex_);
+        lookaheadCapNs_ = std::clamp<int64_t>(capNs, 50'000'000, 400'000'000);
+    }
+
     [[nodiscard]] bool levelHorizon() const noexcept {
         std::lock_guard<std::mutex> lock(mutex_);
         return levelHorizon_;
@@ -401,7 +407,7 @@ class StabilizerEngine {
             // x the change (simulated 64 px after a 100 ms stall, 4 px with the fixed window). Past the newest
             // sample the smoothed path is extrapolated briefly (smoothAtLocked). The cap keeps the averaged path
             // inside the crop margin at low frame rates, where N frames span a long time.
-            const int64_t windowNs = std::min(lookaheadNs, kLookaheadWindowCapNs);
+            const int64_t windowNs = std::min(lookaheadNs, lookaheadCapNs_);
             qVirtual = averageSmoothLocked(query.midTimeNs, windowNs);
         } else {
             constexpr int64_t kFixedLookAheadNs = 14'000'000;
@@ -642,7 +648,8 @@ class StabilizerEngine {
 
     // Look-ahead averaging window cap (simulated best of 150/200/250 ms over 55 adversarial scenarios) and how far
     // the smoothed path is extrapolated past the newest gyro sample.
-    static constexpr int64_t kLookaheadWindowCapNs = 150'000'000;
+    static constexpr int64_t kLookaheadWindowCapNs = 150'000'000;  // default; StabilizerTuning.lookaheadCapMs
+    int64_t lookaheadCapNs_ = kLookaheadWindowCapNs;
     static constexpr int64_t kLookaheadExtrapolateNs = 40'000'000;
     mutable std::mutex mutex_;
     mutable double leadFloorNs_ = -1.0;  // causal look time floor (sampleFrame, under mutex_)

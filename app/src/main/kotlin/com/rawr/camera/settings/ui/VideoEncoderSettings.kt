@@ -315,13 +315,13 @@ private fun StabilisationLabGroup() {
     }
     androidx.lifecycle.compose.LifecycleResumeEffect(Unit) {
         com.rawr.camera.video.StabilizerSensor.pushLab(context)
-        effective = com.rawr.camera.video.StabilizerSensor.effectiveLab()
+        effective = com.rawr.camera.video.StabilizerSensor.effectiveLab(context)
         onPauseOrDispose { }
     }
     fun update(next: com.rawr.camera.video.StabilizerSensor.Companion.Lab) {
         lab = next
         com.rawr.camera.video.StabilizerSensor.setLab(context, next)
-        effective = com.rawr.camera.video.StabilizerSensor.effectiveLab()
+        effective = com.rawr.camera.video.StabilizerSensor.effectiveLab(context)
     }
     val used = effective
     SettingsGroup(
@@ -355,6 +355,52 @@ private fun StabilisationLabGroup() {
             { if (it == 0) "Off" else "$it" }
         ) { update(lab.copy(lookaheadFrames = it)) }
         SettingDivider()
+        SettingsRow(
+            "Look-ahead window",
+            value = "${lab.lookaheadCapMs} ms",
+            supportingText = "How far ahead each frame is smoothed (at most the frames held: 10 frames at 60 fps " +
+                "is 167 ms, 20 is 333 ms). Longer starts pans earlier and evens out more shake."
+        )
+        CompactChoiceRow(
+            com.rawr.camera.video.StabilizerSensor.LOOKAHEAD_CAP_CHOICES,
+            lab.lookaheadCapMs,
+            { "$it" }
+        ) { update(lab.copy(lookaheadCapMs = it)) }
+        SettingDivider()
+        SettingsRow(
+            "Stabilisation crop",
+            value = if (lab.cropZoom == 0f) "Mode default" else "%.2fx".format(lab.cropZoom),
+            supportingText = "Extra zoom that leaves room to move the frame in. More room means less sliding at " +
+                "the edges and fewer moments where the shake gets through; stock cameras crop about 1.2x. " +
+                "Default is Standard 1.10x, Strong 1.14x."
+        )
+        CompactChoiceRow(
+            com.rawr.camera.video.StabilizerSensor.CROP_CHOICES,
+            lab.cropZoom,
+            { if (it == 0f) "Mode" else "%.2f".format(it) }
+        ) { update(lab.copy(cropZoom = it)) }
+        SettingDivider()
+        SettingsRow(
+            "Gyro timing offset",
+            value = "${lab.gyroOffsetUs / 1000} ms",
+            supportingText = "Shifts which gyro reading goes with each frame (+ uses later readings). Leave at 0 " +
+                "until it is measured from a diagnostic log; adb: debug.rawr.stab_gyro_offset_us."
+        )
+        CompactChoiceRow(
+            com.rawr.camera.video.StabilizerSensor.GYRO_OFFSET_CHOICES,
+            lab.gyroOffsetUs,
+            { "${it / 1000}" }
+        ) { update(lab.copy(gyroOffsetUs = it)) }
+        SettingDivider()
+        SettingsSwitchRow(
+            title = "Stabilisation diagnostic log",
+            checked = lab.diagLog,
+            supportingText = "Saves <video>.stab.csv in Download/RAWR/Gyroflow with every gyro reading, every " +
+                "frame's timing and the correction applied to it, for measuring the stabiliser offline. About " +
+                "5 MB per minute.",
+            testTag = SettingsTestTags.row("VideoEncoder", "stab_lab_diag_log")
+        ) { update(lab.copy(diagLog = it)) }
+        SettingDivider()
         SettingsSwitchRow(
             title = "OIS diagnostic log",
             checked = lab.oisDiagnostics,
@@ -375,7 +421,8 @@ private fun StabilisationLabGroup() {
 
 private fun labSummary(lab: com.rawr.camera.video.StabilizerSensor.Companion.Lab): String =
     "wide roll ${if (lab.wideRoll) "on" else "off"}, look-ahead " +
-        "${if (lab.lookaheadFrames == 0) "off" else "${lab.lookaheadFrames}"}, OIS log ${if (lab.oisDiagnostics) "on" else "off"}, " +
+        "${if (lab.lookaheadFrames == 0) "off" else "${lab.lookaheadFrames}"}, window ${lab.lookaheadCapMs} ms, " +
+        "gyro offset ${lab.gyroOffsetUs / 1000} ms, OIS log ${if (lab.oisDiagnostics) "on" else "off"}, " +
         "responsive exposure ${if (lab.videoAeResponsive) "on" else "off"}"
 
 /** Gyro stabilisation: gyro integrator and shake track from apos-fandango's Rawr X14U; the rest is this fork's. */

@@ -21,6 +21,9 @@
 //                                future gyro data. Holds N + 1 RAW frames (~25 MB each at 4K)
 //   debug.rawr.stab_ois_diag    1 in debug builds (the app sets it), 0 otherwise: log Xiaomi OIS vendor tags
 //                                found in capture results
+//   debug.rawr.stab_gyro_offset_us  gyro <-> frame time offset added to every frame's query time (us, default 0;
+//                                + = use later gyro). Measured from the stabilisation diagnostic log.
+//   debug.rawr.stab_la_cap_ms   look-ahead averaging window cap (ms, default 150, 50..400)
 //   debug.rawr.video_ae_fast    Rawr AE in video (not a stabiliser part, it rides the same lab plumbing):
 //                                0 (native default) upstream: the Slow filter, the sensor follows the eased
 //                                exposure and the tone curve eases over 1 s while recording; 1 = responsive:
@@ -37,7 +40,14 @@ struct StabilizerTuning {
     int lookaheadFrames = 0;
     bool oisDiagnostics = false;
     bool videoAeResponsive = false;
+    int gyroOffsetUs = 0;
+    int lookaheadCapMs = 150;
 };
+
+[[nodiscard]] inline int clampLookaheadCapMs(int ms) noexcept { return ms < 50 ? 50 : (ms > 400 ? 400 : ms); }
+[[nodiscard]] inline int clampGyroOffsetUs(int us) noexcept {
+    return us < -50'000 ? -50'000 : (us > 50'000 ? 50'000 : us);
+}
 
 [[nodiscard]] inline int clampLookaheadFrames(int frames) noexcept {
     if (frames <= 0) return 0;
@@ -78,6 +88,8 @@ inline std::atomic<int>& stabilizerOisReported() noexcept {
 // The app's choice (Settings). Applied at once: the next stabilizerTuning() call re-reads.
 inline void setAppStabilizerTuning(StabilizerTuning tuning) noexcept {
     tuning.lookaheadFrames = clampLookaheadFrames(tuning.lookaheadFrames);
+    tuning.lookaheadCapMs = clampLookaheadCapMs(tuning.lookaheadCapMs);
+    tuning.gyroOffsetUs = clampGyroOffsetUs(tuning.gyroOffsetUs);
     auto& store = detail::tuningStore();
     std::lock_guard<std::mutex> lock(store.mutex);
     store.app = tuning;
@@ -100,6 +112,8 @@ inline void setAppStabilizerTuning(StabilizerTuning tuning) noexcept {
         t.oisDiagnostics = detail::readIntProperty("debug.rawr.stab_ois_diag", t.oisDiagnostics ? 1 : 0) != 0;
         t.videoAeResponsive =
             detail::readIntProperty("debug.rawr.video_ae_fast", t.videoAeResponsive ? 1 : 0) != 0;
+        t.gyroOffsetUs = clampGyroOffsetUs(detail::readIntProperty("debug.rawr.stab_gyro_offset_us", t.gyroOffsetUs));
+        t.lookaheadCapMs = clampLookaheadCapMs(detail::readIntProperty("debug.rawr.stab_la_cap_ms", t.lookaheadCapMs));
 #endif
         store.cached = t;
     }

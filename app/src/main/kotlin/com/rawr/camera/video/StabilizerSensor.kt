@@ -49,7 +49,9 @@ internal class StabilizerSensor(context: Context) : SensorEventListener {
         val want = on && gyro != null
         val wantHorizon = want && levelHorizon && gravity != null
 
-        runCatching { NativeStabilizer.configure(tau, wantHorizon, zoom) }
+        // Stabilisation lab crop override (0 = the mode's own).
+        val crop = lab(appContext).cropZoom.takeIf { it > 0f } ?: zoom
+        runCatching { NativeStabilizer.configure(tau, wantHorizon, crop) }
         pushLab(appContext)
 
         if (want && !listeningGyro) {
@@ -135,16 +137,32 @@ internal class StabilizerSensor(context: Context) : SensorEventListener {
 
         // Stabilisation lab (Settings > Video encoder): experimental parts, A/B testable without a reinstall.
         private const val KEY_LAB_WIDE_ROLL = "stab_lab_wide_roll"
-        private const val KEY_LAB_LOOKAHEAD = "stab_lab_lookahead"
+        // v2: look-ahead is on by default (10 frames); the old key kept 0 for anyone who never opened the lab.
+        private const val KEY_LAB_LOOKAHEAD = "stab_lab_lookahead_v2"
+        private const val KEY_LAB_LA_CAP = "stab_lab_lookahead_cap_ms"
+        private const val KEY_LAB_GYRO_OFFSET = "stab_lab_gyro_offset_us"
+        private const val KEY_LAB_CROP = "stab_lab_crop_zoom"
+        private const val KEY_LAB_DIAG = "stab_lab_diag_log"
         private const val KEY_LAB_OIS_DIAG = "stab_lab_ois_diag"
         private const val KEY_LAB_VIDEO_AE = "stab_lab_video_ae_responsive"
 
         /** Look-ahead choices in frames; 0 = off. The smoothing window itself is capped at 0.15 s (native). */
         val LOOKAHEAD_CHOICES = listOf(0, 6, 10, 20)
+        /** Look-ahead averaging window cap (ms). */
+        val LOOKAHEAD_CAP_CHOICES = listOf(150, 250, 333)
+        /** Gyro <-> frame time offset (us); + uses later gyro. Measured from the diagnostic log. */
+        val GYRO_OFFSET_CHOICES = listOf(-10_000, -5_000, 0, 5_000, 10_000, 15_000, 20_000)
+        /** Crop zoom for margin room; 0 = the Stabilisation mode's own (Standard 1.10x, Strong 1.14x). */
+        val CROP_CHOICES = listOf(0f, 1.10f, 1.15f, 1.20f, 1.25f)
 
         data class Lab(
             val wideRoll: Boolean = true,
-            val lookaheadFrames: Int = 0,
+            val lookaheadFrames: Int = 10,
+            val lookaheadCapMs: Int = 150,
+            val gyroOffsetUs: Int = 0,
+            val cropZoom: Float = 0f,
+            /** Save <video>.stab.csv (gyro, frame timing, applied correction) beside each recording. */
+            val diagLog: Boolean = com.rawr.camera.BuildConfig.DEBUG,
             val oisDiagnostics: Boolean = com.rawr.camera.BuildConfig.DEBUG,
             /** Rawr AE in video: responsive (true) or upstream's slow, eased behaviour. */
             val videoAeResponsive: Boolean = true
@@ -154,7 +172,11 @@ internal class StabilizerSensor(context: Context) : SensorEventListener {
             val p = context.applicationContext.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
             return Lab(
                 wideRoll = p.getBoolean(KEY_LAB_WIDE_ROLL, true),
-                lookaheadFrames = p.getInt(KEY_LAB_LOOKAHEAD, 0).let { if (it in LOOKAHEAD_CHOICES) it else 0 },
+                lookaheadFrames = p.getInt(KEY_LAB_LOOKAHEAD, 10).let { if (it in LOOKAHEAD_CHOICES) it else 10 },
+                lookaheadCapMs = p.getInt(KEY_LAB_LA_CAP, 150).let { if (it in LOOKAHEAD_CAP_CHOICES) it else 150 },
+                gyroOffsetUs = p.getInt(KEY_LAB_GYRO_OFFSET, 0).coerceIn(-50_000, 50_000),
+                cropZoom = p.getFloat(KEY_LAB_CROP, 0f).let { if (it == 0f || it in 1.0f..1.25f) it else 0f },
+                diagLog = p.getBoolean(KEY_LAB_DIAG, com.rawr.camera.BuildConfig.DEBUG),
                 oisDiagnostics = p.getBoolean(KEY_LAB_OIS_DIAG, com.rawr.camera.BuildConfig.DEBUG),
                 videoAeResponsive = p.getBoolean(KEY_LAB_VIDEO_AE, true)
             )
@@ -165,6 +187,10 @@ internal class StabilizerSensor(context: Context) : SensorEventListener {
             context.applicationContext.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit()
                 .putBoolean(KEY_LAB_WIDE_ROLL, lab.wideRoll)
                 .putInt(KEY_LAB_LOOKAHEAD, lab.lookaheadFrames)
+                .putInt(KEY_LAB_LA_CAP, lab.lookaheadCapMs)
+                .putInt(KEY_LAB_GYRO_OFFSET, lab.gyroOffsetUs)
+                .putFloat(KEY_LAB_CROP, lab.cropZoom)
+                .putBoolean(KEY_LAB_DIAG, lab.diagLog)
                 .putBoolean(KEY_LAB_OIS_DIAG, lab.oisDiagnostics)
                 .putBoolean(KEY_LAB_VIDEO_AE, lab.videoAeResponsive)
                 .apply()
@@ -175,19 +201,23 @@ internal class StabilizerSensor(context: Context) : SensorEventListener {
             val lab = lab(context)
             runCatching {
                 NativeStabilizer.setTuning(
-                    lab.wideRoll, lab.lookaheadFrames, lab.oisDiagnostics, lab.videoAeResponsive
+                    lab.wideRoll, lab.lookaheadFrames, lab.oisDiagnostics, lab.videoAeResponsive,
+                    lab.gyroOffsetUs, lab.lookaheadCapMs
                 )
             }
         }
 
         /** The values the stabiliser really uses (an adb debug.rawr.stab_* property overrides the app), or null. */
-        fun effectiveLab(): Lab? = runCatching {
+        fun effectiveLab(context: Context? = null): Lab? = runCatching {
             val v = NativeStabilizer.effectiveTuning()
-            Lab(
+            val app = context?.let { lab(it) } ?: Lab()
+            app.copy(
                 wideRoll = v[0] != 0,
                 lookaheadFrames = v[1],
                 oisDiagnostics = v[2] != 0,
-                videoAeResponsive = v.getOrElse(3) { 1 } != 0
+                videoAeResponsive = v.getOrElse(3) { 1 } != 0,
+                gyroOffsetUs = v.getOrElse(4) { 0 },
+                lookaheadCapMs = v.getOrElse(5) { 150 }
             )
         }.getOrNull()
 

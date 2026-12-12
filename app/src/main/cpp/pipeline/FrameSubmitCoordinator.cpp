@@ -1,5 +1,8 @@
 #include "pipeline/FrameSubmitCoordinator.h"
 #include "pipeline/RingFillPolicy.h"
+#include "camera/DigitalZoom.h"
+#include "geometry/StabilizerDiag.h"
+#include "geometry/StabilizerTuning.h"
 
 #include <chrono>
 
@@ -13,6 +16,7 @@
 
 #include <algorithm>
 #include <array>
+#include <cstdio>
 #include <cstring>
 #include <cmath>
 #include <cstdlib>
@@ -76,11 +80,13 @@ int64_t encoderTimestampNs(const rawrcam::metadata::FrameMetadataSnapshot& metad
 // Gyro stabilisation looks up the 3D rotation across each frame's rolling-shutter readout window on CLOCK_BOOTTIME,
 // updates camera sensor orientation / facing, and resolves live focal length in RAW pixels (supporting continuous zoom).
 void markStabilizerFrame(const rawrcam::metadata::FrameMetadataSnapshot& metadata, uint64_t sensorNs,
-                         uint32_t rawWidth) {
+                         uint32_t rawWidth, uint32_t rawHeight) {
     auto& engine = rawrcam::geometry::stabilizerEngine();
-    if (!engine.enabled()) return;
+    auto& diag = rawrcam::geometry::stabilizerDiag();
+    const bool logging = diag.active();
+    if (!engine.enabled() && !logging) return;
     const auto* c = metadata.cameraContext.get();
-    if (c) {
+    if (c && engine.enabled()) {
         engine.setCameraAxes(c->geometry.sensorOrientationDegrees, c->lensFacing);
     }
     const bool boottime = c && c->sensorTimestampRealtime;
@@ -103,6 +109,44 @@ void markStabilizerFrame(const rawrcam::metadata::FrameMetadataSnapshot& metadat
             focalPx = focalMm / activeWidthMm * float(rawWidth);
         }
     }
+    if (logging) {
+        // Rawr 17U fork: stabilisation diagnostic log (geometry/StabilizerDiag.h).
+        if (c) {
+            char ctx[768];
+            const auto& in = c->lensIntrinsicCalibration;
+            const auto& d = c->lensDistortion;
+            std::snprintf(ctx, sizeof ctx,
+                          "# camera id=%s lens=%s orientation=%d facing=%d ts_realtime=%d phys_mm=%.4f,%.4f "
+                          "pixel_array=%u active=%d,%d,%d,%d focal_list=%.4f intrinsic=%s%.2f,%.2f,%.2f,%.2f,%.4f "
+                          "distortion=%s%.5f,%.5f,%.5f,%.5f,%.5f raw=%ux%u",
+                          c->cameraId.c_str(), c->lensId.c_str(), c->geometry.sensorOrientationDegrees, c->lensFacing,
+                          c->sensorTimestampRealtime ? 1 : 0, c->sensorPhysicalSizeMm[0], c->sensorPhysicalSizeMm[1],
+                          c->geometry.pixelArrayWidth, c->geometry.activeArray.left, c->geometry.activeArray.top,
+                          c->geometry.activeArray.right, c->geometry.activeArray.bottom,
+                          c->availableFocalLengthsMm.empty() ? 0.0f : c->availableFocalLengthsMm.front(),
+                          in.size() == 5 ? "" : "none:", in.size() == 5 ? in[0] : 0.0f, in.size() == 5 ? in[1] : 0.0f,
+                          in.size() == 5 ? in[2] : 0.0f, in.size() == 5 ? in[3] : 0.0f, in.size() == 5 ? in[4] : 0.0f,
+                          d.size() == 5 ? "" : "none:", d.size() == 5 ? d[0] : 0.0f, d.size() == 5 ? d[1] : 0.0f,
+                          d.size() == 5 ? d[2] : 0.0f, d.size() == 5 ? d[3] : 0.0f, d.size() == 5 ? d[4] : 0.0f,
+                          rawWidth, rawHeight);
+            diag.context(ctx);
+        }
+        rawrcam::geometry::StabDiagFrame f{};
+        f.sensorNs = static_cast<int64_t>(sensorNs);
+        f.row0MidBootNs = row0MidExposureNs;
+        f.encoderNs = encoderTimestampNs(metadata, sensorNs);
+        f.exposureNs = metadata.exposureTimeNs;
+        f.skewNs = metadata.rollingShutterSkewNs;
+        f.ordinal = metadata.frameOrdinal;
+        f.focalMm = metadata.focalLengthMm ? *metadata.focalLengthMm : 0.0f;
+        f.focalPx = focalPx;
+        f.rawWidth = rawWidth;
+        f.rawHeight = rawHeight;
+        f.ois = rawrcam::geometry::stabilizerOisReported().load(std::memory_order_relaxed);
+        f.zoom = rawrcam::camera::currentDigitalZoom();
+        diag.frame(f);
+    }
+    if (!engine.enabled()) return;
     rawrcam::geometry::stabilizerLiveFrame().store({row0MidExposureNs, skewNs, focalPx, 0});
 }
 }  // namespace
@@ -915,7 +959,7 @@ void FrameSubmitCoordinator::submitSplitVideoAndMonitor(const SubmitParams& para
     uint64_t presentTimestampNs = static_cast<uint64_t>(encoderTimestampNs(metadata, params.timestampNs));
     try {
         performanceTracker_.markVideoProcessBegin(current, slotIndex, true);
-        markStabilizerFrame(metadata, params.timestampNs, config_.rawWidth);
+        markStabilizerFrame(metadata, params.timestampNs, config_.rawWidth, config_.rawHeight);
         const rawrcam::video::VideoDemosaic::Frame* renderFrame = &frame;
         const std::array<float, 9>* renderAp1 = &cameraToAp1;
         const tonemap::TonemapParams* renderTone = &tone;
@@ -1317,7 +1361,7 @@ FrameSubmitCoordinator::RecordedSubmit FrameSubmitCoordinator::recordSubmitComma
             videoOutput_->setLensMirror(metadata.cameraContext ? metadata.cameraContext->profileMirror : 0u);
             videoOutput_->setDcpProfile(metadata.cameraContext ? metadata.cameraContext->dcpProfile : nullptr,
                                         params.colorState->calibrationWeight1);
-            markStabilizerFrame(metadata, params.timestampNs, config_.rawWidth);
+            markStabilizerFrame(metadata, params.timestampNs, config_.rawWidth, config_.rawHeight);
             videoOutput_->record(slot->command, slotIndex, *acquired.videoIndex, config_.rawWidth, config_.rawHeight,
                                  videoFrame, cameraToAp1, frameTonemapParams, performanceTracker_);
         };

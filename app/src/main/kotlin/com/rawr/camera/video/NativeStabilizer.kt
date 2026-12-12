@@ -18,10 +18,19 @@ internal object NativeStabilizer {
         wideRoll: Boolean,
         lookaheadFrames: Int,
         oisDiagnostics: Boolean,
-        videoAeResponsive: Boolean
+        videoAeResponsive: Boolean,
+        gyroOffsetUs: Int,
+        lookaheadCapMs: Int
     )
-    /** What is used: {wideRoll, lookaheadFrames, oisDiagnostics, videoAeResponsive}; adb properties win. */
+    /**
+     * What is used: {wideRoll, lookaheadFrames, oisDiagnostics, videoAeResponsive, gyroOffsetUs, lookaheadCapMs};
+     * adb properties win.
+     */
     external fun effectiveTuning(): IntArray
+    /** Rawr 17U fork: starts the stabilisation diagnostic log of a recording (geometry/StabilizerDiag.h). */
+    external fun diagBegin(header: String)
+    /** Ends it: the CSV as UTF-8 bytes, or null when none ran. */
+    external fun diagFinish(): ByteArray?
     /** Rawr 17U fork: the stabilisation was applied to a recorded frame in the last half second. */
     external fun applied(): Boolean
 }

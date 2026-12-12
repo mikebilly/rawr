@@ -1,8 +1,10 @@
 #include <jni.h>
 
 #include <ctime>
+#include <string>
 
 #include "geometry/Stabilizer.h"
+#include "geometry/StabilizerDiag.h"
 #include "geometry/StabilizerTuning.h"
 
 // JNI bridge for 3D quaternion gyro video stabilisation (geometry/Stabilizer.h).
@@ -21,12 +23,14 @@ extern "C" JNIEXPORT void JNICALL Java_com_rawr_camera_video_NativeStabilizer_co
 extern "C" JNIEXPORT void JNICALL Java_com_rawr_camera_video_NativeStabilizer_pushGyro(JNIEnv*, jobject, jlong timeNs,
                                                                                      jfloat gx, jfloat gy, jfloat gz) {
     rawrcam::geometry::stabilizerEngine().pushGyro(int64_t(timeNs), float(gx), float(gy), float(gz));
+    rawrcam::geometry::stabilizerDiag().gyro(int64_t(timeNs), float(gx), float(gy), float(gz));
 }
 
 extern "C" JNIEXPORT void JNICALL Java_com_rawr_camera_video_NativeStabilizer_pushGravity(JNIEnv*, jobject,
                                                                                         jlong timeNs, jfloat gx,
                                                                                         jfloat gy, jfloat gz) {
     rawrcam::geometry::stabilizerEngine().pushGravity(int64_t(timeNs), float(gx), float(gy), float(gz));
+    rawrcam::geometry::stabilizerDiag().gravityAt(int64_t(timeNs), float(gx), float(gy), float(gz));
 }
 
 // Rawr 17U fork: the stabilisation was applied to a recorded frame in the last half second.
@@ -52,22 +56,50 @@ extern "C" JNIEXPORT void JNICALL Java_com_rawr_camera_video_NativeStabilizer_se
                                                                                       jboolean wideRoll,
                                                                                       jint lookaheadFrames,
                                                                                       jboolean oisDiagnostics,
-                                                                                      jboolean videoAeResponsive) {
+                                                                                      jboolean videoAeResponsive,
+                                                                                      jint gyroOffsetUs,
+                                                                                      jint lookaheadCapMs) {
     rawrcam::geometry::StabilizerTuning tuning;
     tuning.wideRoll = wideRoll == JNI_TRUE;
     tuning.lookaheadFrames = int(lookaheadFrames);
     tuning.oisDiagnostics = oisDiagnostics == JNI_TRUE;
     tuning.videoAeResponsive = videoAeResponsive == JNI_TRUE;
+    tuning.gyroOffsetUs = int(gyroOffsetUs);
+    tuning.lookaheadCapMs = int(lookaheadCapMs);
     rawrcam::geometry::setAppStabilizerTuning(tuning);
 }
 
-// What is actually used (app values with any adb property on top): {wideRoll, lookahead, diag, videoAe}.
+// What is actually used (app values with any adb property on top):
+// {wideRoll, lookahead, diag, videoAe, gyroOffsetUs, lookaheadCapMs}.
 extern "C" JNIEXPORT jintArray JNICALL Java_com_rawr_camera_video_NativeStabilizer_effectiveTuning(JNIEnv* env,
                                                                                                  jobject) {
     const auto t = rawrcam::geometry::stabilizerTuning();
-    const jint values[4] = {t.wideRoll ? 1 : 0, jint(t.lookaheadFrames), t.oisDiagnostics ? 1 : 0,
-                            t.videoAeResponsive ? 1 : 0};
-    jintArray out = env->NewIntArray(4);
-    if (out) env->SetIntArrayRegion(out, 0, 4, values);
+    const jint values[6] = {t.wideRoll ? 1 : 0, jint(t.lookaheadFrames), t.oisDiagnostics ? 1 : 0,
+                            t.videoAeResponsive ? 1 : 0, jint(t.gyroOffsetUs), jint(t.lookaheadCapMs)};
+    jintArray out = env->NewIntArray(6);
+    if (out) env->SetIntArrayRegion(out, 0, 6, values);
+    return out;
+}
+
+// Rawr 17U fork: stabilisation diagnostic log (geometry/StabilizerDiag.h), one per recording.
+extern "C" JNIEXPORT void JNICALL Java_com_rawr_camera_video_NativeStabilizer_diagBegin(JNIEnv* env, jobject,
+                                                                                      jstring header) {
+    std::string text;
+    if (header) {
+        const char* chars = env->GetStringUTFChars(header, nullptr);
+        if (chars) {
+            text = chars;
+            env->ReleaseStringUTFChars(header, chars);
+        }
+    }
+    rawrcam::geometry::stabilizerDiag().begin(text);
+}
+
+// The finished log as UTF-8 bytes (it can be tens of MB: no modified-UTF-8 string), or null when none ran.
+extern "C" JNIEXPORT jbyteArray JNICALL Java_com_rawr_camera_video_NativeStabilizer_diagFinish(JNIEnv* env, jobject) {
+    const std::string text = rawrcam::geometry::stabilizerDiag().finish();
+    if (text.empty()) return nullptr;
+    jbyteArray out = env->NewByteArray(jsize(text.size()));
+    if (out) env->SetByteArrayRegion(out, 0, jsize(text.size()), reinterpret_cast<const jbyte*>(text.data()));
     return out;
 }

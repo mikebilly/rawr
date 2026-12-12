@@ -20,6 +20,7 @@
 #include "tonemap_video_rgb10a2.h"
 #include "tonemap_video_rgba8.h"
 #include "geometry/Stabilizer.h"
+#include "geometry/StabilizerDiag.h"
 #include "geometry/StabilizerTuning.h"
 #include "camera/DigitalZoom.h"
 #include "video/VideoOutput.h"
@@ -77,6 +78,7 @@ std::optional<VideoFastPath::Warp> VideoRecorder::computeStabilizerWarp(bool fas
         tuningRecording_ = recording;
         lastValidMotion_ = {};  // never carry a correction over from the previous clip
         tuning_ = stabilizerTuning();
+        engine.setLookaheadCap(int64_t(tuning_.lookaheadCapMs) * 1'000'000);
     }
     geom.wideRoll = tuning_.wideRoll;
 
@@ -88,8 +90,15 @@ std::optional<VideoFastPath::Warp> VideoRecorder::computeStabilizerWarp(bool fas
     const float marginX = float(std::max(0, std::min(left, right)));
     const float marginY = float(std::max(0, std::min(top, bottom)));
 
-    const auto query = timing.cropQuery(geom.cropY, geom.sourceHeight, geom.rawHeight,
-                                        geom.levelHorizon && geom.turnShaderAvailable);
+    auto query = timing.cropQuery(geom.cropY, geom.sourceHeight, geom.rawHeight,
+                                  geom.levelHorizon && geom.turnShaderAvailable);
+    // Gyro <-> frame time offset (Stabilisation lab / debug.rawr.stab_gyro_offset_us): + reads later gyro.
+    const int64_t gyroOffsetNs = int64_t(tuning_.gyroOffsetUs) * 1000;
+    if (gyroOffsetNs != 0 && query.midTimeNs > 0) {
+        query.midTimeNs += gyroOffsetNs;
+        query.rowStartTimeNs += gyroOffsetNs;
+        query.rowEndTimeNs += gyroOffsetNs;
+    }
     if (geom.levelHorizon && geom.turnShaderAvailable) {
         if (query.midTimeNs - horizonScaleNs_ > 500'000'000 || query.midTimeNs < horizonScaleNs_) {
             horizonScale_ = computeHorizonLevelScale(geom.sourceWidth, geom.sourceHeight, marginX, marginY);
@@ -135,7 +144,54 @@ std::optional<VideoFastPath::Warp> VideoRecorder::computeStabilizerWarp(bool fas
                             ? roomRoll
                             : smoothedRoomRoll_ + (roomRoll - smoothedRoomRoll_) * envRecover;
     engine.setRoom(smoothedRoomX_, smoothedRoomY_, smoothedRoomRoll_);
-    if (!plan.active) return std::nullopt;
+    // Rawr 17U fork: stabilisation diagnostic log (geometry/StabilizerDiag.h), the plan as finally applied.
+    auto logDiag = [&](const StabilizerWarpPlan& p) {
+        auto& diag = stabilizerDiag();
+        if (!diag.active()) return;
+        StabDiagWarp w{};
+        w.row0MidBootNs = timing.row0MidExposureNs;
+        w.midNs = query.midTimeNs;
+        w.rowStartNs = query.rowStartTimeNs;
+        w.rowEndNs = query.rowEndTimeNs;
+        w.lookaheadNs = timing.lookaheadNs;
+        w.offsetNs = gyroOffsetNs;
+        w.bufferedLeadMs = motion.bufferedLeadMs;
+        w.valid = motion.valid;
+        w.held = heldMotion;
+        w.active = p.active;
+        w.subpixel = p.subpixel;
+        w.turn = p.horizonLevelling;
+        w.shakeX = motion.midShake.x;
+        w.shakeY = motion.midShake.y;
+        w.shakeZ = motion.midShake.z;
+        w.rawX = motion.rawIntegrated.x;
+        w.rawY = motion.rawIntegrated.y;
+        w.rawZ = motion.rawIntegrated.z;
+        w.lambda = p.dampingLambda;
+        w.targetLambda = targetMaxLambda;
+        w.shiftX = p.subpixel ? p.midShiftX : float(p.evenShiftX);
+        w.shiftY = p.subpixel ? p.midShiftY : float(p.evenShiftY);
+        w.rollRad = p.appliedRollRad;
+        w.marginX = marginX;
+        w.marginY = marginY;
+        w.roomX = smoothedRoomX_;
+        w.roomY = smoothedRoomY_;
+        w.roomRoll = smoothedRoomRoll_;
+        w.scale = p.scale;
+        w.focalPx = geom.focalPx;
+        w.cropX = geom.cropX;
+        w.cropY = geom.cropY;
+        w.srcW = geom.sourceWidth;
+        w.srcH = geom.sourceHeight;
+        w.outW = geom.outputWidth;
+        w.outH = geom.outputHeight;
+        w.sensorScale = geom.sensorScale;
+        diag.warp(w);
+    };
+    if (!plan.active) {
+        logDiag(plan);
+        return std::nullopt;
+    }
 
     if (!plan.subpixel) {
         // 1.5 px hysteresis on even-step crop shifts (1080p 2x reduction or non-fast-path 4K) prevents boundary toggle.
@@ -154,6 +210,7 @@ std::optional<VideoFastPath::Warp> VideoRecorder::computeStabilizerWarp(bool fas
         plan.evenShiftY = fallbackShift_[1];
     }
 
+    logDiag(plan);
     if (motion.valid) {
         __android_log_print(ANDROID_LOG_INFO, "RawrStab",
                             "STAB t=%lld want=%.2f,%.2f subpx=%d even=%d,%d room=%.0f,%.0f raw=%.2f,%.2f,%.3f "
