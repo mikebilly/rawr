@@ -1181,7 +1181,10 @@ std::optional<LensRoute> readLens(const Json& l, std::string* error) {
         }
         // The per-position correction: the 4x4 phase fit (reduced output) or the quad gain field (2x2
         // remosaic, imaging/QuadGainField.h); a Bayer photo stream ignores it.
-        if (photoBlock == 1.0) r.photoPhaseFit = false;
+        // Rawr 17U fork: also a single quad stream (block 2, no separate photo stream: 1x ISZ), whose stills are
+        // remosaiced from it: without the gain field and the disparity correction its out-of-focus areas striped
+        // (G1/G2 9% apart at a defocused lamp's edge, Dec 13).
+        if (photoBlock == 1.0 && block != 2.0) r.photoPhaseFit = false;
         if (const std::string order = c->str("colourOrder"); !order.empty()) {
             r.colourOrder = cfaOrderFromName(order);
             if (!r.colourOrder) {
