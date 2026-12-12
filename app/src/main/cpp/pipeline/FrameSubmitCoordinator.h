@@ -369,6 +369,11 @@ class FrameSubmitCoordinator final {
     std::atomic<int64_t> lookaheadDrainBudgetNs_{0};  // > 0 while a recording runs with a ring
     uint64_t lookaheadDrainLastPts_ = 0;
     bool lookaheadDrained_ = false;  // the stop point was reached: later ring output is not encoded
+    // Rawr 17U fork: warm-up frames pushed so far in this recording, and whether the next frame is one too. While
+    // the ring fills the viewfinder keeps its last picture (acquireSubmitSlot): showing the live warm-up frames
+    // and then the delayed ones replayed the first 0.17 s and snapped by the warp difference at the switch.
+    uint32_t lookaheadWarmupFrames_ = 0;
+    bool lookaheadHoldMonitor_ = false;
     // RAW16 through GLES when the driver's Vulkan refuses the camera buffer (vulkan/GlesRawBridge.h).
     rawrcam::vulkan::GlesRawBridge bridge_;
     // Set in configure(), read and cleared on the ingest thread.

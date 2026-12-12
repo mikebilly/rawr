@@ -966,4 +966,21 @@ inline StabilizerLiveFrameState& stabilizerLiveFrame() noexcept {
     return state;
 }
 
+// Rawr 17U fork: the idle video viewfinder is stabilised like the recording (RawDevelopRecorder computes it per frame,
+// PresentRecorder applies it), so OIS is off before a take and pressing record changes nothing on screen: OIS turning
+// off ~0.3 s into the clip moved the picture ~4 px/frame for 0.1 s (round 2, Dec 13), and the viewfinder zoomed in
+// by the stabilisation crop at the press. Source position for output o, in source UV:
+// n = (o - c) / f, p = rows * (n, 1), source = c + f * p.xy / p.z (the recorder's mid-slice homography).
+struct PresentStabilizerWarp {
+    bool active = false;
+    float cu = 0.5f, cv = 0.5f;  // record window centre (source UV)
+    float fu = 1.0f, fv = 1.0f;  // focal length / source width, / source height
+    std::array<float, 9> rows{1.0f, 0.0f, 0.0f, 0.0f, 1.0f, 0.0f, 0.0f, 0.0f, 1.0f};
+};
+// Set and cleared around one present on the render thread.
+inline PresentStabilizerWarp& presentStabilizerWarp() noexcept {
+    thread_local PresentStabilizerWarp warp;
+    return warp;
+}
+
 }  // namespace rawrcam::geometry

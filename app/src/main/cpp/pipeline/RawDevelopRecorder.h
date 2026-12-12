@@ -115,6 +115,8 @@ struct RawDevelopRecordInput {
     bool distortionCorrectionEnabled = false;
     // Video mode above 30 fps: frame inside the high-fps sensor mode's image area.
     bool videoHighFps = false;
+    // Rawr 17U fork: video mode, no recording: the viewfinder is gyro-stabilised like the recording will be.
+    bool idleVideoStabilize = false;
     // Multiframe on a buffer-direct frame: fills the ring straight from the import buffer where the bridge copy would
     // run, so the bridge is skipped (unset: the ring takes the bridge copy afterwards).
     std::function<void(VkBuffer buffer, uint32_t rowLengthPixels)> pushMultiframeFromBuffer{};

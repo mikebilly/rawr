@@ -289,6 +289,7 @@ rawrcam::video::VideoLookahead* FrameSubmitCoordinator::lookaheadForRecording() 
                 (void)vulkanContext_.waitIdle();
                 lookahead_.reset();
             }
+            lookaheadWarmupFrames_ = 0;  // a new ring fills again
             lookahead_ = std::make_unique<rawrcam::video::VideoLookahead>(
                 vulkanContext_.physicalDevice(), vulkanContext_.device(), config_.rawWidth, config_.rawHeight, count);
             lifecyclePort_.postDiagnostic("STAB_LOOKAHEAD active frames=" + std::to_string(count) +
@@ -317,6 +318,7 @@ rawrcam::video::VideoLookahead* FrameSubmitCoordinator::lookaheadForRecording() 
     lookaheadIntervalNs_ = 0.0;
     lookaheadIntervalRejects_ = 0;
     lookaheadDrained_ = false;
+    lookaheadWarmupFrames_ = 0;
     lookaheadDrainBudgetNs_.store(0, std::memory_order_relaxed);
     {
         // A drain left over from the previous recording (timed out mid-step) must not stop this one.
@@ -579,8 +581,10 @@ std::optional<FrameSubmitCoordinator::AcquiredSubmit> FrameSubmitCoordinator::ac
     // Recording above 30 fps: refresh the viewfinder on every other frame. The
     // recorded video is untouched; the skipped frames save the monitor write
     // in the tonemap plus the scopes/present pass (~1.2 ms GPU at 4K60).
-    const bool monitorThrottled =
-        videoIndex && videoHighFps_.load(std::memory_order_relaxed) && ((videoMonitorTick_++ & 1u) != 0u);
+    // Rawr 17U fork: the look-ahead ring is still filling (lookaheadHoldMonitor_): keep the last picture.
+    const bool monitorHeld = videoIndex && lookaheadHoldMonitor_;
+    const bool monitorThrottled = monitorHeld ||
+        (videoIndex && videoHighFps_.load(std::memory_order_relaxed) && ((videoMonitorTick_++ & 1u) != 0u));
     if (uiActive && !presentationPaused_ && !metadata.hidePreview && swapchainRenderer_.ready() && !slot->previewSubmitted &&
         !monitorThrottled) {
         uint32_t index = 0;
@@ -987,6 +991,7 @@ void FrameSubmitCoordinator::submitSplitVideoAndMonitor(const SubmitParams& para
         const std::array<float, 9>* renderAp1 = &cameraToAp1;
         const tonemap::TonemapParams* renderTone = &tone;
         rawrcam::video::VideoDemosaic::Frame delayedFrame{};
+        lookaheadHoldMonitor_ = false;
         if (auto* ring = lookaheadForRecording()) {
             auto timing = rawrcam::geometry::stabilizerLiveFrame().load();  // this frame's, just stored
             // With the engine off nothing was stored for this frame: no motion rather than the previous frame's.
@@ -1045,6 +1050,7 @@ void FrameSubmitCoordinator::submitSplitVideoAndMonitor(const SubmitParams& para
             delayed = due;
             if (!due) {
                 lookaheadWarmup = true;
+                if (!lookaheadDrained_) ++lookaheadWarmupFrames_;
             } else {
                 delayedFrame = due->frame;
                 delayedFrame.rawView = frame.rawView;  // unused (the ring buffer is read), but a live handle
@@ -1060,6 +1066,8 @@ void FrameSubmitCoordinator::submitSplitVideoAndMonitor(const SubmitParams& para
                 rawrcam::geometry::stabilizerLiveFrame().store(delayedTiming);
                 if (drain == 2 && due->encoderTimestampNs == lookaheadDrainLastPts_) lookaheadDrainLastDue = true;
             }
+            // push() returns nothing for the first frames() frames: hold the viewfinder while the next one is too.
+            lookaheadHoldMonitor_ = lookaheadWarmup && !lookaheadDrained_ && lookaheadWarmupFrames_ < ring->frames();
             if (!lookaheadDrained_ && drain == 0) {
                 const double interval = lookaheadIntervalNs_ > 0.0 ? lookaheadIntervalNs_ : 16666667.0;
                 lookaheadDrainBudgetNs_.store(int64_t(interval * double(ring->frames() + 2u)),
@@ -1389,6 +1397,12 @@ FrameSubmitCoordinator::RecordedSubmit FrameSubmitCoordinator::recordSubmitComma
                                  videoFrame, cameraToAp1, frameTonemapParams, performanceTracker_);
         };
     }
+    // Rawr 17U fork: the idle video viewfinder is stabilised too (RawDevelopRecorder): its frame timing and focal.
+    // Only with no recording at all (not a dropped recording frame): the recorder owns the engine's room then.
+    recordInput.idleVideoStabilize = !recordInput.recordPrimaryVideo && recordInput.videoCropOutWidth != 0 &&
+                                     config_.diagnosticMode == 0u && !(videoOutput_ && videoOutput_->ready());
+    if (recordInput.idleVideoStabilize)
+        markStabilizerFrame(metadata, params.timestampNs, config_.rawWidth, config_.rawHeight);
     const auto recordResult = resources_.recorder()->record(recordInput, pipelineAuditSubmitCount_);
     if (capturePort_.multiframeEnabled() && !recordResult.multiframePushed && !ringStarved) {
         capturePort_.recordMultiframeFrame(slot->command, slot->rawCopy.image, params.timestampNs, metadata,

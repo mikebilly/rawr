@@ -40,6 +40,19 @@ vec2 lensSource(vec2 s) {
     return c+d*vec2(pc.lensFx,pc.lensFy);
 }
 
+// Rawr 17U fork: lensWarp 2 = the idle video viewfinder's gyro stabilisation (geometry::PresentStabilizerWarp), in
+// the lens fields: centre (lensCx, lensCy) and focal (lensFx, lensFy) in source UV, then the 3x3 rows in lensFxOut,
+// lensFyOut, k1, k2, p1, p2, k3, k4, k5. Never with the lens undistort (a recording with it is not stabilised).
+vec2 stabSource(vec2 s) {
+    vec2 c=vec2(pc.lensCx,pc.lensCy);
+    vec2 f=vec2(pc.lensFx,pc.lensFy);
+    vec3 n=vec3((s-c)/f,1.0);
+    vec3 p=vec3(dot(vec3(pc.lensFxOut,pc.lensFyOut,pc.k1),n),
+                dot(vec3(pc.k2,pc.p1,pc.p2),n),
+                dot(vec3(pc.k3,pc.k4,pc.k5),n));
+    return c+f*p.xy/max(p.z,0.25);
+}
+
 void main(){
     if(pc.diagnosticMode == 1u){
         ivec2 c = ivec2(gl_FragCoord.xy) / 32;
@@ -91,7 +104,8 @@ void main(){
     }
     if((pc.lensMirror & 1u) != 0u) s.x=1.0-s.x;
     if((pc.lensMirror & 2u) != 0u) s.y=1.0-s.y;
-    if(pc.lensWarp != 0u) s=lensSource(s);
+    if(pc.lensWarp == 2u) s=stabSource(s);
+    else if(pc.lensWarp != 0u) s=lensSource(s);
 
     // 100+ is an application-owned auxiliary texture (scope). The same
     // aspect-fit mapping is used so waveform grids and vectorscope circles are
