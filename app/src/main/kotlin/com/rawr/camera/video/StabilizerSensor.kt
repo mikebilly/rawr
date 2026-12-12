@@ -152,7 +152,7 @@ internal class StabilizerSensor(context: Context) : SensorEventListener {
         val LOOKAHEAD_CAP_CHOICES = listOf(150, 250, 333)
         /** Gyro <-> frame time offset (us); + uses later gyro. Measured from the diagnostic log. */
         val GYRO_OFFSET_CHOICES = listOf(-10_000, -5_000, 0, 5_000, 10_000, 15_000, 20_000)
-        /** Crop zoom for margin room; 0 = the Stabilisation mode's own (Standard 1.10x, Strong 1.14x). */
+        /** Crop zoom for margin room; 0 = the Stabilisation mode's own (Standard 1.20x, Strong 1.25x). */
         val CROP_CHOICES = listOf(0f, 1.10f, 1.15f, 1.20f, 1.25f)
 
         data class Lab(
@@ -224,7 +224,10 @@ internal class StabilizerSensor(context: Context) : SensorEventListener {
         /** Adaptive SO(3) smoothing time constant: Standard (1.8 s) handles steady, walking, running & pans; Strong (2.4 s) is extra locked-in. */
         fun smoothingSeconds(mode: Int): Float = if (mode >= 2) 2.4f else 1.8f
 
-        /** Extra crop zoom for margin room: Standard 1.10x (~293 px X / ~297 px Y at 4K60), Strong 1.14x (~355 px). */
-        fun zoomFactor(mode: Int): Float = if (mode >= 2) 1.14f else 1.10f
+        /**
+         * Extra crop zoom for margin room: Standard 1.20x, Strong 1.25x (the native cap). Device clips (Dec 12): at
+         * 1.10x walking kept ~1.8x the stock camera's slow sideways sway; at 1.20x it matched stock.
+         */
+        fun zoomFactor(mode: Int): Float = if (mode >= 2) 1.25f else 1.20f
     }
 }

@@ -372,7 +372,7 @@ private fun StabilisationLabGroup() {
             value = if (lab.cropZoom == 0f) "Mode default" else "%.2fx".format(lab.cropZoom),
             supportingText = "Extra zoom that leaves room to move the frame in. More room means less sliding at " +
                 "the edges and fewer moments where the shake gets through; stock cameras crop about 1.2x. " +
-                "Default is Standard 1.10x, Strong 1.14x."
+                "Default is Standard 1.20x, Strong 1.25x."
         )
         CompactChoiceRow(
             com.rawr.camera.video.StabilizerSensor.CROP_CHOICES,

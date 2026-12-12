@@ -532,8 +532,13 @@ class StabilizerEngine {
             softAndClamp(shake.z, pullVec.z, limRoll, 0.5f);
         }
         if (pulled) {
-            qSmooth_ = (qSmooth_ * Quat::expMap(pullVec)).normalized();
-            qStage1_ = Quat::slerp(qStage1_, qSmooth_, 0.35f);
+            // Both stages move by the same pull, so the cascade keeps its own lag. (Pulling stage 1 35% onto the
+            // smoothed path on every pulled sample froze the smoother: the cubic pull is non-zero for any shake, so
+            // that ran on nearly every gyro sample and slowed pitch/yaw following ~100x. Seen on 17U device logs,
+            // Dec 12: the hold-still clip's path never caught up with a 0.08 deg/s drift.)
+            const Quat pullQ = Quat::expMap(pullVec);
+            qSmooth_ = (qSmooth_ * pullQ).normalized();
+            qStage1_ = (qStage1_ * pullQ).normalized();
         }
 
         pushSampleLocked({p.timeNs, p.qCam, qSmooth_, p.qEis, p.horizonTilt, p.horizonValid, p.rawIntegrated});

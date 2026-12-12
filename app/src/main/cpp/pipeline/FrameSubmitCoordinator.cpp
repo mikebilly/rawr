@@ -108,6 +108,20 @@ void markStabilizerFrame(const rawrcam::metadata::FrameMetadataSnapshot& metadat
         if (focalMm > 0.0f && activeWidthMm > 0.0f) {
             focalPx = focalMm / activeWidthMm * float(rawWidth);
         }
+        // Rawr 17U fork: the lens's own calibration (LENS_INTRINSIC_CALIBRATION fx, active-array pixels) when it
+        // has one: the nominal focal length was 3.4% short on the 17U 1x (2722 vs 2816 px; the video measured
+        // ~2800 px/rad, Dec 12). Scaled by the frame's focal length over the nominal one for zoom lenses.
+        const auto& in = c->lensIntrinsicCalibration;
+        const uint32_t activeW = rawrcam::metadata::validRect(c->geometry.activeArray)
+                                     ? rawrcam::metadata::rectWidth(c->geometry.activeArray)
+                                     : c->geometry.pixelArrayWidth;
+        const float nominalMm = !c->availableFocalLengthsMm.empty() ? c->availableFocalLengthsMm.front() : 0.0f;
+        if (in.size() == 5 && in[0] > 0.0f && activeW > 0 && focalPx > 0.0f) {
+            const float zoomRatio = (nominalMm > 0.0f && focalMm > 0.0f) ? focalMm / nominalMm : 1.0f;
+            const float calibrated = in[0] * float(rawWidth) / float(activeW) * zoomRatio;
+            // Only a plausible calibration (within 15% of the nominal one) replaces it.
+            if (std::fabs(calibrated / focalPx - 1.0f) < 0.15f) focalPx = calibrated;
+        }
     }
     if (logging) {
         // Rawr 17U fork: stabilisation diagnostic log (geometry/StabilizerDiag.h).

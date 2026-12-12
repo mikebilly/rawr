@@ -314,6 +314,31 @@ void testWideRollBudget() {
     }
 }
 
+void testSmootherFollowsSlowDriftUnderTremor() {
+    // Hand-held "still": 0.012 rad/s tremor on pitch/yaw and a slow drift. The smoothed path must keep following
+    // the drift. (The edge pull used to slerp stage 1 onto the smoothed path on every sample with any shake, which
+    // froze pitch/yaw following ~100x: on 17U device logs the path never caught up with the camera.)
+    StabilizerEngine engine;
+    engine.setEnabled(true);
+    engine.setConfig(1.8f, false);
+    engine.setRoom(0.09f, 0.08f, 0.08f);
+    std::uint32_t seed = 12345u;
+    auto noise = [&]() {
+        seed = seed * 1664525u + 1013904223u;
+        return (float(seed >> 8) / float(1u << 24)) * 2.0f - 1.0f;
+    };
+    int64_t t = 1'000'000'000LL;
+    for (int i = 0; i < 460 * 20; ++i, t += 2'170'000LL) {
+        engine.pushGyro(t, 0.02f * noise(), 0.02f * noise() + 0.004f, 0.0f);  // 0.004 rad/s drift on device y
+    }
+    const auto m = engine.sampleFrame({t, t, t, false});
+    assert(m.valid && m.midShake.finite());
+    // After 20 s the camera has drifted ~0.08 rad; the smoothed path lags it by about rate x tau (~0.007 rad).
+    std::printf("drift follow: raw=%g,%g shake=%g,%g\n", double(m.rawIntegrated.x), double(m.rawIntegrated.y),
+                double(m.midShake.x), double(m.midShake.y));
+    assert(std::fabs(m.midShake.x) + std::fabs(m.midShake.y) < 0.02f);
+}
+
 void testLookaheadAnticipatesAndReducesPanLag() {
     // 1.5 s still, then a steady 0.5 rad/s yaw pan. All gyro data is in (the recorder renders late).
     StabilizerEngine engine;
@@ -379,6 +404,7 @@ int main() {
     testRollingShutterWhipPanAndMarginGuarantee();
     testHorizonLevellingAnd1080pFallback();
     testWideRollBudget();
+    testSmootherFollowsSlowDriftUnderTremor();
     testLookaheadAnticipatesAndReducesPanLag();
     testTuningClamp();
     std::puts("stabilizer_test: ALL PASSED");
