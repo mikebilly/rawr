@@ -1,3 +1,4 @@
+#include <sys/system_properties.h>
 #include "video/VideoRecorder.h"
 #include "video/VideoPathState.h"
 
@@ -210,6 +211,21 @@ std::optional<VideoFastPath::Warp> VideoRecorder::computeStabilizerWarp(bool fas
         plan.evenShiftY = fallbackShift_[1];
     }
 
+    // Rawr 17U fork, debug.rawr.stab_apply=0: everything computed and logged, nothing applied (an OIS measurement
+    // clip: the picture then moves by the rotation minus the OIS only). Read once a second.
+    {
+        static int64_t checkedNs = 0;
+        static bool apply = true;
+        if (query.midTimeNs - checkedNs > 1'000'000'000 || query.midTimeNs < checkedNs) {
+            checkedNs = query.midTimeNs;
+            char value[PROP_VALUE_MAX] = {};
+            apply = !(__system_property_get("debug.rawr.stab_apply", value) > 0 && value[0] == '0');
+        }
+        if (!apply) {
+            logDiag(plan);
+            return std::nullopt;
+        }
+    }
     logDiag(plan);
     if (motion.valid) {
         __android_log_print(ANDROID_LOG_INFO, "RawrStab",
