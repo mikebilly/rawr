@@ -166,6 +166,9 @@ class FrameSubmitCoordinator final {
     void setDistortionCorrectionEnabled(bool enabled) noexcept {
         distortionCorrectionEnabled_.store(enabled, std::memory_order_relaxed);
     }
+    [[nodiscard]] bool distortionCorrectionEnabled() const noexcept {
+        return distortionCorrectionEnabled_.load(std::memory_order_relaxed);
+    }
     void setHighlightMethod(uint32_t method, float threshold, float compression) noexcept {
         highlightMethod_ = method;
         highlightThreshold_ = threshold;

@@ -33,6 +33,7 @@
 #include "capture/BurstLimits.h"
 #include "capture/multiframe/FullSizeBaseFrame.h"
 #include "imaging/BinnedCorner.h"
+#include "geometry/Stabilizer.h"
 #include "imaging/CfaRemosaic.h"
 #include "imaging/CfaRemosaicFast.h"
 #include "imaging/FrameLimits.h"
@@ -445,8 +446,28 @@ rawrcam::geometry::SourceCropRect SessionEngine::previewVideoCropRectLocked() co
     if (full.width == 0) return crop;
     auto scaled = rawrcam::video::scaleVideoSourceRect(full, rawW, rawH, previewW, previewH);
     if (scaled.width == 0) return crop;
-    // The window the preview presents: mirrored with the lens, as RawDevelopRecorder passes it.
     const uint32_t mirror = lastCameraContext_ ? lastCameraContext_->profileMirror : 0u;
+    // Rawr 17U fork: the gyro stabilisation zooms the video viewfinder and the recording into the window's centre
+    // (stabZoom, 1.20x Standard; RawDevelopRecorder idleStabilizerWarp, solveStabilizerWarp): face boxes and
+    // tap-to-focus map through that zoom too (they sat off-centre and too small). The per-frame shake correction
+    // (a few pixels) is left out.
+    const auto& engine = rawrcam::geometry::stabilizerEngine();
+    // Not where the viewfinder is shown unstabilised: lens undistort (RawDevelopRecorder) or a mirrored lens.
+    const bool undistorted = realtime_.coordinator().distortionCorrectionEnabled() && lastCameraContext_ &&
+                             lastCameraContext_->profileDistortion;
+    if (engine.enabled() && mirror == 0u && !undistorted && !full.resample && !full.reduceCfa &&
+        engine.stabZoom() > 1.0f) {
+        const float z = std::min(engine.stabZoom(), 1.25f);
+        const uint32_t w = uint32_t(float(scaled.width) / z) & ~1u;
+        const uint32_t h = uint32_t(float(scaled.height) / z) & ~1u;
+        if (w >= 2 && h >= 2) {
+            scaled.x += (scaled.width - w) / 2u;
+            scaled.y += (scaled.height - h) / 2u;
+            scaled.width = w;
+            scaled.height = h;
+        }
+    }
+    // The window the preview presents: mirrored with the lens, as RawDevelopRecorder passes it.
     scaled = rawrcam::video::mirrorVideoSourceRect(scaled, previewW, previewH,
                                                    (mirror & rawrcam::geometry::kLensMirrorHorizontal) != 0u,
                                                    (mirror & rawrcam::geometry::kLensMirrorVertical) != 0u);

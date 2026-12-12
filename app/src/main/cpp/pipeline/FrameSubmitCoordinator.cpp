@@ -1693,6 +1693,14 @@ bool FrameSubmitCoordinator::submitAhb(uint64_t timestampNs, rawrcam::imaging::R
     if (lookahead_ && !videoReady && ++lookaheadIdleFrames_ > 4 * rawrcam::imaging::kRealtimeFramesInFlight + 8) {
         releaseLookahead();  // waits for the GPU: the count alone does not prove the last reader finished
     }
+    // Rawr 17U fork: build the ring on the press, during the encoder's pre-roll (frames before its start are not
+    // recorded), not on the first recorded frame: the 40-90 ms build there stalled the slots and every clip lost
+    // 2-4 frames at its start (VIDEO_START_DIAG noSlot=3-4, Dec 13). lookaheadForRecording latches the recording,
+    // so its first frame finds the ring built and empty.
+    if (videoReady && videoOutput_->stampsPresentTime() && lookaheadRecording_ != videoOutput_->startedAtNs() &&
+        encoderTimestampNs(metadata, timestampNs) < videoOutput_->startedAtNs()) {
+        (void)lookaheadForRecording();
+    }
 
     if (metadata.cameraContext && metadata.cameraContext->guardStillExposure && !metadata.optimizedStillRequestId) {
         lifecyclePort_.observePreviewBlackFloor(metadata, rawrcam::imaging::sampleRawBlackFloor(
