@@ -253,6 +253,10 @@ class SessionEngine {
     // spot-AE, and face-box mapping. Call with mu_ held. Identity (disabled)
     // unless video mode armed with a valid in-sensor output size.
     rawrcam::geometry::SourceCropRect previewVideoCropRectLocked() const;
+    // Rawr 17U fork: frame (RAW buffer) minus camera (active array) position, normalized: a 60 fps mode fills only
+    // part of the buffer (image.cropEdgesHighFps) with the centre of the sensor, while faces and AF regions are in
+    // full active-array coordinates.
+    rawrcam::geometry::NormalizedPoint frameFromActiveShiftLocked() const;
     void shutdown();
     bool setPresentationSurface(JNIEnv* env, jobject surfaceObj, int displayRotationDegrees);
     uint64_t cameraSetupGeneration_ = 0;
