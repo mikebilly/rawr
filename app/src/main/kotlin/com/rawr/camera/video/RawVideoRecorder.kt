@@ -35,11 +35,16 @@ class RawVideoRecorder(private val context: Context, private val preview: RawPre
     private var audio: AudioRecord? = null
     private var audioThread: Thread? = null
     @Volatile private var audioOn = false
+    // Rawr 17U fork: the Gyroflow log (Settings > Video, as HEVC and APV): <clip>.gcsv beside the .rraw, copied into
+    // the CinemaDNG folder by the conversion, so a RAW clip can be stabilised in Gyroflow.
+    private var gyroLog: GyroflowLogger? = null
+    private var clipName = ""
     override val isRecording: Boolean get() = running
     override val outputUri: Uri? get() = uri
 
     @SuppressLint("MissingPermission")
-    @Synchronized fun start(fps: Int, deviceRotationDegrees: Int, mode: String, aspect: String, startTone: Boolean) {
+    @Synchronized fun start(fps: Int, deviceRotationDegrees: Int, mode: String, aspect: String, startTone: Boolean,
+                            gyroflowLog: Boolean = false, distortionCorrection: Boolean = false) {
         check(!running) { "Video recording already active" }
         val rotation = preview.videoRotationDegrees(deviceRotationDegrees)
         check(rotation >= 0) { "Camera orientation is not ready for recording" }
@@ -66,9 +71,15 @@ class RawVideoRecorder(private val context: Context, private val preview: RawPre
             val fd = requireNotNull(context.contentResolver.openFileDescriptor(requireNotNull(uri), "rw"))
                 .use { it.detachFd() }
             val header = header(snapshot, chosen, rotation, mode, aspect, captureTime.wallClockUnixMillis)
+            // Rawr 17U fork: Settings > Video's distortion correction: the CinemaDNGs then carry the lens profile's
+            // distortion (snapshot.profileDistortion) as WarpRectilinear, as the photos' DNGs do.
+            header.put("distortionCorrection", distortionCorrection)
             // The largest frame: 16 bits per pixel (a RAW10 stream needs less). The recorded area: RawVideoArea.
             val area = RawVideoArea.of(snapshot, chosen)
             header.put("area", JSONObject().put("x", area.x).put("width", area.width).put("rows", area.rows))
+            // Rawr 17U fork: the raw-frame area the lens shading maps in the META records span (the image: the whole
+            // width, the rows above the mode's padding).
+            header.put("shadingMapArea", JSONObject().put("x", 0).put("y", 0).put("width", rawWidth).put("height", area.rows))
             check(RawVideoNative.nativeStart(fd, header.toString(), rawWidth.toLong() * rawHeight * 2, chosen,
                     area.rows, area.width, area.x)) {
                 "RAW writer did not start"
@@ -80,6 +91,10 @@ class RawVideoRecorder(private val context: Context, private val preview: RawPre
                 RawVideoNative.nativeViewfinderHidden()
             }
             startAudio()
+            clipName = name
+            if (gyroflowLog) {
+                gyroLog = GyroflowLogger(context).takeIf { it.start(name, "RAWR ${BuildConfig.VERSION_NAME}") }
+            }
             android.util.Log.i("RawrRawVideo",
                 "RAW video $rawWidth x $rawHeight at $chosen fps, area ${area.width}x${area.rows} from column ${area.x} -> $name ${thermal()}")
         } catch (error: Throwable) {
@@ -182,6 +197,7 @@ class RawVideoRecorder(private val context: Context, private val preview: RawPre
         runCatching { preview.setRawVideoMonitorActive(false) }
         val result = runCatching { JSONObject(RawVideoNative.nativeStop()) }.getOrDefault(JSONObject())
         android.util.Log.i("RawrRawVideo", "RAW video stopped: $result ${thermal()}")
+        saveGyroLog(result)
         runCatching { preview.endVideoFps() }
         val target = uri
         if (target != null) {
@@ -192,6 +208,38 @@ class RawVideoRecorder(private val context: Context, private val preview: RawPre
         }
         check(result.optBoolean("ok")) {
             "RAW recording failed: ${result.optJSONObject("stats")?.optString("failure")}"
+        }
+    }
+
+    /**
+     * The Gyroflow log as Documents/Rawr RAW/<clip>.gcsv, its t = 0 at the first recorded frame (the CinemaDNG's
+     * frame 0; the DNGs keep real time, missed frames filled). A failed log never fails the recording.
+     */
+    private fun saveGyroLog(result: JSONObject) {
+        val logger = gyroLog ?: return
+        gyroLog = null
+        val raw = logger.stop() ?: return
+        runCatching {
+            val stats = result.optJSONObject("stats")
+            val firstNs = stats?.optLong("firstFrameNs", 0L) ?: 0L
+            check(result.optBoolean("ok") && firstNs > 0) { "no recording to sync to" }
+            val log = logger.retime(raw, Gcsv.VideoTimeline(firstNs / 1000, 1.0))
+            try {
+                val values = ContentValues().apply {
+                    put(MediaStore.Files.FileColumns.DISPLAY_NAME, Gcsv.sidecarName(clipName))
+                    // Not text/csv: MediaStore would add ".csv" (<clip>.gcsv.csv, which Gyroflow and the conversion miss).
+                    put(MediaStore.Files.FileColumns.MIME_TYPE, "application/octet-stream")
+                    put(MediaStore.Files.FileColumns.RELATIVE_PATH, "Documents/Rawr RAW")
+                }
+                val uri = checkNotNull(context.contentResolver.insert(MediaStore.Files.getContentUri("external"), values))
+                checkNotNull(context.contentResolver.openOutputStream(uri)).use { out -> log.inputStream().use { it.copyTo(out) } }
+                android.util.Log.i("RawrRawVideo", "RAW video Gyroflow log saved: ${Gcsv.sidecarName(clipName)}")
+            } finally {
+                log.delete()
+            }
+        }.onFailure {
+            raw.delete()
+            android.util.Log.w("RawrRawVideo", "RAW video Gyroflow log not saved: ${it.message}")
         }
     }
 

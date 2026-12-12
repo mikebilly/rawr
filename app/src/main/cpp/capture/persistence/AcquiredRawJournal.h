@@ -17,7 +17,9 @@ class AcquiredRawJournal {
     ~AcquiredRawJournal();
     AcquiredRawJournal(const AcquiredRawJournal&) = delete;
     AcquiredRawJournal& operator=(const AcquiredRawJournal&) = delete;
-    void append(const std::vector<uint8_t>& pixels);
+    void append(const std::vector<uint8_t>& pixels) { append(pixels.data(), pixels.size()); }
+    // One frame of exactly the journal's frame bytes, from any memory (e.g. a mapped GPU result).
+    void append(const uint8_t* pixels, size_t size);
     // One frame fewer will be appended (the camera returned an unusable one).
     // Safe beside an append running on another thread (the writes overlap the next frame's work).
     void dropExpected() {

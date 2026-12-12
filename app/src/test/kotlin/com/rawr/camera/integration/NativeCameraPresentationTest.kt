@@ -312,12 +312,12 @@ class NativeCameraPresentationTest {
 
     @Test
     fun nativeLensIsAdoptedWhenNothingOrAnUnknownLensIsSelected() {
-        val lenses = listOf("14" to "14", "35" to "35")
+        val lenses = listOf(LensCapability("14", "14", cameraId = "4"), LensCapability("35", "35", cameraId = "3"))
         val fresh = CaptureUiState(NativeCapabilityProjection.pending(), selectedLensId = "")
         val adopted = NativeCaptureSnapshotPresentation().prepare(fresh, snapshot().copy(lensId = "14", profileLenses = lenses))!!
             .project(fresh, 0, 0)
         assertEquals("14", adopted.selectedLensId)
-        assertEquals(listOf("14", "35"), adopted.capabilities.lenses.map { it.id })
+        assertEquals(lenses, adopted.capabilities.lenses)
         // The selected lens was renamed away: native fell back to its first lens.
         val renamed = CaptureUiState(NativeCapabilityProjection.pending(), selectedLensId = "main")
         assertEquals(

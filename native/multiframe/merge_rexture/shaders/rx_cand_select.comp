@@ -1,4 +1,5 @@
 #version 450
+#extension GL_EXT_control_flow_attributes : require
 #extension GL_GOOGLE_include_directive : enable
 // Rexture alignment, levels 1..3: initial flow of every fine tile by candidate upsampling (Monte Carlo-calibrated,
 // IPOL 2021 Alg. 1): the coarse tile's displacement, the nearest coarse tile's in each spatial direction, and the bilinear
@@ -14,6 +15,9 @@ layout(set = 0, binding = 0, r32f) readonly uniform image2D refI;
 layout(set = 0, binding = 1, r32f) readonly uniform image2D movI;
 layout(set = 0, binding = 2, rg32f) readonly uniform image2D coarseI;
 layout(set = 0, binding = 3, rg32f) writeonly uniform image2D flowI;
+#ifdef RX_LEAN
+layout(set = 0, binding = 4, rgba32f) readonly uniform image2D tilesI;
+#endif
 layout(push_constant) uniform P {
     int repeat;      // fine tiles per coarse tile in each direction, times 2 (reference: scale * coarse_ts / 16)
     float scale;     // flow scale between the levels
@@ -41,11 +45,25 @@ float movBilinear(vec2 pos, ivec2 movMax) {   // clamped sampling, as the intege
 #endif
 
 shared vec4 sCost[64];
+shared float sMean[64];
+
+#ifdef RX_LEAN
+// Each lane owns four partial sums. Storing each pair before the next
+// addition keeps the original FP32 rounding order on Adreno and Metal.
+void reduceFour(int i, int stride) {
+    int j = i + stride;
+    sCost[i] += sCost[i + 2 * stride];
+    sCost[j] += sCost[j + 2 * stride];
+    sCost[i] += sCost[j];
+    sMean[i] += sMean[i + 2 * stride];
+    sMean[j] += sMean[j + 2 * stride];
+    sMean[i] += sMean[j];
+}
+#endif
+
 shared uint sAmb;
-shared vec4 sBest;
 shared float sHi[4 * 64];
 shared float sLo[4 * 64];
-shared float sMean[64];
 
 void axisIndices(int idx, int nc, out int nb, out int other) {
     float g = (float(idx) + 0.5) / float(p.repeat);
@@ -79,6 +97,23 @@ void main() {
     vec2 bil = (top * (1.0 - f.y) + bot * f.y) * p.scale;
     c[3] = bil / p.scale;
 
+#ifdef RX_LEAN
+    // Block matching replaces the fractional prior on mode-2 tiles with an integer search result.
+    // Skip scoring when every possible winner starts that search at the same pixel. Exclude half
+    // ties so this works with both rounding rules used by the block matchers.
+    bool skip = c[0] * p.scale == bil && c[1] * p.scale == bil && c[2] * p.scale == bil;
+    if (!skip && imageLoad(tilesI, t).w == 2.0) {
+        vec2 center = roundEven(bil);
+        vec2 extent = max(abs(bil - center), abs(c[0] * p.scale - center));
+        extent = max(extent, max(abs(c[1] * p.scale - center), abs(c[2] * p.scale - center)));
+        skip = all(lessThan(extent, vec2(0.5)));
+    }
+    if (skip) {
+        if (tid == 0) imageStore(flowI, t, vec4(bil, 0.0, 0.0));
+        return;
+    }
+#endif
+
     // Pass 1: fp32 costs. Candidates that map to the same integer shift have identical costs, so only tiles where two
     // different shifts come within 1e-4 relative of each other are summed again in float-float (reference float64 order).
     ivec2 shift[4];
@@ -90,13 +125,20 @@ void main() {
             ivec2 q = t * 16 + l + ivec2(8 * i, 8 * j);
             float refv = imageLoad(refI, q).x;
             meanSum += refv;
-            for (int k = 0; k < 4; ++k)
+            [[unroll]] for (int k = 0; k < 4; ++k)
                 cost32[k] += abs(refv - (FRAC_ON ? movBilinear(vec2(q) + c[k] * p.scale, movMax)
                                                          : imageLoad(movI, clamp(q + shift[k], ivec2(0), movMax)).x));
         }
     sCost[tid] = cost32;
     sMean[tid] = meanSum;
     barrier();
+#ifdef RX_LEAN
+    if (tid < 16) reduceFour(tid, 16);
+    barrier();
+    if (tid < 4) reduceFour(tid, 4);
+    barrier();
+    if (tid == 0) reduceFour(0, 1);
+#else
     for (int s = 32; s > 0; s >>= 1) {
         if (tid < s) {
             sCost[tid] += sCost[tid + s];
@@ -104,17 +146,18 @@ void main() {
         }
         barrier();
     }
-    if (tid == 0) {
-        vec4 c4 = sCost[0];
-        bool amb = false;
-        for (int i = 0; i < 4; ++i)
-            for (int j = i + 1; j < 4; ++j)
-                if (EXACT_ON && shift[i] != shift[j] && abs(c4[i] - c4[j]) <= 1e-4 * max(max(c4[i], c4[j]), 1e-12)) amb = true;
-        sAmb = amb ? 1u : 0u;
-        sBest = c4;
+#endif
+    if (EXACT_ON) {
+        if (tid == 0) {
+            vec4 c4 = sCost[0];
+            bool amb = false;
+            for (int i = 0; i < 4; ++i)
+                for (int j = i + 1; j < 4; ++j)
+                    if (shift[i] != shift[j] && abs(c4[i] - c4[j]) <= 1e-4 * max(max(c4[i], c4[j]), 1e-12)) amb = true;
+            sAmb = amb ? 1u : 0u;
+        }
+        barrier();
     }
-    barrier();
-    vec4 exact = sBest;           // (hi) costs; replaced below when ambiguous
     if (EXACT_ON && sAmb != 0u) {
         float hi[4] = float[4](0.0, 0.0, 0.0, 0.0), lo[4] = float[4](0.0, 0.0, 0.0, 0.0);
         for (int j = 0; j < 2; ++j)
@@ -157,6 +200,7 @@ void main() {
                 }
             cBil = sHi[3 * 64] + sLo[3 * 64] - (best + bestLo);
         } else {
+            vec4 exact = sCost[0];
             float best = exact.x;
             for (int k = 1; k < 4; ++k)
                 if (exact[k] < best) {

@@ -1,8 +1,13 @@
+#include "capture/multiframe/CpuFlowAligner.h"
+#include "capture/multiframe/MultiframeReadbackPolicy.h"
 #include "diagnostics/timing/CaptureStageTimer.h"
 #include <android/log.h>
+#include <fcntl.h>
+#include <unistd.h>
 #include <rawr/raw_multiframe_output/MultiframeOutputAdapter.h>
 
 #include <chrono>
+#include <cstdio>
 #include <cstring>
 #include <fstream>
 #include <stdexcept>
@@ -57,8 +62,9 @@ CaptureJob makeBurstJob(multiframe::MultiframeWorkItem& work) {
     for (auto& f : burst.frames) job.parameters.push_back(f.parameters);
     return job;
 }
-void saveBurstFrames(const std::string& path, CaptureJob& job, multiframe::FrozenBurst& burst, std::uint64_t requestId,
-                     const vulkan::VulkanContext& vk, std::mutex& mutex) {
+multiframe::JournalTimings saveBurstFrames(const std::string& path, CaptureJob& job, multiframe::FrozenBurst& burst,
+                                           std::uint64_t requestId, const vulkan::VulkanContext& vk, std::mutex& mutex,
+                                           multiframe::CpuFlowAligner* cpuFlow) {
     const auto started = std::chrono::steady_clock::now();
     double readbackMs = 0.0;
     if (burst.acquiredJournal) {
@@ -69,7 +75,7 @@ void saveBurstFrames(const std::string& path, CaptureJob& job, multiframe::Froze
             ANDROID_LOG_INFO, "RawrCamNative",
             "BURST_SAVE requestId=%llu frames=%zu source=acquisition_journal payloadRewrittenBytes=0 totalMs=%.1f",
             static_cast<unsigned long long>(requestId), burst.frames.size(), totalMs);
-        return;
+        return {true, totalMs, 0.0, false, false};
     }
     // CPU-held frames are journaled straight from their source (no GPU readback).
     if (burst.cpuFrame) {
@@ -84,9 +90,10 @@ void saveBurstFrames(const std::string& path, CaptureJob& job, multiframe::Froze
         __android_log_print(ANDROID_LOG_INFO, "RawrCamNative",
             "BURST_SAVE requestId=%llu frames=%zu source=cpu totalMs=%.1f readMs=%.1f",
             static_cast<unsigned long long>(requestId), burst.frames.size(), totalMs, readMs);
-        return;
+        return {true, totalMs, readMs, false, false};
     }
     rawr::raw_multiframe_output::MultiframeOutputAdapter adapter;
+    adapter.setPreferCachedReadback(multiframe::multiframeCopyFixes());
     adapter.initialize(
         vk.physicalDevice(), vk.device(), vk.queueFamily(),
         [&](const VkSubmitInfo& info, VkFence fence) {
@@ -94,18 +101,38 @@ void saveBurstFrames(const std::string& path, CaptureJob& job, multiframe::Froze
             check(vkQueueSubmit(vk.queue(), 1, &info, fence));
         },
         job.frame.width, job.frame.height);
-    save(path, job, [&](size_t i) {
-        const auto begin = std::chrono::steady_clock::now();
-        auto pixels = adapter.readBase(burst.frames[i].raw.image).pixels;
-        readbackMs += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - begin).count();
-        return pixels;
-    });
+    // CPU alignment (trial): the reference first, out of journal order, so that companions can be aligned as they come.
+    if (cpuFlow) {
+        std::vector<uint8_t> reference;
+        adapter.readBaseInto(burst.frames[burst.referenceIndex].raw.image, reference);
+        cpuFlow->offerReference(reference);
+    }
+    // Frame i+1 is read back while frame i is written: the journal has to be durable before the merge's outputs.
+    // The writer stores each frame straight from the adapter's mapped readback (two slots); the CPU-alignment trial
+    // needs its own copy, so it keeps the vector path (as does debug.rawr.mf_copy_fixes=0, for A/B).
+    if (!cpuFlow && multiframe::multiframeCopyFixes()) {
+        saveOverlappedSlots(path, job, [&](size_t i, unsigned slot) {
+            const auto begin = std::chrono::steady_clock::now();
+            const uint8_t* pixels = adapter.readBaseToSlot(burst.frames[i].raw.image, slot);
+            readbackMs += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - begin).count();
+            return pixels;
+        });
+    } else {
+        saveOverlapped(path, job, [&](size_t i, std::vector<uint8_t>& pixels) {
+            const auto begin = std::chrono::steady_clock::now();
+            adapter.readBaseInto(burst.frames[i].raw.image, pixels);
+            readbackMs += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - begin).count();
+            if (cpuFlow) cpuFlow->offer(i, pixels);
+        });
+    }
     const double totalMs = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - started).count();
     __android_log_print(ANDROID_LOG_INFO, "RawrCamNative",
-        "BURST_SAVE requestId=%llu frames=%zu bytes=%llu totalMs=%.1f readbackMs=%.1f storageAndSetupMs=%.1f",
+        "BURST_SAVE requestId=%llu frames=%zu bytes=%llu totalMs=%.1f readbackMs=%.1f storageAndSetupMs=%.1f "
+        "cachedReadback=%d",
         static_cast<unsigned long long>(requestId), burst.frames.size(),
         static_cast<unsigned long long>(uint64_t(job.frame.width) * job.frame.height * 2 * burst.frames.size()),
-        totalMs, readbackMs, totalMs - readbackMs);
+        totalMs, readbackMs, totalMs - readbackMs, adapter.readbackCached() ? 1 : 0);
+    return {true, totalMs, readbackMs, true, adapter.readbackCached()};
 }
 void saveBurst(const std::string& path, multiframe::MultiframeWorkItem& work, const vulkan::VulkanContext& vk,
                std::mutex& mutex) {
@@ -114,6 +141,8 @@ void saveBurst(const std::string& path, multiframe::MultiframeWorkItem& work, co
 }
 namespace {
 // Frames read from the journal on demand (lazy loadBurst).
+// Frames handed to the kernel's read-ahead past the one just loaded (~100 MB each at 50 MP, page cache only).
+constexpr size_t kJournalReadAheadFrames = 3;
 struct JournalFrames {
     std::ifstream file;
     uint64_t offset = 0;
@@ -122,6 +151,32 @@ struct JournalFrames {
     std::vector<uint8_t> buffer;
     // One byte per frame (not vector<bool>): the prefetch thread loads one frame while the merge releases another.
     std::vector<uint8_t> loaded;
+    double readMs = 0.0;  // file reads into `buffer` (the copy-saving path reads inside the upload's fill instead)
+    unsigned loads = 0;
+    bool direct = false;  // last load read the file straight into the upload's staging memory
+    unsigned advised = 0;  // frames handed to the kernel's read-ahead
+    int adviceFd = -1;    // read-ahead hints only (the frames are read through `file`)
+    JournalFrames() = default;
+    JournalFrames(const JournalFrames&) = delete;
+    JournalFrames& operator=(const JournalFrames&) = delete;
+    ~JournalFrames() {
+        if (adviceFd >= 0) ::close(adviceFd);
+    }
+    // Starts the storage reads of the next `count` frames not yet loaded after `from` (the merge loads in index
+    // order), so they land in the page cache while the GPU merges.
+    void readAhead(size_t from, size_t count, size_t frameCount) {
+        if (adviceFd < 0 || !multiframe::multiframeJournalReadahead()) return;
+        for (size_t i = from, hinted = 0; i < frameCount && hinted < count; ++i) {
+            if (loaded[i]) continue;
+            // Strip merges read only their window's rows of each frame.
+            const uint64_t start = offset + i * bytes + uint64_t(windowY0) * rowBytes;
+            const uint64_t length = windowRows ? uint64_t(windowRows) * rowBytes : bytes;
+            (void)::posix_fadvise(adviceFd, off_t(start), off_t(length), POSIX_FADV_WILLNEED);
+            ++hinted;
+            ++advised;
+        }
+    }
+    uint64_t rowBytes = 0;  // one row of a frame
 };
 }  // namespace
 std::unique_ptr<multiframe::MultiframeWorkItem> loadBurst(const std::string& path, const vulkan::VulkanContext& vk,
@@ -141,6 +196,8 @@ std::unique_ptr<multiframe::MultiframeWorkItem> loadBurst(const std::string& pat
         source->file.open(path, std::ios::binary);
         if (!source->file) throw std::runtime_error("capture_job_open_failed");
         source->loaded.assign(job.metadata.size(), uint8_t{0});
+        source->rowBytes = uint64_t(width) * sizeof(uint16_t);
+        source->adviceFd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC);  // -1: no hints, loads still work
         uploaded->initialize(vk, source->bytes);
         auto* burst = work->capture.get();
         for (size_t i = 0; i < job.metadata.size(); ++i) {
@@ -158,18 +215,38 @@ std::unique_ptr<multiframe::MultiframeWorkItem> loadBurst(const std::string& pat
             const uint32_t rows = source->windowRows ? source->windowRows : height;
             CAPTURE_TIMING_LOG("BURST_LAZY_FRAME requestId=%llu frame=%zu y0=%u rows=%u",
                 static_cast<unsigned long long>(requestId), i + 1, source->windowY0, rows);
-            diagnostics::CaptureStageTimer readTiming("burst_frame_storage_read", requestId, i + 1);
             const size_t rowBytes = size_t(width) * sizeof(uint16_t), bytes = rowBytes * rows;
-            source->buffer.resize(bytes);
-            source->file.seekg(std::streamoff(source->offset + i * source->bytes + source->windowY0 * rowBytes));
-            source->file.read(reinterpret_cast<char*>(source->buffer.data()), std::streamsize(bytes));
-            if (!source->file) throw std::runtime_error("capture_job_frame_read_failed");
-            readTiming.finish();
-            diagnostics::CaptureStageTimer uploadTiming("burst_frame_gpu_upload", requestId, i + 1);
+            const auto position = std::streamoff(source->offset + i * source->bytes + source->windowY0 * rowBytes);
             auto& frame = burst->frames[i];
-            frame.raw = uploaded->add(*vulkan, *queueMutex, width, rows, frame.raw.ref.timestampNs,
-                                      source->buffer.data(), bytes);
+            ++source->loads;
+            source->direct = multiframe::multiframeCopyFixes();
+            if (source->direct) {
+                // The file goes straight into the upload's staging memory: no intermediate copy of the frame.
+                diagnostics::CaptureStageTimer uploadTiming("burst_frame_read_and_upload", requestId, i + 1);
+                frame.raw = uploaded->addFilled(*vulkan, *queueMutex, width, rows, frame.raw.ref.timestampNs,
+                                                [&](uint8_t* staging) {
+                                                    source->file.seekg(position);
+                                                    source->file.read(reinterpret_cast<char*>(staging),
+                                                                      std::streamsize(bytes));
+                                                    if (!source->file)
+                                                        throw std::runtime_error("capture_job_frame_read_failed");
+                                                });
+            } else {
+                diagnostics::CaptureStageTimer readTiming("burst_frame_storage_read", requestId, i + 1);
+                const auto readBegin = std::chrono::steady_clock::now();
+                source->buffer.resize(bytes);
+                source->file.seekg(position);
+                source->file.read(reinterpret_cast<char*>(source->buffer.data()), std::streamsize(bytes));
+                if (!source->file) throw std::runtime_error("capture_job_frame_read_failed");
+                source->readMs +=
+                    std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - readBegin).count();
+                readTiming.finish();
+                diagnostics::CaptureStageTimer uploadTiming("burst_frame_gpu_upload", requestId, i + 1);
+                frame.raw = uploaded->add(*vulkan, *queueMutex, width, rows, frame.raw.ref.timestampNs,
+                                          source->buffer.data(), bytes);
+            }
             source->loaded[i] = 1;
+            source->readAhead(i + 1, kJournalReadAheadFrames, source->loaded.size());
         };
         burst->releaseFrame = [source, uploaded, burst](std::size_t i) {
             if (i >= source->loaded.size() || !source->loaded[i]) return;
@@ -195,12 +272,37 @@ std::unique_ptr<multiframe::MultiframeWorkItem> loadBurst(const std::string& pat
             source->file.read(reinterpret_cast<char*>(out.data()), std::streamsize(out.size()));
             if (!source->file) throw std::runtime_error("capture_job_frame_read_failed");
         };
+        burst->readJournalFrame = journalFrameReader(path);
+        burst->loadSummary = [source, uploaded]() -> std::string {
+            if (source->loads == 0) return {};
+            double fillMs = 0.0, gpuMs = 0.0;
+            {
+                std::lock_guard<std::mutex> lock(uploaded->imagesMutex);
+                fillMs = uploaded->fillMs;
+                gpuMs = uploaded->gpuMs;
+            }
+            char line[320];
+            if (source->direct)
+                std::snprintf(line, sizeof line,
+                              "- Frame loads from the journal: %u, %.1f ms (file read into the upload buffer %.1f, "
+                              "GPU copy incl. queue wait %.1f; read-ahead %s; not in the total)\n",
+                              source->loads, fillMs + gpuMs, fillMs, gpuMs, source->advised ? "on" : "off");
+            else
+                std::snprintf(line, sizeof line,
+                              "- Frame loads from the journal: %u, %.1f ms (file read %.1f, copy to the upload buffer "
+                              "%.1f, GPU copy incl. queue wait %.1f; read-ahead %s; not in the total)\n",
+                              source->loads, source->readMs + fillMs + gpuMs, source->readMs, fillMs, gpuMs,
+                              source->advised ? "on" : "off");
+            return line;
+        };
         // The reference stays resident: the base DNG and the clip map read it. Frames too big for one merge
-        // (200 MP, merged in strips) skip it: every strip reloads its rows and the base DNG reads the journal.
+        // (200 MP, merged in strips; Rawr 17U fork) skip it: every strip reloads its rows and the base DNG reads the
+        // journal.
         constexpr uint64_t kWholeMergePixels = 56'000'000;  // MfsrCaptureJob kStripMergePixels
         if (uint64_t(width) * height <= kWholeMergePixels) {
             const auto begin = std::chrono::steady_clock::now();
             burst->loadFrame(job.referenceIndex);
+            source->readAhead(0, kJournalReadAheadFrames, source->loaded.size());  // the first companions
             uploadMs += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - begin).count();
         }
     } else job = load(path, [&](CaptureJob& j, size_t i, const std::vector<uint8_t>& raw) {

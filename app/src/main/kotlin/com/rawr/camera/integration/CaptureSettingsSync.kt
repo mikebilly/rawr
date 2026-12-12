@@ -40,6 +40,41 @@ internal class CaptureSettingsSync(
     private var started = false
     private var encoderPrewarmRetry: Job? = null
 
+    /** While true the preview shows the look at its defaults; saved settings are never touched. */
+    @Volatile private var comparing = false
+
+    /**
+     * Hold-to-compare: shows the preview with this look's own defaults (neutral tone, the AgX preset's values, the
+     * film preset's look) while held, then puts the edited values back. Only the live preview changes.
+     */
+    fun setLookCompare(active: Boolean) {
+        if (comparing == active) return
+        comparing = active
+        val settings = latestSettings()
+        runCatching {
+            if (active) {
+                LiveTonemapState.values.value?.let { live ->
+                    val contract = com.rawr.camera.model.TonemapControlContract
+                    previewCoordinator.setTonemapParameters(live.copy(
+                        renderExposure = 0f, blacks = contract.TONE_UI_NEUTRAL, shadows = contract.TONE_UI_NEUTRAL,
+                        contrast = contract.TONE_UI_NEUTRAL, midtones = contract.TONE_UI_NEUTRAL,
+                        highlights = contract.TONE_UI_NEUTRAL, whites = contract.TONE_UI_NEUTRAL,
+                        saturation = contract.SATURATION_NEUTRAL, vibrance = contract.VIBRANCE_NEUTRAL
+                    ))
+                }
+                if (settings.isAgxActive()) previewCoordinator.setAgxParameters(settings.activeAgxDefaults())
+                if (settings.filmSimEnabled && !settings.isVideo) {
+                    val base = settings.selectedFilmPreset()?.look
+                    if (base != null) previewCoordinator.setFilmSimLook(base.toFloatArray(), base.toIntArray())
+                }
+            } else {
+                LiveTonemapState.values.value?.let { previewCoordinator.setTonemapParameters(it) }
+                LiveTonemapState.agx.value?.let { previewCoordinator.setAgxParameters(it) }
+                previewCoordinator.setFilmSimLook(settings.filmSimLook.toFloatArray(), settings.filmSimLook.toIntArray())
+            }
+        }
+    }
+
     fun start() {
         check(!started)
         started = true
@@ -50,23 +85,24 @@ internal class CaptureSettingsSync(
         syncSetting({ it.controlSurfaceStyle }) { controller.dispatch(SetControlSurfaceStyle(it)) }
         syncSetting({ it.lensBarGrouping }) { controller.dispatch(com.rawr.camera.architecture.SetLensBarGrouping(it)) }
         syncSetting({ it.lensBarSize }) { controller.dispatch(com.rawr.camera.architecture.SetLensBarSize(it)) }
-        // OIS follows its setting, except while the gyro stabilisation runs (video/NativeStabilizer.kt: StabilizerState):
-        // then it is off, or on with the Stabilisation lab OIS hybrid (the lens takes the fast shake). Every change
-        // reaches the camera here, so the repeating request never keeps a stale OIS mode.
+        // OIS follows its setting, except while the gyro stabilisation is applied to the recording
+        // (video/NativeStabilizer.kt: StabilizerState.applied; Rawr 17U fork: it was off whenever Stabilisation was set).
         syncStream(
-            combine(
-                values.map { it.oisEnabledPreference },
-                com.rawr.camera.video.StabilizerState.active,
-                com.rawr.camera.video.StabilizerState.oisHybrid
-            ) { ois, stab, hybrid ->
-                if (stab) hybrid else ois
+            combine(values.map { it.oisEnabledPreference }, com.rawr.camera.video.StabilizerState.applied) { ois, stab ->
+                ois && !stab
             }.distinctUntilChanged()
-        ) { previewCoordinator.setOisEnabled(it) }
+        ) {
+            com.rawr.camera.video.StabilizerState.setOis(it)
+            previewCoordinator.setOisEnabled(it)
+        }
         syncSetting({ it.lensProfiles }) { previewCoordinator.setLensProfiles(it) }
         // Start on the last used lens. Startup only: later values come from
         // the user's own switches, and replaying one could undo a newer switch.
         // Native falls back to the first lens if this one left the profile.
-        syncStream(values.map { it.lastLensId }.take(1)) { id -> id?.let(previewCoordinator::selectLens) }
+        // Rawr 17U fork: with no lens used yet, the main camera (1x / 23mm), not the profile's first lens.
+        syncStream(values.map { it.lastLensId to it.lensProfiles }.take(1)) { (id, profiles) ->
+            (id ?: previewCoordinator.mainLensId(profiles))?.let(previewCoordinator::selectLens)
+        }
         // Auto follows the flicker sensor when the phone has one (see antibandingModeFor).
         syncStream(
             combine(values.map { it.antiFlicker }.distinctUntilChanged(), sensedFlicker) { setting, flicker ->
@@ -139,9 +175,10 @@ internal class CaptureSettingsSync(
             previewCoordinator.setViewfinderDivisor(it)
         }
         syncSetting({ it.filmSimLook }) { look ->
-            previewCoordinator.setFilmSimLook(look.toFloatArray(), look.toIntArray())
+            if (!comparing) previewCoordinator.setFilmSimLook(look.toFloatArray(), look.toIntArray())
         }
         syncSetting({ it.peakingSensitivityId }) { id ->
+            com.rawr.camera.ui.PeakingLevelState.id = id
             val sensitivity =
                 when (id) {
                     "peaking.low" -> 0.25f
@@ -151,7 +188,7 @@ internal class CaptureSettingsSync(
             previewCoordinator.setFocusPeakingSensitivity(sensitivity)
         }
         syncStream(LiveTonemapState.values.filterNotNull()) { applyTonemapState(it) }
-        syncStream(LiveTonemapState.agx.filterNotNull()) { previewCoordinator.setAgxParameters(it) }
+        syncStream(LiveTonemapState.agx.filterNotNull()) { if (!comparing) previewCoordinator.setAgxParameters(it) }
         firstApplies = bindings.size
         bindings.forEach { collect -> scope.launch { collect() } }
     }
@@ -240,6 +277,7 @@ internal class CaptureSettingsSync(
         com.rawr.camera.video.NativeAvEngine().nativeSetCodec(
             com.rawr.camera.video.VideoCodecSettings.apv(), com.rawr.camera.video.VideoCodecSettings.apvBppHundredths()
         )
+        com.rawr.camera.video.NativeAvEngine().nativeSetDolbyVision(com.rawr.camera.video.VideoCodecSettings.dolbyVision())
         encoderPrewarmRetry?.cancel()
         encoderPrewarmRetry = null
         val setup = encoderSetup(resolution)
@@ -279,7 +317,7 @@ internal class CaptureSettingsSync(
 
     private fun applyTonemapState(tone: com.rawr.camera.model.ImageToneState) {
         runCatching {
-            previewCoordinator.setTonemapParameters(tone)
+            if (!comparing) previewCoordinator.setTonemapParameters(tone)
         }.onFailure {
             // A native hiccup must never cancel the LiveTonemapState collector,
             // or settings -> capture tone sync would die for the rest of the session.

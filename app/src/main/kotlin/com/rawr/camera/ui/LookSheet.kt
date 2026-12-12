@@ -14,6 +14,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
@@ -38,6 +39,29 @@ import com.rawr.camera.ui.icons.outlined.Tune
  * groups as tabs. The button sits in the capture controls and the sheet in the viewfinder strip, so the open state
  * and the button's label live here.
  */
+/**
+ * Rawr 17U fork, capture screen U5: with the values under the picture (ValuesBelowPicture), the FILM and LOOK sheets
+ * open where the value tiles and the lens row are, never over a 4:3 picture: the tiles and the lens row give way
+ * while one is open, and the sheet keeps to their room (the PARAMS groups take the cards' row instead of sitting
+ * above the sheet). [lensRowPx] is the lens row's room as CaptureControls measures it.
+ */
+internal object PanelPlace {
+    var below by mutableStateOf(false)
+    var lensRowPx by mutableStateOf(0)
+    /** U6: inside the panel beside the picture (phone held sideways, about 216 dp across): the narrow arrangement. */
+    var sideways by mutableStateOf(false)
+    /** Rawr 17U fork: held sideways with "Keep the bottom layout in landscape": the controls stay below, labels turn. */
+    var keptLandscape by mutableStateOf(false)
+    /** Rawr 17U fork: recording with the controls hidden (CaptureLayout): the scopes drop to the picture's corner. */
+    var cleanRecording by mutableStateOf(false)
+    /** Rawr 17U fork, dock layout: the panel beside the picture's top edge on screen (window px), for lists it opens. */
+    var sideTopPx by mutableStateOf(0)
+}
+
+/** Rawr 17U fork: turns a control's content upright when the bottom layout is kept held sideways (PanelPlace). */
+internal fun Modifier.uprightWhenKept(): Modifier =
+    if (PanelPlace.keptLandscape) graphicsLayer { rotationZ = DeviceLandscapeSide.turnDegrees } else this
+
 internal object LookSheetState {
     var open by mutableStateOf(false)
 
@@ -68,7 +92,10 @@ internal fun LookSheetButton(modifier: Modifier = Modifier) {
     val context = LocalContext.current
     val haptics = LocalCaptureHaptics.current
     val (top, bottom) = lookButtonLines(LookSheetState.label)
-    val contentColor = if (open) CaptureColors.OnAccent else Color.White.copy(alpha = .7f)
+    // Dock layout: a thin outline, no fill; white while open.
+    val dock = DockLayout.on
+    val contentColor = if (dock) (if (open) DockLayout.AccentText else DockLayout.Idle)
+        else if (open) CaptureColors.OnAccent else Color.White.copy(alpha = .7f)
     // Same box as the multiframe and FILM buttons (CompactSidePill), at a fixed size so a long name never widens it.
     val shape = CapturePalette.shape()
     val boxed = open || CapturePalette.valueBackgrounds
@@ -76,9 +103,10 @@ internal fun LookSheetButton(modifier: Modifier = Modifier) {
         modifier
             .size(52.dp)
             .then(
-                if (!boxed) Modifier else Modifier
-                    .background(if (open) CaptureColors.Accent else Color(0xFF141414), shape)
-                    .border(1.dp, if (open) CaptureColors.Accent else Color(0xFF262626), shape)
+                if (dock) Modifier.border(1.dp, Color.White.copy(alpha = if (open) .5f else .16f), androidx.compose.foundation.shape.RoundedCornerShape(12.dp))
+                else if (!boxed) Modifier else Modifier
+                    .flatPanel(if (open) CaptureColors.Accent else CaptureFlat.fill(Color(0xFF141414)), shape)
+                    .border(1.dp, if (open) CaptureColors.Accent else CaptureFlat.outline(Color(0xFF262626)), shape)
             )
             .testTag("capture_look_sheet_button")
             .captureCombinedClickable(
@@ -105,7 +133,7 @@ internal fun LookSheetButton(modifier: Modifier = Modifier) {
         Column(
             horizontalAlignment = Alignment.CenterHorizontally,
             verticalArrangement = Arrangement.Center,
-            modifier = Modifier.padding(horizontal = 4.dp, vertical = 3.dp)
+            modifier = Modifier.padding(horizontal = 4.dp, vertical = 3.dp).uprightWhenKept()
         ) {
             Icon(Icons.Outlined.Tune, contentDescription = null, tint = contentColor, modifier = Modifier.size(16.dp))
             LookButtonLine(top, contentColor)
@@ -118,7 +146,7 @@ internal fun LookSheetButton(modifier: Modifier = Modifier) {
                     .align(Alignment.TopEnd)
                     .padding(top = 5.dp, end = 5.dp)
                     .size(5.dp)
-                    .background(if (open) CaptureColors.OnAccent else CaptureColors.Accent, CircleShape)
+                    .background(if (dock) Color.White else if (open) CaptureColors.OnAccent else CaptureColors.Accent, CircleShape)
             )
         }
     }

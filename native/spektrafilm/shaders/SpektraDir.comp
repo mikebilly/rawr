@@ -127,6 +127,101 @@ vec4 gaussianSampleInput0(uvec2 gid, float sigma) {
   return value / max(weightSum, 1.0e-8);
 }
 
+// Multi-output blur (_pad2 == kBlurOutputs): one thread computes
+// kBlurOutputs neighbouring outputs along the blur axis and slides a register
+// window, loading 2 samples per tap step instead of 2 per output. Each output
+// accumulates exactly the same terms in the same order as
+// gaussianSampleInput0, so results are identical.
+const uint kBlurOutputs = 8u;
+
+float tailAmplitude(uint component);
+
+vec4 blurAxisSample(bool horizontal, int fixedCoord, int axisCoord) {
+  return horizontal ? sampleInput0(axisCoord, fixedCoord)
+                    : sampleInput0(fixedCoord, axisCoord);
+}
+
+void blurMultiOutput() {
+  const bool horizontal = params.operation == kOpBlurX || params.operation == kOpTailBlurX;
+  uvec2 activeGid = gl_GlobalInvocationID.xy;
+  if (horizontal) {
+    activeGid.x *= kBlurOutputs;
+  } else {
+    activeGid.y *= kBlurOutputs;
+  }
+  const uint activeWidth = params.activeWidth == 0u ? params.width : params.activeWidth;
+  const uint activeHeight = params.activeHeight == 0u ? params.height : params.activeHeight;
+  if (activeGid.x >= activeWidth || activeGid.y >= activeHeight) {
+    return;
+  }
+  const uvec2 gid = activeGid + uvec2(params.activeOriginX, params.activeOriginY);
+  if (gid.x >= params.width || gid.y >= params.height) {
+    return;
+  }
+  const uint axisActiveLeft = horizontal ? activeWidth - activeGid.x : activeHeight - activeGid.y;
+  const uint axisBufferLeft = horizontal ? params.width - gid.x : params.height - gid.y;
+  const uint outputs = min(kBlurOutputs, min(axisActiveLeft, axisBufferLeft));
+  const int fixedCoord = int(horizontal ? gid.y : gid.x);
+  const int p = int(horizontal ? gid.x : gid.y);
+
+  const float sigma = sigmaForMode();
+  vec4 value[kBlurOutputs];
+  float weightSum = 1.0;
+  if (sigma <= 1.0e-4) {
+    for (uint k = 0u; k < kBlurOutputs; ++k) {
+      value[k] = blurAxisSample(horizontal, fixedCoord, p + int(k));
+    }
+  } else {
+    const int radius = min(int(ceil(3.0 * sigma)), 256);
+    const float invSigma2 = 1.0 / max(sigma * sigma, 1.0e-8);
+    float weight = exp(-0.5 * invSigma2);
+    float ratio = exp(-1.5 * invSigma2);
+    const float ratioStep = exp(-invSigma2);
+    vec4 left[kBlurOutputs];
+    vec4 right[kBlurOutputs];
+    for (uint k = 0u; k < kBlurOutputs; ++k) {
+      value[k] = blurAxisSample(horizontal, fixedCoord, p + int(k));
+      left[k] = blurAxisSample(horizontal, fixedCoord, p + int(k) - 1);
+      right[k] = blurAxisSample(horizontal, fixedCoord, p + int(k) + 1);
+    }
+    for (int offset = 1; offset <= radius; ++offset) {
+      for (uint k = 0u; k < kBlurOutputs; ++k) {
+        const vec4 samplePair = left[k] + right[k];
+        value[k] += samplePair * weight;
+      }
+      weightSum += 2.0 * weight;
+      weight *= ratio;
+      ratio *= ratioStep;
+      for (uint k = kBlurOutputs - 1u; k > 0u; --k) {
+        left[k] = left[k - 1u];
+      }
+      left[0] = blurAxisSample(horizontal, fixedCoord, p - offset - 1);
+      for (uint k = 0u; k + 1u < kBlurOutputs; ++k) {
+        right[k] = right[k + 1u];
+      }
+      right[kBlurOutputs - 1u] =
+        blurAxisSample(horizontal, fixedCoord, p + int(kBlurOutputs) + offset);
+    }
+  }
+  for (uint k = 0u; k < kBlurOutputs; ++k) {
+    if (k >= outputs) {
+      break;
+    }
+    const uvec2 g = horizontal ? uvec2(gid.x + k, gid.y) : uvec2(gid.x, gid.y + k);
+    const uint index = g.y * params.width + g.x;
+    const vec4 blurred = sigma <= 1.0e-4 ? value[k] : value[k] / max(weightSum, 1.0e-8);
+    if (params.operation == kOpTailBlurYAccumulate) {
+      const float tailWeight = clamp(dirFloats[kDirTailWeight], 0.0, 1.0);
+      storeBuffer1(index, vec4(
+        loadBuffer1(index).rgb + tailWeight * tailAmplitude(params.component) * blurred.rgb,
+        blurred.a
+      ));
+    } else {
+      storeBuffer1(index, blurred);
+    }
+  }
+}
+
 float interpDensityCurve(float logRaw, uint channel) {
   const uint count = params.exposureCount;
   if (count == 0u) {
@@ -284,6 +379,12 @@ float tailAmplitude(uint component) {
 }
 
 void main() {
+  if (params._pad2 == kBlurOutputs &&
+      (params.operation == kOpBlurX || params.operation == kOpBlurYStore ||
+       params.operation == kOpTailBlurX || params.operation == kOpTailBlurYAccumulate)) {
+    blurMultiOutput();
+    return;
+  }
   const uvec2 activeGid = gl_GlobalInvocationID.xy;
   const uint activeWidth = params.activeWidth == 0u ? params.width : params.activeWidth;
   const uint activeHeight = params.activeHeight == 0u ? params.height : params.activeHeight;

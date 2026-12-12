@@ -221,7 +221,7 @@ jobs:
           cp app/build/outputs/apk/debug/app-debug.apk rawr-debug.apk
           cp "$(ls wear/build/outputs/apk/debug/*.apk | head -1)" rawr-remote-wear-debug.apk
           # Rawr 17U fork: the notes carry CHANGELOG.md's "Unreleased" section (what this build has over the last release).
-          echo "Debug build of ${GITHUB_SHA::8}. Installs alongside release as Rawr Debug. rawr-remote-wear-debug.apk is its Watch Remote app (Wear OS), the one that pairs with Rawr Debug." > debughead.txt
+          echo "Debug build of ${GITHUB_SHA::8}. Installs alongside release as Rawr Debug. rawr-remote-wear-debug.apk is its Watch Remote app (Wear OS, written by Steve), the one that pairs with Rawr Debug." > debughead.txt
           python3 .github/scripts/release_notes.py Unreleased debughead.txt --no-footer > debugnotes.md || cp debughead.txt debugnotes.md
           gh release delete debug --cleanup-tag --yes || true
           gh release create debug rawr-debug.apk rawr-remote-wear-debug.apk --prerelease --target "$GITHUB_SHA" \

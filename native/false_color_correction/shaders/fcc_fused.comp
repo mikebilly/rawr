@@ -9,6 +9,10 @@ layout(binding = 0, rgba16f) uniform readonly image2D srcRgb;
 // Binding 1 is the two-pass chroma scratch; unused here but kept so both
 // variants share one descriptor layout.
 layout(binding = 2, rgba16f) uniform writeonly image2D dstRgb;
+// Fixed per pipeline (PipelineConfig): 1 edgeSigma > 0, 2 chromaBound > 0.
+// The defaults keep the general runtime-branched shader.
+layout(constant_id = 1) const bool kEdge = true;
+layout(constant_id = 2) const bool kBound = true;
 layout(push_constant) uniform Push {
     uint width;
     uint height;
@@ -18,12 +22,14 @@ layout(push_constant) uniform Push {
 }
 pc;
 
-const int kTile = 16;
-const int kSrc = kTile + 4;  // median needs +-1 around the +-1 reconstruct window
-const int kMed = kTile + 2;
-shared vec2 srcIq[kSrc * kSrc];
-shared float srcY[kSrc * kSrc];
-shared vec2 medIq[kMed * kMed];
+// 32x16 output tile, two pixels per invocation (x and x + 16): less apron
+// reloading per pixel than 16x16, and the median rounds keep lanes busy.
+const int kTileX = 32, kTileY = 16;
+const int kSrcX = kTileX + 4, kSrcY = kTileY + 4;  // median needs +-1 around the +-1 reconstruct window
+const int kMedX = kTileX + 2, kMedY = kTileY + 2;
+shared vec2 srcIq[kSrcX * kSrcY];
+shared float srcY[kEdge ? kSrcX * kSrcY : 1];
+shared vec2 medIq[kMedX * kMedY];
 
 float Yof(vec3 c) { return 0.299 * c.r + 0.587 * c.g + 0.114 * c.b; }
 vec2 toIQ(vec3 c) { return vec2(0.596 * c.r - 0.275 * c.g - 0.321 * c.b, 0.212 * c.r - 0.523 * c.g + 0.311 * c.b); }
@@ -90,25 +96,27 @@ float boundScale(float Y, vec2 iq, float sourceMaximum) {
     return lo;
 }
 
-vec2 iqAt(ivec2 s) { return srcIq[s.y * kSrc + s.x]; }
+vec2 iqAt(ivec2 s) { return srcIq[s.y * kSrcX + s.x]; }
+
+void reconstruct(ivec2 tileOrigin, ivec2 local, int W, int H);
 
 void main() {
     const int W = int(pc.width), H = int(pc.height);
-    const ivec2 tileOrigin = ivec2(gl_WorkGroupID.xy) * kTile;
+    const ivec2 tileOrigin = ivec2(gl_WorkGroupID.xy) * ivec2(kTileX, kTileY);
     const ivec2 srcOrigin = tileOrigin - 2;
     const ivec2 maxCoord = ivec2(W - 1, H - 1);
-    for (uint i = gl_LocalInvocationIndex; i < uint(kSrc * kSrc); i += 256u) {
-        ivec2 q = clamp(srcOrigin + ivec2(int(i) % kSrc, int(i) / kSrc), ivec2(0), maxCoord);
+    for (uint i = gl_LocalInvocationIndex; i < uint(kSrcX * kSrcY); i += 256u) {
+        ivec2 q = clamp(srcOrigin + ivec2(int(i) % kSrcX, int(i) / kSrcX), ivec2(0), maxCoord);
         vec3 rgb = imageLoad(srcRgb, q).rgb;
         srcIq[i] = iqOf(rgb);
-        srcY[i] = Yof(rgb);
+        if (kEdge) srcY[i] = Yof(rgb);
     }
     barrier();
 
-    // Median chroma for the 18x18 window, following fcc_chroma_median.comp.
+    // Median chroma for the 34x18 window, following fcc_chroma_median.comp.
     // Positions outside the image are never read by the reconstruct below.
-    for (uint i = gl_LocalInvocationIndex; i < uint(kMed * kMed); i += 256u) {
-        const ivec2 m = ivec2(int(i) % kMed, int(i) / kMed);
+    for (uint i = gl_LocalInvocationIndex; i < uint(kMedX * kMedY); i += 256u) {
+        const ivec2 m = ivec2(int(i) % kMedX, int(i) / kMedX);
         const int x = tileOrigin.x - 1 + m.x, y = tileOrigin.y - 1 + m.y;
         const ivec2 s = m + 1;  // this position inside srcIq
         if (y == 0 || y == H - 1 || x == 0 || x >= W - 2 || x < 0 || y < 0 || y >= H) {
@@ -129,40 +137,45 @@ void main() {
     }
     barrier();
 
-    // Reconstruct, following fcc_reconstruct.comp.
-    const ivec2 p = ivec2(gl_GlobalInvocationID.xy);
+    reconstruct(tileOrigin, ivec2(gl_LocalInvocationID.xy), W, H);
+    reconstruct(tileOrigin, ivec2(gl_LocalInvocationID.xy) + ivec2(16, 0), W, H);
+}
+
+// Reconstruct, following fcc_reconstruct.comp.
+void reconstruct(ivec2 tileOrigin, ivec2 local, int W, int H) {
+    const ivec2 p = tileOrigin + local;
     if (p.x >= W || p.y >= H) return;
     vec4 s = imageLoad(srcRgb, p);
     if (p.y == 0 || p.y == H - 1) {
         imageStore(dstRgb, p, s);
         return;
     }
-    const ivec2 m = ivec2(gl_LocalInvocationID.xy) + 1;  // this pixel inside medIq
+    const ivec2 m = local + 1;  // this pixel inside medIq
     vec2 iq;
     if (p.x == 0 || p.x == W - 1) {
-        iq = medIq[m.y * kMed + m.x];
-    } else if (pc.edgeSigma > 0.0) {
+        iq = medIq[m.y * kMedX + m.x];
+    } else if (kEdge && pc.edgeSigma > 0.0) {
         float Yc = Yof(s.rgb);
         float inv2s2 = 1.0 / max(pc.edgeSigma * pc.edgeSigma, 1e-8);
         vec2 acc = vec2(0.0);
         float wSum = 0.0;
         for (int dy = -1; dy <= 1; ++dy)
             for (int dx = -1; dx <= 1; ++dx) {
-                float Yn = srcY[(m.y + 1 + dy) * kSrc + m.x + 1 + dx];
+                float Yn = srcY[(m.y + 1 + dy) * kSrcX + m.x + 1 + dx];
                 float d = Yn - Yc;
                 float w = exp(-d * d * inv2s2);
-                acc += w * medIq[(m.y + dy) * kMed + m.x + dx];
+                acc += w * medIq[(m.y + dy) * kMedX + m.x + dx];
                 wSum += w;
             }
         iq = acc / max(wSum, 1e-6);
     } else {
         iq = vec2(0.0);
         for (int dy = -1; dy <= 1; ++dy)
-            for (int dx = -1; dx <= 1; ++dx) iq += medIq[(m.y + dy) * kMed + m.x + dx];
+            for (int dx = -1; dx <= 1; ++dx) iq += medIq[(m.y + dy) * kMedX + m.x + dx];
         iq *= 1.0 / 9.0;
     }
     float Y = Yof(s.rgb);
     if (pc.normalizedChroma != 0u) iq *= max(Y, 1e-4);
-    if (pc.chromaBound > 0.0) iq *= boundScale(Y, iq, max(s.r, max(s.g, s.b)));
+    if (kBound && pc.chromaBound > 0.0) iq *= boundScale(Y, iq, max(s.r, max(s.g, s.b)));
     imageStore(dstRgb, p, vec4(fromYIQ(Y, iq), s.a));
 }

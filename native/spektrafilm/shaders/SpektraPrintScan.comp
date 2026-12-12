@@ -104,8 +104,13 @@ layout(std430, binding = 11) readonly buffer PaperDensityCurves {
   float paperDensityCurves[];
 };
 
-layout(std430, binding = 12) readonly buffer FilmChannelDensity {
-  vec4 filmSpectralDensity[];
+// Spectral tables are read with wavelength-uniform indices: uniform buffers
+// (Adreno constant path) instead of storage loads. 81 wavelengths (host
+// validates); scanProducts = 4 stages x 81 + 1 normalisation entry.
+const uint kSpectralWavelengths = 81u;
+
+layout(std140, binding = 12) uniform FilmChannelDensity {
+  vec4 filmSpectralDensity[kSpectralWavelengths];
 };
 
 layout(std430, binding = 13) readonly buffer FilmBaseDensity {
@@ -128,16 +133,16 @@ layout(std430, binding = 17) readonly buffer NeutralPrintFilters {
   float neutralPrintFilters[];
 };
 
-layout(std430, binding = 18) readonly buffer PaperChannelDensity {
-  vec4 paperSpectralDensity[];
+layout(std140, binding = 18) uniform PaperChannelDensity {
+  vec4 paperSpectralDensity[kSpectralWavelengths];
 };
 
 layout(std430, binding = 19) readonly buffer PaperBaseDensity {
   float paperBaseDensity[];
 };
 
-layout(std430, binding = 20) readonly buffer ScanProducts {
-  vec4 scanProducts[];
+layout(std140, binding = 20) uniform ScanProducts {
+  vec4 scanProducts[kSpectralWavelengths * 4u + 1u];
 };
 
 layout(std430, binding = 21) readonly buffer PaperLogSensitivity {
@@ -1419,6 +1424,11 @@ void main() {
     return;
   }
   const uint index = gid.y * params.width + gid.x;
+  // _pad2 == 1: the final pass of a memory tile writes its centre straight
+  // into the full-frame destination (full stride), replacing a row copy.
+  const uint outIndex = params._pad2 == 1u
+    ? (gid.y + params.tileOriginY) * params.fullWidth + (gid.x + params.tileOriginX)
+    : index;
   vec4 pixel = loadFilmDensityPixel(index);
   const bool finalPrintSimulation = u(0u) == 0u;
   const bool finalScanNegative = u(0u) == 1u;
@@ -1426,11 +1436,11 @@ void main() {
   const bool printLikeFinal = finalPrintSimulation || finalProcessNegative;
 
   if (params._pad0 == kPrintScanOpPrintRaw) {
-    storeDestinationPixel(index, vec4(timedPrintRaw(pixel.rgb), pixel.a));
+    storeDestinationPixel(outIndex, vec4(timedPrintRaw(pixel.rgb), pixel.a));
     return;
   }
   if (params._pad0 == kPrintScanOpPrintRawFromNegativeLight) {
-    storeDestinationPixel(index, vec4(timedPrintRawFromNegativeLight(pixel.rgb), pixel.a));
+    storeDestinationPixel(outIndex, vec4(timedPrintRawFromNegativeLight(pixel.rgb), pixel.a));
     return;
   }
 
@@ -1451,7 +1461,7 @@ void main() {
         pixel.rgb = finalizeOutputRgb(pixel.rgb);
       }
     }
-    storeDestinationPixel(index, pixel);
+    storeDestinationPixel(outIndex, pixel);
     return;
   }
 
@@ -1480,5 +1490,5 @@ void main() {
   if ((finalPrintSimulation || finalScanNegative || finalProcessNegative) && !deferOutputEncode) {
     pixel.rgb = finalizeOutputRgb(pixel.rgb);
   }
-  storeDestinationPixel(index, pixel);
+  storeDestinationPixel(outIndex, pixel);
 }

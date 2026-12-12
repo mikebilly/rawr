@@ -51,6 +51,10 @@ struct FocusPeakingParams {
     // Stabilizes contrast normalization; display means are ~0.1..0.9 so this is
     // larger than the legacy linear value.
     float normalizationFloor = 0.15f;
+    // From apos-fandango's rawr-xiaomi14u: the display image is the look rendered at 1/detailScale of its size and upscaled (viewfinder
+    // resolution, film), which spreads every edge over detailScale pixels and cuts its per-pixel gradient about as
+    // much: the score is multiplied back by it. 1 = the display image is full resolution.
+    float detailScale = 1.0f;
 };
 
 struct TonemapShadowParams {

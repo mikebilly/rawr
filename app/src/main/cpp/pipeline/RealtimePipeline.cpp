@@ -24,6 +24,7 @@
 #include "monitoring/MonitoringCoordinator.h"
 #include "pipeline/FrameSlotPool.h"
 #include "pipeline/FrameSubmitCoordinator.h"
+#include "pipeline/RingFillPolicy.h"
 #include "pipeline/PreviewLookController.h"
 #include "pipeline/RawDevelopRecorder.h"
 #include "presentation/SwapchainRenderer.h"
@@ -137,6 +138,7 @@ void RealtimePipeline::shutdown() noexcept {
 }
 bool RealtimePipeline::configureCamera(uint64_t generation, const metadata::CameraContextMetadata& metadata) {
     realtime_.setPacked14(metadata.rawPacked14);
+    realtime_.setLateResults(metadata.lateViewfinderResults);
     return configureGeometry(generation, metadata.geometry.rawBufferWidth, metadata.geometry.rawBufferHeight,
                              metadata.rawPreviewCfa, metadata.cfaBlock, metadata.cfaLiveQuality,
                              metadata.baselineBlackLevelPhysicalRggb,
@@ -145,8 +147,15 @@ bool RealtimePipeline::configureCamera(uint64_t generation, const metadata::Came
 void RealtimePipeline::emit(const std::string& line) const {
     if (diagnostic_) diagnostic_(line);
 }
-void RealtimePipeline::ensureMultiframeBridge() {
+bool RealtimePipeline::ringSkipsBridge() const {
+    const bool bufferImportCapable =
+        (vulkanContext_.ahbExternalBufferFeatures() & VK_EXTERNAL_MEMORY_FEATURE_IMPORTABLE_BIT) != 0;
+    return bufferImportCapable && realtime_.diagnosticMode() == 0u && pipeline::ringFromImportBuffer();
+}
+void RealtimePipeline::ensureMultiframeBridge(bool frameNeedsIt) {
     if (!configured_ || !vulkanContext_.device()) return;
+    // Buffer-direct frames fill the ring without the bridge: allocate it only once a frame needs it.
+    if (!frameNeedsIt && ringSkipsBridge()) return;
     bool allocated = false;
     {
         // In-flight slots may still reference the old (null) bridge; idle the
@@ -156,8 +165,9 @@ void RealtimePipeline::ensureMultiframeBridge() {
         allocated = frameSlots_.ensureBridgeImages(rawWidth_, rawHeight_, vulkanContext_.queue());
     }
     if (!allocated) return;
-    emit("FRAME_SLOTS_BRIDGE_COPY retained reason=multiframe_live generation=" + std::to_string(generation_));
-    SESSION_LOGI("FRAME_SLOTS_BRIDGE_COPY retained reason=multiframe_live generation=%llu",
+    const char* reason = frameNeedsIt ? "frame_without_import_buffer" : "multiframe_live";
+    emit(std::string("FRAME_SLOTS_BRIDGE_COPY retained reason=") + reason + " generation=" + std::to_string(generation_));
+    SESSION_LOGI("FRAME_SLOTS_BRIDGE_COPY retained reason=%s generation=%llu", reason,
                  static_cast<unsigned long long>(generation_));
 }
 void RealtimePipeline::createFrameProcessor() {
@@ -301,13 +311,15 @@ bool RealtimePipeline::configureGeometry(uint64_t generation, uint32_t width, ui
         const bool bufferImportCapable =
             (vulkanContext_.ahbExternalBufferFeatures() & VK_EXTERNAL_MEMORY_FEATURE_IMPORTABLE_BIT) != 0;
         const uint32_t diagMode = realtime_.diagnosticMode();
+        // Multiframe needs it only for frames without an import buffer (allocated on the first such frame).
         const bool bridgeNeeded = !realtime_.experimentalZeroCopy() || !bufferImportCapable ||
-                                  capturePort_.multiframeEnabled() || diagMode == 6u ||
+                                  (capturePort_.multiframeEnabled() && !ringSkipsBridge()) || diagMode == 6u ||
                                   diagMode == 9u || (diagMode >= 11u && diagMode <= 16u);
         if (audit_) {
             audit_(std::string("FRAME_SLOTS_BRIDGE_COPY ") + (bridgeNeeded ? "retained" : "released") +
                    " bufferImportCapable=" + (bufferImportCapable ? "yes" : "no") + " multiframe=" +
-                   (capturePort_.multiframeEnabled() ? "on" : "off") + " diagnosticMode=" + std::to_string(diagMode));
+                   (capturePort_.multiframeEnabled() ? "on" : "off") + " ringFromBuffer=" +
+                   (ringSkipsBridge() ? "yes" : "no") + " diagnosticMode=" + std::to_string(diagMode));
         }
         SESSION_LOGI("FRAME_SLOTS_BRIDGE_COPY %s multiframe=%s diagnosticMode=%u",
                      bridgeNeeded ? "retained" : "released", capturePort_.multiframeEnabled() ? "on" : "off", diagMode);

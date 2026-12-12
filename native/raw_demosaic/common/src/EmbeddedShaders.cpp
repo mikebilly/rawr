@@ -9,11 +9,22 @@
 #include <vector>
 
 #include "amaze_import.h"
-#include "amaze_export.h"
+#include "amazef_gradcd.h"
+#include "amazef_gradcd_packed.h"
+#include "amazef_bound.h"
+#include "amazef_hvwt.h"
+#include "amazef_nyq2.h"
+#include "amazef_area.h"
+#include "amazef_green.h"
+#include "amazef_nyqref.h"
+#include "amazef_rbpm.h"
+#include "amazef_pmrbint.h"
+#include "amazef_gcorr.h"
+#include "amazef_chroma.h"
+#include "amazef_final.h"
 #include "amaze_gradients.h"
 #include "amaze_candidates.h"
 #include "amaze_choose.h"
-#include "amaze_cddiff.h"
 #include "amaze_weights.h"
 #include "amaze_nyquist.h"
 #include "amaze_nyquist_vote.h"
@@ -27,6 +38,22 @@
 #include "amaze_correct.h"
 #include "amaze_chroma.h"
 #include "amaze_finish.h"
+#include "amaze_gradients_h.h"
+#include "amaze_candidates_h.h"
+#include "amaze_choose_h.h"
+#include "amaze_weights_h.h"
+#include "amaze_nyquist_h.h"
+#include "amaze_nyquist_vote_h.h"
+#include "amaze_area_h.h"
+#include "amaze_hvwt_seq_h.h"
+#include "amaze_green_h.h"
+#include "amaze_refine_h.h"
+#include "amaze_diagonal_h.h"
+#include "amaze_pmwt_seq_h.h"
+#include "amaze_rbint_h.h"
+#include "amaze_correct_h.h"
+#include "amaze_chroma_h.h"
+#include "amaze_finish_h.h"
 #include "dual_auto_refine.h"
 #include "dual_auto_select.h"
 #include "dual_auto_threshold.h"
@@ -71,11 +98,9 @@ std::vector<uint32_t> words(const unsigned char* bytes, size_t size) {
 ::amaze::ShaderProvider embeddedAmazeShaders() {
     return [](std::string_view name) -> std::vector<uint32_t> {
         if (name == "amaze_import.comp") return words(amaze_import_spv, amaze_import_spv_size);
-        if (name == "amaze_export.comp") return words(amaze_export_spv, amaze_export_spv_size);
         if (name == "amaze_gradients.wgsl") return words(amaze_gradients_spv, amaze_gradients_spv_size);
         if (name == "amaze_candidates.wgsl") return words(amaze_candidates_spv, amaze_candidates_spv_size);
         if (name == "amaze_choose.wgsl") return words(amaze_choose_spv, amaze_choose_spv_size);
-        if (name == "amaze_cddiff.wgsl") return words(amaze_cddiff_spv, amaze_cddiff_spv_size);
         if (name == "amaze_weights.wgsl") return words(amaze_weights_spv, amaze_weights_spv_size);
         if (name == "amaze_nyquist.wgsl") return words(amaze_nyquist_spv, amaze_nyquist_spv_size);
         if (name == "amaze_nyquist_vote.wgsl") return words(amaze_nyquist_vote_spv, amaze_nyquist_vote_spv_size);
@@ -89,6 +114,35 @@ std::vector<uint32_t> words(const unsigned char* bytes, size_t size) {
         if (name == "amaze_correct.wgsl") return words(amaze_correct_spv, amaze_correct_spv_size);
         if (name == "amaze_chroma.wgsl") return words(amaze_chroma_spv, amaze_chroma_spv_size);
         if (name == "amaze_finish.wgsl") return words(amaze_finish_spv, amaze_finish_spv_size);
+        if (name == "amaze_gradients_h.wgsl") return words(amaze_gradients_h_spv, amaze_gradients_h_spv_size);
+        if (name == "amaze_candidates_h.wgsl") return words(amaze_candidates_h_spv, amaze_candidates_h_spv_size);
+        if (name == "amaze_choose_h.wgsl") return words(amaze_choose_h_spv, amaze_choose_h_spv_size);
+        if (name == "amaze_weights_h.wgsl") return words(amaze_weights_h_spv, amaze_weights_h_spv_size);
+        if (name == "amaze_nyquist_h.wgsl") return words(amaze_nyquist_h_spv, amaze_nyquist_h_spv_size);
+        if (name == "amaze_nyquist_vote_h.wgsl") return words(amaze_nyquist_vote_h_spv, amaze_nyquist_vote_h_spv_size);
+        if (name == "amaze_area_h.wgsl") return words(amaze_area_h_spv, amaze_area_h_spv_size);
+        if (name == "amaze_hvwt_seq_h.wgsl") return words(amaze_hvwt_seq_h_spv, amaze_hvwt_seq_h_spv_size);
+        if (name == "amaze_green_h.wgsl") return words(amaze_green_h_spv, amaze_green_h_spv_size);
+        if (name == "amaze_refine_h.wgsl") return words(amaze_refine_h_spv, amaze_refine_h_spv_size);
+        if (name == "amaze_diagonal_h.wgsl") return words(amaze_diagonal_h_spv, amaze_diagonal_h_spv_size);
+        if (name == "amaze_pmwt_seq_h.wgsl") return words(amaze_pmwt_seq_h_spv, amaze_pmwt_seq_h_spv_size);
+        if (name == "amaze_rbint_h.wgsl") return words(amaze_rbint_h_spv, amaze_rbint_h_spv_size);
+        if (name == "amaze_correct_h.wgsl") return words(amaze_correct_h_spv, amaze_correct_h_spv_size);
+        if (name == "amaze_chroma_h.wgsl") return words(amaze_chroma_h_spv, amaze_chroma_h_spv_size);
+        if (name == "amaze_finish_h.wgsl") return words(amaze_finish_h_spv, amaze_finish_h_spv_size);
+        if (name == "amazef_gradcd.comp") return words(amazef_gradcd_spv, amazef_gradcd_spv_size);
+        if (name == "amazef_gradcd_packed.comp") return words(amazef_gradcd_packed_spv, amazef_gradcd_packed_spv_size);
+        if (name == "amazef_bound.comp") return words(amazef_bound_spv, amazef_bound_spv_size);
+        if (name == "amazef_hvwt.comp") return words(amazef_hvwt_spv, amazef_hvwt_spv_size);
+        if (name == "amazef_nyq2.comp") return words(amazef_nyq2_spv, amazef_nyq2_spv_size);
+        if (name == "amazef_area.comp") return words(amazef_area_spv, amazef_area_spv_size);
+        if (name == "amazef_green.comp") return words(amazef_green_spv, amazef_green_spv_size);
+        if (name == "amazef_nyqref.comp") return words(amazef_nyqref_spv, amazef_nyqref_spv_size);
+        if (name == "amazef_rbpm.comp") return words(amazef_rbpm_spv, amazef_rbpm_spv_size);
+        if (name == "amazef_pmrbint.comp") return words(amazef_pmrbint_spv, amazef_pmrbint_spv_size);
+        if (name == "amazef_gcorr.comp") return words(amazef_gcorr_spv, amazef_gcorr_spv_size);
+        if (name == "amazef_chroma.comp") return words(amazef_chroma_spv, amazef_chroma_spv_size);
+        if (name == "amazef_final.comp") return words(amazef_final_spv, amazef_final_spv_size);
         unknown("AMaZE", name);
     };
 }

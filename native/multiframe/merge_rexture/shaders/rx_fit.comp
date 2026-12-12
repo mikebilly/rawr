@@ -37,6 +37,8 @@ layout(push_constant) uniform P {
     float iwb0, iwb1, iwb2;
     float alpha, beta;   // op 3: single-frame noise model
     float gain;          // op 3: reference exposure / the companion's exposure
+    float grainFloor;    // op 2: the step's gain where it is only noise (see there); 1 = no noise gain
+    float grainLo, grainHi;
 } p;
 const float KAPPA = 4.0, T1 = 3.0, T2 = 9.0;
 // Bounds of op 1's step at bright and steep edges (see the end of op 1): the step fades out within 2 pixels of a (nearly) clipped
@@ -53,6 +55,9 @@ const float DS_FULL = 1.0, TEXF_LO = 1.5, TEXF_HI = 3.0;
 shared float sG[20 * 20];               // op 0: base green (workgroup +- 1), op 1: merge green (workgroup +- 2)
 const int MT = 36;                      // op 3: base (green, sd) of the workgroup's 32 x 32 pixels +- 2 (scene points lie
 shared vec2 sB[MT * MT];                //       within 1.5 px of their cell centre)
+const int ER = 7, EW = 16 + 2 * ER;     // op 2: (step^2, its noise SD^2) of the workgroup +- ER, then its row sums over 2 ER + 1
+shared vec2 sE[EW * EW];
+shared vec2 sEh[EW * 16];
 
 float rawAt(ivec2 q) {
     q = clamp(q, ivec2(0), ivec2(p.w - 1, p.h - 1));
@@ -164,10 +169,15 @@ void main() {
             const float y = rawAt(q);
             if (y < RX_CLIP_NORM) { bt = y - z0; bd = 1.0; }
         }
-        float dg = p.omega * (a.x - az + bt) / (ds + bd + p.delta) * max(clamp(ds / DS_FULL, 0.0, 1.0),
-                     smoothstep(TEXF_LO, TEXF_HI, bsd.y / sqrt(max(p.alpha * max(base, 0.0) + p.beta, 1e-20))));
+        const float gate = max(clamp(ds / DS_FULL, 0.0, 1.0), smoothstep(TEXF_LO, TEXF_HI, bsd.y / sqrt(max(p.alpha * max(base, 0.0) + p.beta, 1e-20))));
+        float dg = p.omega * (a.x - az + bt) / (ds + bd + p.delta) * gate;
+        // The noise SD of this step (single-frame SD, over the root of the weight it sums, through the same gate and fade):
+        // op 2 compares the local energy of the step with it.
+        const float s1 = sqrt(max(p.alpha * max(base, 0.0) + p.beta, 1e-12));
+        float sdg = p.omega * s1 / sqrt(max(ds + bd + p.delta, 1e-6)) * gate;
         if (isnan(dg) || isinf(dg)) dg = 0.0;   // before the bounds: clamp() would turn a NaN into a finite step
         dg *= clipFade;
+        sdg *= clipFade;
         // A step larger than REL of the pixel's value (or 4 noise SDs where it is dark) is beyond any real optical edge: at a very
         // steep edge (50:1 within 3 px) the fit overshoots to black on every other pixel, again a row of dots.
         {
@@ -176,12 +186,38 @@ void main() {
             dg = clamp(dg, -lim, lim);
         }
         if (isnan(dg) || isinf(dg)) dg = 0.0;
-        imageStore(fitBg, q, vec4(dg, 0.0, 0.0, 0.0));
+        imageStore(fitBg, q, vec4(dg, sdg, 0.0, 0.0));
         return;
     }
-    if (q.x >= p.w || q.y >= p.h) return;
     // op 2
-    const vec4 x = imageLoad(outI, q);
-    const float d = imageLoad(fitBg, q).x;   // the step's change, on top of the grain pass
-    imageStore(outI, q, vec4(x.xyz + d * vec3(p.iwb0, p.iwb1, p.iwb2), x.w));
+    {
+        // Noise gain: the step's noise is incoherent from pixel to pixel while texture is not, so the step is scaled by a gain
+        // from its energy over the 15 x 15 around the pixel against the energy its noise would have there (the modelled noise
+        // runs about 10x the step's real energy where the step is only noise, RextureFit.h):
+        //   gain = mix(grainFloor, 1, smoothstep(grainLo, grainHi, sum of the step squared / sum of its noise SD squared)).
+        // Pure noise keeps an even floor and the ramp sits above the noise level: a cut at the noise level (and a narrow window)
+        // flips neighbouring windows between grain and none at random, islands of grain on flat walls.
+        const ivec2 l = ivec2(gl_LocalInvocationID.xy);
+        const ivec2 o = ivec2(gl_WorkGroupID.xy) * 16 - ER;
+        const ivec2 n = ivec2(p.w - 1, p.h - 1);
+        for (int i = int(gl_LocalInvocationIndex); i < EW * EW; i += 256) {
+            const vec2 v = imageLoad(fitBg, clamp(o + ivec2(i % EW, i / EW), ivec2(0), n)).xy;
+            sE[i] = v * v;
+        }
+        barrier();
+        for (int i = int(gl_LocalInvocationIndex); i < EW * 16; i += 256) {   // row sums: EW rows x the workgroup's 16 columns
+            const int r = i / 16, c = i % 16;
+            vec2 s = vec2(0.0);
+            for (int k = 0; k <= 2 * ER; ++k) s += sE[r * EW + c + k];
+            sEh[i] = s;
+        }
+        barrier();
+        if (q.x >= p.w || q.y >= p.h) return;
+        vec2 en = vec2(0.0);
+        for (int j = 0; j <= 2 * ER; ++j) en += sEh[(l.y + j) * 16 + l.x];
+        const float gain = mix(p.grainFloor, 1.0, smoothstep(p.grainLo, p.grainHi, en.x / max(en.y, 1e-20)));
+        const vec4 x = imageLoad(outI, q);
+        const float d = imageLoad(fitBg, q).x * gain;   // the step's change, on top of the grain pass
+        imageStore(outI, q, vec4(x.xyz + d * vec3(p.iwb0, p.iwb1, p.iwb2), x.w));
+    }
 }

@@ -181,6 +181,8 @@ class NativeVideoRecorder(private val context: Context, private val preview: Raw
         settings = request
         val rotation = preview.videoRotationDegrees(request.deviceRotationDegrees)
         check(rotation >= 0) { "Camera orientation is not ready for recording" }
+        // Rawr 17U fork: the front camera box turns with the recording (FrontPip).
+        if (FrontPip.enabled) runCatching { FrontPip.onRecordingStart(context, rotation) }
         // Rawr 17U fork: the start tone after the orientation check (a press that fails there stays silent) and
         // before the recorder opens the microphone, so the tone is not in the video.
         com.rawr.camera.integration.CameraSounds.videoStartBeforeRecording(request.startTone)
@@ -214,6 +216,7 @@ class NativeVideoRecorder(private val context: Context, private val preview: Raw
             metadataTransfer = request.logProfile?.transfer?.label ?: if (request.rec709) "BT.709" else "sRGB"
             // Rawr 17U fork: HEVC or APV (Settings > Video > Codec).
             engine.nativeSetCodec(VideoCodecSettings.apv(), VideoCodecSettings.apvBppHundredths())
+            engine.nativeSetDolbyVision(VideoCodecSettings.dolbyVision())
             handle = engine.nativeStart(fd, request.width, request.height, fps,
                 request.bitrate, request.intraFrames, rotation, request.bitrateMode, request.maxBFrames,
                 request.audioChannels, request.audioBitrate, request.audio.preset, request.audio.deviceId(context),
@@ -296,8 +299,26 @@ class NativeVideoRecorder(private val context: Context, private val preview: Raw
     @Synchronized override fun journalSnapshot() {
         if (isRecording) append(JSONObject().put("event", "sample")
             .put("bootNs", SystemClock.elapsedRealtimeNanos()).put("stats", stats())
+            // Rawr 17U fork: heat for the diagnostics bundle (dropped frames under load).
+            .put("thermal", thermalSnapshot())
             .put("camera", preview.cameraControlSnapshot())
             .put("processing", preview.videoImageSettingsSnapshot()?.toJson()))
+    }
+
+    /** Rawr 17U fork: the phone's thermal status (0 none .. 6 shutdown) and battery temperature (°C) for the journal. */
+    private fun thermalSnapshot(): JSONObject {
+        val out = JSONObject()
+        runCatching {
+            val pm = context.getSystemService(android.content.Context.POWER_SERVICE) as android.os.PowerManager
+            out.put("status", pm.currentThermalStatus)
+            out.put("headroom10s", pm.getThermalHeadroom(10).toDouble())
+        }
+        runCatching {
+            val battery = context.registerReceiver(null, android.content.IntentFilter(android.content.Intent.ACTION_BATTERY_CHANGED))
+            battery?.getIntExtra(android.os.BatteryManager.EXTRA_TEMPERATURE, Int.MIN_VALUE)
+                ?.takeIf { it != Int.MIN_VALUE }?.let { out.put("batteryC", it / 10.0) }
+        }
+        return out
     }
 
     @Synchronized override fun close() {

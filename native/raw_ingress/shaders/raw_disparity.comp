@@ -10,7 +10,9 @@
 //      each block, interpolated, and the correction of the block's own
 //      measured split: pd image (the loaded raw) in, raw image out.
 // Kept apart from raw_remosaic.comp: its shared memory would push that shader
-// past the 32 KB limit.
+// past the 32 KB limit. Each pass has its own pipeline (specializedPass, 0 =
+// pc.pass): only that pass's code and shared memory are compiled in.
+layout(constant_id = 0) const uint specializedPass = 0u;
 layout(local_size_x = 16, local_size_y = 16) in;
 layout(set = 0, binding = 2, r16ui) writeonly uniform uimage2D rawImage;
 layout(set = 0, binding = 8, rgba32f) writeonly uniform image2D termImage;
@@ -216,7 +218,7 @@ void main() {
     const ivec2 b0 = ivec2(gl_WorkGroupID.xy) * 16;
     const int lidx = int(gl_LocalInvocationIndex);
     const ivec2 lid = ivec2(gl_LocalInvocationID.xy);
-    if (pc.pass == 15u)
+    if ((specializedPass != 0u ? specializedPass : pc.pass) == 15u)
         gatePass(bw, bh, b0, lidx, lid);
     else
         correctPass(bw, bh, b0, lidx, lid);

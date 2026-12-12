@@ -26,6 +26,14 @@ class RenderCommandSession final {
     double chunkWaitMs() const noexcept { return chunkWaitMs_; }
     std::optional<std::array<uint64_t, timingQueryCount>> timestamps();
     double milliseconds(const std::array<uint64_t, timingQueryCount>& values, int a, int b) const noexcept;
+    // GPU span of the work recorded between beginSpan() and endSpan() (film
+    // pass batching): beginSpan() resets the two span queries and stamps the
+    // start in the current command buffer, endSpan() stamps the end before a
+    // submit, spanMs() reads it after that submit's fence. nullopt without
+    // timestamp support or when the span was not closed.
+    void beginSpan();
+    void endSpan();
+    std::optional<double> spanMs();
 
    private:
     RenderDeviceContext context_{};
@@ -33,6 +41,9 @@ class RenderCommandSession final {
     VkCommandBuffer command_ = VK_NULL_HANDLE;
     VkFence fence_ = VK_NULL_HANDLE;
     VkQueryPool timingPool_ = VK_NULL_HANDLE;
+    VkQueryPool spanPool_ = VK_NULL_HANDLE;
+    bool spanOpen_ = false;
+    bool spanClosed_ = false;
     float timestampPeriodNs_ = 0.0f;
     uint32_t timestampValidBits_ = 0;
     double chunkWaitMs_ = 0.0;

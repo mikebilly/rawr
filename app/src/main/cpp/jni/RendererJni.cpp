@@ -1,6 +1,11 @@
 #include <android/asset_manager_jni.h>
 #include <android/log.h>
+#include <cstdlib>
+#include <sys/system_properties.h>
+#include <fcntl.h>
 #include <jni.h>
+#include <sys/mman.h>
+#include <sys/stat.h>
 #include <unistd.h>
 
 #include <algorithm>
@@ -22,8 +27,10 @@
 #include "capture/multiframe/mfsr/MfsrCaptureJob.h"
 #include "capture/persistence/CaptureJob.h"
 #include "color/AutoKeyExposure.h"
+#include "color/RawrAutoExposure.h"
 #include "color/ColorMath.h"
 #include "color/FilmExposure.h"
+#include "convert/DngConverter.h"
 #include "develop/DevelopContextBuilder.h"
 #include "encoding/dng/DngCaptureWriter.h"
 #include "encoding/jpeg/JpegCaptureWriter.h"
@@ -59,6 +66,7 @@ struct Session {
     std::unique_ptr<rawrcam::renderer::RendererEngine> engine;
     std::atomic<rawrcam::renderer::RendererEngine*> activeEngine{nullptr};
     std::string cache, files, lib;
+    std::string sourcePath;  // Rawr 17U fork: the input DNG, for the Linear DNG's metadata
     jobject assets;
     // Caches follow the CFA the source is read with: an override, or a block
     // mosaic found by detection (older caches of such a file hold the raw
@@ -67,7 +75,7 @@ struct Session {
             const rawrcam::renderer::CfaOverride& cfa)
         : source(path, cfa),
           cache(path + ".linear" + cfa.key() + (source.block > 1 ? "-b" + std::to_string(source.block) : "")),
-          files(dir), lib(library), assets(e->NewGlobalRef(a)) {}
+          files(dir), lib(library), sourcePath(path), assets(e->NewGlobalRef(a)) {}
 };
 std::mutex handlesMutex;
 std::unordered_map<jlong, std::shared_ptr<Session>> handles;
@@ -184,6 +192,9 @@ rawrcam::renderer::RenderOptions options(JNIEnv* env, jstring recipe, int workin
         !rawr::local_tone::validParams(rawr::local_tone::fusionParams(t.localTone.shadowsEv, t.localTone.highlightsEv, t.localTone.sigma, t.localTone.coarsestMip, t.localTone.boostLocalContrast != 0, t.localTone.shadowDetail)))
         throw std::runtime_error("Invalid local tone recipe");
     o.adaptiveToneMode = json.text("adaptiveToneMode");
+    o.meterSceneKey = json.flag("meterSceneKey", false);
+    o.meterSceneKeyNight = int(json.number("meterSceneKeyNight", 1));
+    o.meterSceneKeyEv = std::clamp(float(json.number("meterSceneKeyEv", 0.0)), -4.0f, 4.0f);
     if (o.adaptiveToneMode == "null") o.adaptiveToneMode.clear();
     // Captures since the mode was recorded say whether the camera metered;
     // older ones metered exactly when they stored a lift.
@@ -384,7 +395,10 @@ Java_com_rawr_camera_renderer_RendererNative_render(JNIEnv* e, jobject, jlong id
         // limit, the rest as render exposure); the shadow lift then works on top
         // as on any capture. The import's 2^BaselineExposure stays only when the
         // meter finds no key: as a floor it overexposed longer exposures.
-        if (!s->source.rawr && s->source.info().sample_format == TINYDNG_SAMPLEFORMAT_IEEEFP) {
+        // A LOFIC merge in 16-bit integers (02/12 on) is metered the same way.
+        // A multi-lens DNG (meterSceneKey) too: one exposure for the three lenses, each brought to the target here.
+        if (!s->source.rawr && (s->source.info().sample_format == TINYDNG_SAMPLEFORMAT_IEEEFP ||
+                                s->source.loficMerge() || o.meterSceneKey)) {
             if (!s->measuredKey || s->measuredKey->shading != o.shading || s->measuredKey->whiteBalance != s->source.wb)
                 s->measuredKey = Session::MeasuredKey{
                     o.shading, s->source.wb,
@@ -395,24 +409,92 @@ Java_com_rawr_camera_renderer_RendererNative_render(JNIEnv* e, jobject, jlong id
             if (s->measuredKey->key && std::isfinite(s->measuredKey->key->keyEv)) {
                 constexpr float kMaxGain = 64.0f;
                 const float base = std::clamp(float(tone.aePostGain), 1.0e-6f, kMaxGain);
+                // Rawr 17U fork: a multi-lens DNG is brought to the key the camera's own photos get: dim scenes
+                // keep the camera's night look (rawr_ae, from the DNG's exposure), plus the EV it was taken with.
+                float keyOffsetEv = 0.0f;
+                if (o.meterSceneKey) {
+                    const auto time = s->source.exposureTimeNs();
+                    const auto iso = s->source.sensitivity();
+                    if (time && iso && *time > 0 && *iso > 0) {
+                        const float ev100 = rawrcam::color::rawr_ae::sceneEv100(
+                            s->measuredKey->key->keyEv, double(*time), double(*iso),
+                            s->source.aperture().value_or(0.0f), 0.18f);
+                        keyOffsetEv = rawrcam::color::rawr_ae::nightKeyOffsetEv(
+                            ev100, rawrcam::color::rawr_ae::nightLookFromId(o.meterSceneKeyNight));
+                        __android_log_print(ANDROID_LOG_INFO, "RawrRenderer", "MULTI_DNG_KEY ev100=%.2f night=%.2f ev=%.2f",
+                                            double(ev100), double(keyOffsetEv), double(o.meterSceneKeyEv));
+                    }
+                    // The camera's photos of the same dim room came out ~1 EV darker (multi13: EV -1 matched them,
+                    // medians 31-37 against 35; multi14: EV 0 at 54-74 against 29).
+                    constexpr float kMultiBiasEv = -1.0f;
+                    keyOffsetEv += o.meterSceneKeyEv + kMultiBiasEv;
+                }
+                // Rawr 17U fork, LOFIC DNG (Paulo, Dec 8, lofickey1-2, loficjpg5-8): with the 3 EV shadow lift the scene
+                // key needed -2.5 EV to match the camera's photo indoors; with the lift at 1.5 EV (loficjpg5 on) the key
+                // itself matched outdoors (keyed 2.33 against the 1.73 that gave median 86 for the camera's 95) and the
+                // AE's own exposure (BaselineExposure, base) left a room 1.5 EV dark (median 21 against 62; keyed 32).
+                // A LOFIC DNG takes the key, held by the bright cap, down to 1/8; adb shell setprop
+                // debug.rawr.lofic_key_ev <EV> shifts it (default 0).
+                // Rawr 17U fork (Paulo, Dec 9, loficjpg9-rua): keyed, the JPEG came out ~0.7 EV under the camera's photo
+                // in daylight (the sun held the bright cap down) and ~1 EV over it in a room: the key pulls every scene to
+                // the middle. The LOFIC JPEG now takes the exposure the camera metered for the shot (base, the DNG's
+                // BaselineExposure) plus 1.1 EV for the camera's own brighter look (+1.5 left it 0.2-0.5 EV over the camera's photo both in a room and in the sun, Dec 9; the room was 1.5 EV under it with
+                // base alone), with no bright cap: the local tone mapping's highlight roll-off keeps what the camera's
+                // photo burns. Only the JPEG: the DNG is left as it is. Props for the test: debug.rawr.lofic_anchor
+                // (1 metered, the default; 0 the key as before), debug.rawr.lofic_anchor_ev (offset, default 1.5),
+                // debug.rawr.lofic_key_ev (shifts either, default 0).
+                auto propFloat = [](const char* name, float fallback, float lo, float hi) {
+                    char value[PROP_VALUE_MAX] = {};
+                    if (__system_property_get(name, value) > 0) {
+                        char* end = nullptr;
+                        const float parsed = std::strtof(value, &end);
+                        if (end != value && std::isfinite(parsed)) return std::clamp(parsed, lo, hi);
+                    }
+                    return fallback;
+                };
+                float loficBiasEv = 0.0f;
+                bool loficMetered = false;
+                float loficAnchorEv = 0.0f;
+                if (s->source.loficMerge()) {
+                    loficBiasEv = propFloat("debug.rawr.lofic_key_ev", 0.0f, -4.0f, 4.0f);
+                    loficMetered = propFloat("debug.rawr.lofic_anchor", 1.0f, 0.0f, 1.0f) >= 0.5f;
+                    loficAnchorEv = propFloat("debug.rawr.lofic_anchor_ev", 1.1f, -4.0f, 4.0f);
+                    __android_log_print(ANDROID_LOG_INFO, "RawrRenderer",
+                                        "LOFIC_DNG_KEY base=%.2f biasEv=%.2f metered=%d anchorEv=%.2f",
+                                        double(base), double(loficBiasEv), int(loficMetered), double(loficAnchorEv));
+                }
                 const float keyed = std::exp2(std::log2(rawrcam::color::autoKeyPolicy(
-                                                  rawrcam::color::AutoKeyMode::Natural).targetLuma) -
-                                              s->measuredKey->key->keyEv);
+                                                  rawrcam::color::AutoKeyMode::Natural).targetLuma) +
+                                              keyOffsetEv - s->measuredKey->key->keyEv);
                 // The brightest part (P99.5, the window) may land at most 2 EV over white, the local
                 // tone mapping's highlight protection (2 EV, the editor's limit): a LOFIC DNG at +3 EV
                 // keyed to the room put the window 3.9 EV over white, 12% of the JPEG at 255 though
                 // the DNG held it (d1). The room is left darker and the shadow lift brings it up;
                 // at 1.5 EV the window held (0.3% at 255) but the room came out at median 44 (d2).
-                constexpr float kBrightMaxEv = 2.0f;
+                // A multi-lens DNG has no local tone mapping to hold highlights: its brightest part stays
+                // at most 0.3 EV over white, and nothing goes to the render exposure.
+                const float kBrightMaxEv = o.meterSceneKey ? 0.3f : 2.0f;
                 const float brightCap = std::exp2(kBrightMaxEv - s->measuredKey->key->brightEv);
-                const float wanted = std::max(1.0f, std::min(keyed, brightCap));
-                tone.aePostGain = std::clamp(wanted, 1.0f, kMaxGain);
+                // A multi-lens DNG may also come down (the phone's exposure runs brighter than the camera's photos in
+                // dim rooms, ~1.6 EV): from 1/8 to 8x.
+                // The bright cap only holds the gain back from raising highlights; it never takes the picture under
+                // 1x: a lamp clipped in the RAW (multi13: P99.5 at +4 EV) cannot be recovered by darkening, it left the
+                // room at median 10. The key alone may bring it down.
+                // A LOFIC DNG's base may be under 1x (a sunlit wall: 0.78): it may come down, to 1/8 as the multi-lens DNG.
+                const bool loficDown = s->source.loficMerge();
+                const float wanted = o.meterSceneKey ? (keyed < 1.0f ? keyed : std::min(keyed, std::max(1.0f, brightCap)))
+                                     : loficDown ? (loficMetered ? base * std::exp2(loficAnchorEv + loficBiasEv)
+                                                                 : std::min(keyed * std::exp2(loficBiasEv), brightCap))
+                                                 : std::max(1.0f, std::min(keyed, brightCap));
+                tone.aePostGain = std::clamp(wanted, (o.meterSceneKey || loficDown) ? 0.125f : 1.0f,
+                                             o.meterSceneKey ? 8.0f : kMaxGain);  // multi-lens: 3 EV at most
                 // Past the gain limit the rest goes to the render exposure (after
                 // the shadow lift in tonemap.comp), at most 3 EV; with local tone
                 // mapping on (the import's default) at most 1 EV: its shadow lift
                 // does the rest and its highlight protection (2 EV) keeps the
                 // window in range (r8: 0 EV left the AE shots at median 60/255).
                 const float extraEv = std::clamp(std::log2(wanted / float(tone.aePostGain)), 0.0f,
+                                                 o.meterSceneKey ? 0.0f :
                                                  rawr::local_tone::fusionActive(tone.localTone.shadowsEv) ? 1.0f : 3.0f);
                 tone.exposureEV += extraEv;
                 if (o.context.ultraHdrEnabled)
@@ -699,6 +781,87 @@ Java_com_rawr_camera_renderer_RendererNative_render(JNIEnv* e, jobject, jlong id
         return nullptr;
     }
 }
+// Rawr 17U fork: Linear DNG export. The full-resolution demosaic (the same cache the JPEG export starts from, before
+// white balance and tone mapping, lens shading applied as the recipe says) written as a LinearRaw DNG with the
+// source's colour metadata, so a raw developer takes the Rawr demosaic instead of its own. Returns "" on success,
+// "cancelled", or an error message.
+extern "C" JNIEXPORT jstring JNICALL Java_com_rawr_camera_renderer_RendererNative_linearDng(
+    JNIEnv* e, jobject, jlong id, jstring recipe, jint fd, jlong wallClockUnixMillis, jint utcOffsetMinutes) {
+    try {
+        auto s = get(id);
+        if (!s->engine)
+            s->engine = std::make_unique<rawrcam::renderer::RendererEngine>(s->files, s->lib,
+                                                                            AAssetManager_fromJava(e, s->assets));
+        s->activeEngine.store(s->engine.get());
+        auto& engine = *s->engine;
+        engine.cancelled = false;
+        engine.progress = 0;
+        engine.stage = 0;
+        const uint32_t width = s->source.info().width, height = s->source.info().height;
+        const auto croppedPixels = uint64_t(s->source.crop[2]) * s->source.crop[3];
+        if (croppedPixels >= 180000000u)
+            throw std::runtime_error("Linear DNG is not available for 200MP DNGs (about 1.2 GB per file)");
+        auto o = options(e, recipe, int(width), int(height), int(width), int(height));
+        // The white balance of the recipe names the demosaic cache, as in render().
+        Json recipeJson(e, recipe);
+        Json frame(e, recipeJson.child("resolvedFrame"));
+        float wb[4]{s->source.wb[0], s->source.wb[1], s->source.wb[1], s->source.wb[2]};
+        {
+            jstring k = e->NewStringUTF("whiteBalanceRggb");
+            auto a = e->CallObjectMethod(
+                frame.value, e->GetMethodID(frame.cls, "optJSONArray", "(Ljava/lang/String;)Lorg/json/JSONArray;"), k);
+            e->DeleteLocalRef(k);
+            if (a) {
+                auto cls = e->FindClass("org/json/JSONArray");
+                if (e->CallIntMethod(a, e->GetMethodID(cls, "length", "()I")) == 4)
+                    for (int i = 0; i < 4; ++i)
+                        wb[i] = float(e->CallDoubleMethod(a, e->GetMethodID(cls, "optDouble", "(ID)D"), i, double(wb[i])));
+                e->DeleteLocalRef(a);
+                e->DeleteLocalRef(cls);
+            }
+        }
+        s->source.wb = {wb[0], (wb[1] + wb[2]) * .5f, wb[3]};
+        auto path = s->cache + (o.shading ? "-lsc" : "-plain");
+        for (float gain : s->source.wb) path += "-" + std::to_string(gain);
+        path += "." + o.demosaic + (o.dualAutoContrast ? "-auto" : "-manual") + std::to_string(o.dualContrastPercent);
+        path += "-balanced-v2";
+        const uint64_t expected = uint64_t(width) * height * 8;
+        if (!std::filesystem::exists(path) || std::filesystem::file_size(path) != expected) {
+            engine.stage = 3;
+            engine.prepare(s->source, path, o);
+        }
+        if (engine.cancelled) return e->NewStringUTF("cancelled");
+        const int cacheFd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC);
+        if (cacheFd < 0) throw std::runtime_error("Cannot open the demosaic cache");
+        void* mapped = mmap(nullptr, size_t(expected), PROT_READ, MAP_SHARED, cacheFd, 0);
+        ::close(cacheFd);
+        if (mapped == MAP_FAILED) throw std::runtime_error("Cannot map the demosaic cache");
+        rawrcam::convert::LinearImage image;
+        image.rgbaHalf = static_cast<const uint16_t*>(mapped);
+        image.width = width;
+        image.height = height;
+        image.crop = s->source.crop;
+        image.keepWarp = o.distortion;
+        rawrcam::convert::ConvertOptions convertOptions;
+        convertOptions.wallClockUnixMillis = wallClockUnixMillis;
+        convertOptions.utcOffsetMinutes = std::int16_t(utcOffsetMinutes);
+        engine.stage = 5;
+        const auto result = rawrcam::convert::writeLinearDng(
+            s->sourcePath, image, "/proc/self/fd/" + std::to_string(fd),
+            [&](uint32_t done, uint32_t total) { engine.progress = 50 + int(49.0 * done / std::max(1u, total)); },
+            [&] { return engine.cancelled.load(); }, convertOptions);
+        munmap(mapped, size_t(expected));
+        __android_log_print(ANDROID_LOG_INFO, "RawrRenderer",
+                            "LINEAR_DNG ok=%d %ux%u peak=%.3f shading=%d warp=%d demosaic=%s error=%s", result.ok ? 1 : 0,
+                            result.width, result.height, result.linearPeak, o.shading ? 1 : 0, o.distortion ? 1 : 0,
+                            o.demosaic.c_str(), result.error.c_str());
+        if (result.cancelled) return e->NewStringUTF("cancelled");
+        return e->NewStringUTF(result.ok ? "" : result.error.c_str());
+    } catch (const std::exception& x) {
+        return e->NewStringUTF(x.what());
+    }
+}
+
 // These UI-facing operations borrow the engine only while holding the registry
 // lock. They must not become the last shared_ptr owner and destroy a GPU session
 // on the caller's thread if close() runs concurrently.

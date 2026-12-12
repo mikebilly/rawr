@@ -88,10 +88,19 @@ internal fun PriorityToggleTopBarButton(state: CaptureUiState, dispatch: Capture
             verticalArrangement = Arrangement.Center,
             modifier = Modifier.uprightInLandscape(state.orientation)
         ) {
+            if (DockLayout.on) {
+                // Dock layout: a cell like the others (name over value; white when a priority is on).
+                Text("S / I", color = if (active) Color(0xFFC9CCD1) else DockLayout.Label, fontFamily = CaptureMono,
+                    fontSize = 7.5.sp, lineHeight = 9.sp, fontWeight = FontWeight.SemiBold, maxLines = 1)
+                Text(if (active) "$letter $value" else "AUTO", color = if (active) DockLayout.AccentText else DockLayout.Idle,
+                    fontFamily = CaptureMono, fontSize = if (active) 9.5.sp else 11.5.sp, lineHeight = 14.sp,
+                    fontWeight = FontWeight.SemiBold, maxLines = 1, softWrap = false)
+            } else {
             Text(letter, color = color, fontFamily = CaptureMono, fontSize = 14.sp, lineHeight = 14.sp,
                 fontWeight = FontWeight.Bold, maxLines = 1)
             Text(value, color = color, fontFamily = CaptureMono, fontSize = 8.sp, lineHeight = 9.sp,
                 fontWeight = FontWeight.Bold, maxLines = 1)
+            }
         }
     }
 }

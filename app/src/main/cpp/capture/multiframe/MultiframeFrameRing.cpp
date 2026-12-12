@@ -1,6 +1,7 @@
 #include "capture/multiframe/MultiframeFrameRing.h"
 
 #include <algorithm>
+#include <functional>
 #include <iterator>
 
 #include "color/WhiteBalance.h"
@@ -15,10 +16,28 @@ MultiframeFrameRing::MultiframeFrameRing(VkPhysicalDevice physical, VkDevice dev
 bool MultiframeFrameRing::observeSubmit(VkCommandBuffer command, VkImage rawCopyImage, std::uint64_t timestampNs,
                                         const rawrcam::metadata::FrameMetadataSnapshot& metadata,
                                         const rawrcam::color::FrameColorTransform& color) {
+    return observe(timestampNs, metadata, color, [&](std::uint64_t frameId) {
+        return ring_->recordPush(command, frameId, timestampNs, rawCopyImage, VK_IMAGE_LAYOUT_GENERAL);
+    });
+}
+
+bool MultiframeFrameRing::observeSubmitFromBuffer(VkCommandBuffer command, VkBuffer rawBuffer,
+                                                  std::uint32_t rowLengthPixels, std::uint64_t timestampNs,
+                                                  const rawrcam::metadata::FrameMetadataSnapshot& metadata,
+                                                  const rawrcam::color::FrameColorTransform& color) {
+    return observe(timestampNs, metadata, color, [&](std::uint64_t frameId) {
+        return ring_->recordPushFromBuffer(command, frameId, timestampNs, rawBuffer, rowLengthPixels);
+    });
+}
+
+bool MultiframeFrameRing::observe(
+    std::uint64_t timestampNs, const rawrcam::metadata::FrameMetadataSnapshot& metadata,
+    const rawrcam::color::FrameColorTransform& color,
+    const std::function<std::optional<rawr::zsl_ring::RawImageRef>(std::uint64_t)>& push) {
     latestInputTimestampNs_ = timestampNs;
     if (!ring_) return false;
     const std::uint64_t frameId = nextFrameId_++;
-    const auto ref = ring_->recordPush(command, frameId, timestampNs, rawCopyImage, VK_IMAGE_LAYOUT_GENERAL);
+    const auto ref = push(frameId);
     if (!ref) return false;
     byTimestamp_[timestampNs] = frameId;
     committed_[timestampNs] = false;

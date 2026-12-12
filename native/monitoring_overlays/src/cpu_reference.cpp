@@ -72,7 +72,7 @@ float focusScore3x3(const std::array<float, 9>& n, const FocusPeakingParams& p) 
     const float absoluteFloor =
         std::max(0.0f, p.absoluteNoiseFloor) * (1.0f + 0.5f * std::sqrt(std::max(localMean, 0.0f)));
     const float cleaned = std::max(0.0f, hf - absoluteFloor);
-    return cleaned / (localMean + std::max(1.0e-6f, p.normalizationFloor));
+    return cleaned / (localMean + std::max(1.0e-6f, p.normalizationFloor)) * std::max(1.0f, p.detailScale);
 }
 
 float focusAlphaFromScore(float score, const FocusPeakingParams& p) noexcept {

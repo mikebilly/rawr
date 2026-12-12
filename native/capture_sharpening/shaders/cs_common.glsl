@@ -7,6 +7,7 @@
 #define CS_FLAG_AUTO_CONTRAST 2u
 #define CS_FLAG_ITER_CHECK 4u
 #define CS_FLAG_CLIP_STATE 8u
+#define CS_FLAG_RL 16u  // banded Richardson-Lucy handles sigma <= 0.84 (cs_rl.comp)
 
 // Params.state
 #define CS_STATE_NEED_PASS1 1u

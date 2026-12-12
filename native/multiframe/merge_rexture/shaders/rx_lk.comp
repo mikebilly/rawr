@@ -6,7 +6,11 @@
 // 2 = mode 2 only, 1 = mode 1 only, 3 = both. The alternate level is sampled bilinearly with a zero ring around the image.
 // In place on the flow image. Starts from lk_refine.comp.
 
+#ifdef RX_LK_FINE
+layout(local_size_x = 16, local_size_y = 4) in;
+#else
 layout(local_size_x = 16, local_size_y = 16) in;
+#endif
 layout(set = 0, binding = 0, r32f) readonly uniform image2D refI;
 layout(set = 0, binding = 1, r32f) readonly uniform image2D movI;
 layout(set = 0, binding = 2, rg32f) uniform image2D flowI;
@@ -33,6 +37,21 @@ float refAt(ivec2 q, ivec2 size) {
     return (any(lessThan(q, ivec2(0))) || any(greaterThanEqual(q, size))) ? 0.0 : imageLoad(refI, q).x;
 }
 
+#ifdef RX_LK_FINE
+vec3 referenceSample(ivec2 q, ivec2 size) {
+    float gx = refAt(q + ivec2(1, 0), size) - refAt(q - ivec2(1, 0), size);
+    float gy = refAt(q + ivec2(0, 1), size) - refAt(q - ivec2(0, 1), size);
+    return vec3(gx, gy, imageLoad(refI, q).x);
+}
+
+vec2 contribution(ivec2 B, vec2 fr, vec3 ref) {
+    float a = mz(B), b = mz(B + ivec2(1, 0)), c = mz(B + ivec2(0, 1)), d = mz(B + ivec2(1, 1));
+    float x0 = a + (b - a) * fr.x, x1 = c + (d - c) * fr.x;
+    float dt = x0 + (x1 - x0) * fr.y - ref.z;
+    return ref.xy * dt;
+}
+#endif
+
 void main() {
     const ivec2 t = ivec2(gl_WorkGroupID.xy);
     const ivec2 l = ivec2(gl_LocalInvocationID.xy);
@@ -42,6 +61,14 @@ void main() {
     bool handled = (p.which == 3) ? (mode == 1 || mode == 2) : (mode == p.which);
     if (!handled) return;                                   // uniform per workgroup
     const ivec2 size = imageSize(refI);
+#ifdef RX_LK_FINE
+    // One lane handles four pixels in the same column of a 16x16 tile.
+    const ivec2 q = t * 16 + l;
+    vec3 ref0 = referenceSample(q, size);
+    vec3 ref4 = referenceSample(q + ivec2(0, 4), size);
+    vec3 ref8 = referenceSample(q + ivec2(0, 8), size);
+    vec3 ref12 = referenceSample(q + ivec2(0, 12), size);
+#else
     const bool inTile = l.x < p.ts && l.y < p.ts;
     const ivec2 q = t * p.ts + l;
     float gx = 0.0, gy = 0.0, refv = 0.0;
@@ -50,6 +77,7 @@ void main() {
         gy = refAt(q + ivec2(0, 1), size) - refAt(q - ivec2(0, 1), size);
         refv = imageLoad(refI, q).x;
     }
+#endif
     const float A00 = tile.x, A01 = tile.y, A11 = tile.z;
     // mode 2: inverse Hessian; mode 1: principal axis
     float det = A00 * A11 - A01 * A01;
@@ -66,6 +94,13 @@ void main() {
     for (int it = 0; it < p.iterations; ++it) {
         vec2 f = sF;
         vec2 ip = floor(f), fr = f - ip;
+#ifdef RX_LK_FINE
+        ivec2 B = q + ivec2(ip);
+        red[tid] = contribution(B, fr, ref0);
+        red[tid + 64] = contribution(B + ivec2(0, 4), fr, ref4);
+        red[tid + 128] = contribution(B + ivec2(0, 8), fr, ref8);
+        red[tid + 192] = contribution(B + ivec2(0, 12), fr, ref12);
+#else
         float dt = 0.0;
         if (inTile) {
             ivec2 B = q + ivec2(ip);
@@ -74,6 +109,8 @@ void main() {
             dt = x0 + (x1 - x0) * fr.y - refv;
         }
         red[tid] = vec2(gx * dt, gy * dt);
+#endif
+        // Store each product before summing to preserve its rounding across GPU compilers.
         barrier();
         // The 8-step tree sum red[t] += red[t + s] (s = 128 .. 1) regrouped into fewer barriers: every thread forms the same
         // sub-sums in registers with the same pairing, so the total is bit-identical to the step-by-step tree.

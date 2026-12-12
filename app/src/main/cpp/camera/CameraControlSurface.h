@@ -67,6 +67,8 @@ class CameraControlSurface final {
     // a debug setprop pins a built-in profile.
     bool setCameraProfile(const std::string& json);
     std::string cameraControlSnapshot() const;
+    // Rawr 17U fork: the RAW size the lens streams (nullopt = not known).
+    std::optional<std::pair<uint32_t, uint32_t>> lensRawSize(const std::string& lensId) const;
     std::string exportCameraControls();
     void importCameraControls(const std::string& text, bool applyOpen);
     void resetCameraControls(bool allCameras);

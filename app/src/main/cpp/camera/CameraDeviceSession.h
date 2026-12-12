@@ -34,6 +34,8 @@ class CameraDeviceSession final {
     // retry = a repeat of a start the camera service rejected as unlisted: no discovery sweep and no reject line per
     // attempt (the sweep probes up to 63 ids and logs each), it runs once for the attempt that finds the camera.
     std::optional<LensRoute> select(const LensRoute&, const Diagnostic&, bool retry = false);
+    // Rawr 17U fork: the RAW size a route would stream, negotiated as select() does, without selecting it.
+    std::optional<std::pair<uint32_t, uint32_t>> negotiatedRawSize(const LensRoute& route) const;
     // True when the last select() failed only because the camera service does not list a camera id this process
     // has opened before: the id comes back once the HAL finishes closing the device (after a forced close).
     bool lastSelectRejectedTransient() const noexcept { return selectRejectedTransient_; }
@@ -195,6 +197,10 @@ class CameraDeviceSession final {
     ANativeWindow* captureWindow_ = nullptr;
     bool captureConfigured_ = false;
     std::vector<CameraKeySetting> stillKeys_;
+    // Rawr 17U fork: the still asks for its own sensor mode and hands over a quad (2x2) frame that Rawr remosaics
+    // (1x 50MP Q, Tele 50MP Q). The camera's AWB measures that frame as if it were Bayer and lands yellow, so in Auto
+    // WB the still takes the viewfinder's AWB gains and transform (the viewfinder streams plain Bayer).
+    bool stillHoldsViewfinderWb_ = false;
     std::string stillKeysCameraId_;
     std::string stillGate_;  // the recipe's vendor gate: its preset adds per-still keys and result probes
     ANativeWindow* monitorWindow_ = nullptr;  // Rawr 17U fork: RAW video monitor (see setMonitorWindow)

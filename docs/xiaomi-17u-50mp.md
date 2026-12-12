@@ -24,6 +24,22 @@ The main's stream use case (0x80103), vendor keys, 640x480 YUV and reader usage 
 existing Unspektrawesome lens profile (Main 23mm 50MP 30 FPS); the tele's keys too. The same use
 case on the tele and the UW values were found by testing.
 
+Where each value is in the Unspektrawesome lens profile export (`Lens_profiles.unspektrawesome`, a zip with a
+`manifest.json`; app 1.3.0, exported on the 17U), and what Rawr made of it:
+
+| Unspektrawesome (`profiles[]`) | Value | Rawr lens profile |
+|---|---|---|
+| Main 23mm 50MP 30 FPS: `rawSession.rawStreamUseCase` | 524547 (0x80103) | `streams.photo.useCase` 524547 |
+| Main 23mm 50MP 30 FPS: `rawSession.rawReaderUsage` | 1048579 (0x100003) | `streams.photo.buffers.usage` "0x100003" |
+| Main 23mm 50MP 30 FPS: `rawSession.companionWidth/Height/Format` | 640 x 480, 35 (YUV_420_888) | the 640x480 YUV companion Rawr adds on use-case lenses |
+| Main 23mm 50MP 30 FPS: `vendorOverrides.tags` | `current_mode` [0] and `xiaomi.remosaic.enabled` [1], SESSION and REQUEST | the same keys, scope Still only (in Session/Request the binned viewfinder gets the pedestal above) |
+| Main 23mm 50MP 30 FPS: `format`, `width`, `height` | RAW_SENSOR 8192 x 6144 | `streams.photo` RAW16 8192x6144, asked per still; the viewfinder stays on the binned 4096x3072 |
+| Tele 50MP 24 FPS: `vendorOverrides.tags` | `current_mode` [1], SESSION and REQUEST | `current_mode` 1, scope Still |
+| Tele 50MP 24 FPS: `width`, `height` | 8160 x 6144 (no stream use case in this profile) | `streams.photo` RAW16 8160x6144 with use case 0x80103 (found by testing) |
+
+The 17U's `Tele 50MP` also sends `xiaomi.zoomRatio.debug.zoomRatioDebugEnable` 1 and `setZoomRatioCode` 4.3 on
+every request; those keys are not in the Unspektrawesome profiles.
+
 ## What the HAL needs
 
 - **Stream use case 0x80103 on the full-size output** (vendor value, not in
@@ -109,6 +125,15 @@ warming from 35 to 42 C; shots 2-5 of each block):
 
 The app now waits for the sensor (one 200 MP frame every ~133 ms). Merge, demosaic, render and Ultra HDR
 (about 7.5-8 s) are unchanged, so the end-to-end gain is small.
+
+## Who does the remosaic
+
+| Lens | Full-size RAW | Remosaic |
+|---|---|---|
+| 1x 50MP, 0.6x 50MP | 8192x6144 | The camera: the still asks for `xiaomi.remosaic.enabled` 1 and the DNG arrives already Bayer. Rawr's Photo remosaic (Detail / Detail+) is not used. |
+| Tele 50MP | 8160x6144 | The camera (`current_mode` 1): the DNG arrives already Bayer. |
+| 1x 50>25 | 8192x6144 | The camera, then Rawr bins the Bayer frame 2x2 to 25 MP. |
+| Tele 200>50, 200>25, 200 SF | 16320x12288 RAW10, 4x4 blocks | Rawr. The 17U's HAL has no remosaic for this RAW (no REMOSAIC_REPROCESSING capability), so Rawr turns the 4x4 blocks into Bayer itself with the fork's fast 4x4 remosaic ("standard" in the lens profile): on the GPU while reducing to 50 or 25 MP, and on the CPU for the full 200 MP single frame (about 0.8-0.9 s on the 17U). |
 
 ## Known limits
 

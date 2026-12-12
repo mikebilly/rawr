@@ -16,10 +16,6 @@
 // re-read at most once per second.
 //
 //   debug.rawr.stab_roll        1 (default) wide roll budget; 0 = the old ~1.1 deg roll cap
-//   debug.rawr.stab_ois_hybrid  0 (default) OIS off while stabilising; 1 = keep OIS on and let the
-//                                gyro warp correct only slow pitch/yaw plus all roll. EXPERIMENTAL: an
-//                                estimated split (no lens-position feedback on the 17U); it simulated worse
-//                                and looked worse on the phone (Nov 30). Kept for anyone with OIS data.
 //   debug.rawr.stab_lookahead   0 (default) causal smoothing; N = delay the recording by N frames
 //                                (clamped 4..20; 15 simulated best at 60 fps) and smooth with that much
 //                                future gyro data. Holds N + 1 RAW frames (~25 MB each at 4K)
@@ -32,13 +28,12 @@
 //                                shown exposure still eases: highlights no longer clip during the fade) and
 //                                the tone curve keeps its 0.3 s viewfinder pace while recording
 //
-// Look-ahead, wide roll and the OIS hybrid are fixed for a whole recording (read when it starts): switching
+// Look-ahead and wide roll are fixed for a whole recording (read when it starts): switching
 // them mid-clip would reset or snap the stabiliser. The OIS diagnostic applies at once.
 namespace rawrcam::geometry {
 
 struct StabilizerTuning {
     bool wideRoll = true;
-    bool oisHybrid = false;
     int lookaheadFrames = 0;
     bool oisDiagnostics = false;
     bool videoAeResponsive = false;
@@ -75,7 +70,6 @@ inline int readIntProperty(const char* name, int fallback) noexcept {
 #endif
 
 // Whether the camera reports lens OIS on (LENS_OPTICAL_STABILIZATION_MODE of the latest result): -1 unknown.
-// The OIS hybrid only splits the work with the lens when the lens really stabilises.
 inline std::atomic<int>& stabilizerOisReported() noexcept {
     static std::atomic<int> reported{-1};
     return reported;
@@ -101,7 +95,6 @@ inline void setAppStabilizerTuning(StabilizerTuning tuning) noexcept {
         StabilizerTuning t = store.app;
 #if defined(__ANDROID__)
         t.wideRoll = detail::readIntProperty("debug.rawr.stab_roll", t.wideRoll ? 1 : 0) != 0;
-        t.oisHybrid = detail::readIntProperty("debug.rawr.stab_ois_hybrid", t.oisHybrid ? 1 : 0) != 0;
         t.lookaheadFrames =
             clampLookaheadFrames(detail::readIntProperty("debug.rawr.stab_lookahead", t.lookaheadFrames));
         t.oisDiagnostics = detail::readIntProperty("debug.rawr.stab_ois_diag", t.oisDiagnostics ? 1 : 0) != 0;

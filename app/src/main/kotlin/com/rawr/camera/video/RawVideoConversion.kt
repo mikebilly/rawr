@@ -151,14 +151,33 @@ object RawVideoConversion {
                     }
                 }.fold({ if (it.isEmpty()) " + WAV" else " (WAV failed: $it)" }, { " (WAV failed: ${it.message})" })
             }
+            // Rawr 17U fork: the recording's Gyroflow log (<clip>.gcsv beside the .rraw), copied in with the DNGs.
+            val gyro = gyroLogBeside(context, base)?.let { log ->
+                runCatching {
+                    val uri = checkNotNull(create(context, folder, "$base.gcsv")) { "cannot create the log" }
+                    checkNotNull(resolver.openOutputStream(uri)).use { out ->
+                        checkNotNull(resolver.openInputStream(log)).use { it.copyTo(out) }
+                    }
+                }.fold({ " + Gyroflow log" }, { " (Gyroflow log failed: ${it.message})" })
+            } ?: ""
             val truncated = if (info.optBoolean("truncated")) " (the recording ended early: its whole frames)" else ""
             val fill = if (filled > 0) " ($filled missed frames filled with the one before, camera at " +
                 "%.1f fps)".format(timeline.optDouble("measuredFps")) else ""
-            return "$frames DNGs$fill$wav in $folder$truncated"
+            return "$frames DNGs$fill$wav$gyro in $folder$truncated"
         } finally {
             RawVideoConvertNative.nativeClose(handle)
         }
     }
+
+    /** The Gyroflow log RAW video saved beside the clip (Documents/Rawr RAW/<clip>.gcsv), if there is one. */
+    private fun gyroLogBeside(context: Context, base: String): Uri? = runCatching {
+        val collection = MediaStore.Files.getContentUri("external")
+        context.contentResolver.query(collection, arrayOf(MediaStore.Files.FileColumns._ID),
+            "${MediaStore.Files.FileColumns.RELATIVE_PATH} = ? AND ${MediaStore.Files.FileColumns.DISPLAY_NAME} = ?",
+            arrayOf("$FOLDER/", "$base.gcsv"), null)?.use { c ->
+            if (c.moveToFirst()) ContentUris.withAppendedId(collection, c.getLong(0)) else null
+        }
+    }.getOrNull()
 
     private fun create(context: Context, folder: String, name: String): Uri? {
         val values = ContentValues().apply {
@@ -168,6 +187,24 @@ object RawVideoConversion {
             put(MediaStore.Files.FileColumns.RELATIVE_PATH, folder)
         }
         return context.contentResolver.insert(MediaStore.Files.getContentUri("external"), values)
+    }
+
+    /**
+     * Rawr 17U fork: 18 values for the native side - 1 when the recording had distortion correction on and the lens
+     * profile carries a model, then its width, height, fx, fy, cx, cy, k[8], outputScale and the raw frame's size.
+     */
+    private fun distortion(header: JSONObject): DoubleArray {
+        val none = DoubleArray(18)
+        if (!header.optBoolean("distortionCorrection", false)) return none
+        val snapshot = header.optJSONObject("snapshot") ?: return none
+        val d = snapshot.optJSONObject("profileDistortion") ?: return none
+        val k = d.optJSONArray("k") ?: return none
+        if (k.length() < 8) return none
+        return doubleArrayOf(1.0, d.optDouble("width", 0.0), d.optDouble("height", 0.0), d.optDouble("fx", 0.0),
+            d.optDouble("fy", 0.0), d.optDouble("cx", 0.0), d.optDouble("cy", 0.0)) +
+            DoubleArray(8) { k.optDouble(it, 0.0) } +
+            doubleArrayOf(d.optDouble("outputScale", 1.0), snapshot.optDouble("rawWidth", 0.0),
+                snapshot.optDouble("rawHeight", 0.0))
     }
 
     private fun setup(handle: Long, header: JSONObject): String {
@@ -182,7 +219,8 @@ object RawVideoConversion {
             array(camera.optJSONArray("blackLevelPattern"), 4, 0.0) +
             doubleArrayOf(camera.optDouble("whiteLevel", 0.0)) +
             array(header.optJSONArray("asShotNeutral"), 3, 1.0) +
-            doubleArrayOf(camera.optDouble("focalLengthMm", 0.0), camera.optDouble("aperture", 0.0))
+            doubleArrayOf(camera.optDouble("focalLengthMm", 0.0), camera.optDouble("aperture", 0.0)) +
+            distortion(header)
         val orientation = when (((header.optInt("rotationDegrees") % 360) + 360) % 360) {
             90 -> 6
             180 -> 3

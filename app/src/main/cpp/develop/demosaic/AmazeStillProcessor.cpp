@@ -1,4 +1,5 @@
 #include "develop/demosaic/AmazeStillProcessor.h"
+#include "develop/demosaic/AmazeFastPolicy.h"
 
 #include <chrono>
 #include <limits>
@@ -72,16 +73,28 @@ void AmazeStillProcessor::configure(const rawrcam::vulkan::VulkanContext& contex
 }
 
 void AmazeStillProcessor::ensureRuntimeResources() {
+    runtime_.ensureResources();
+    buildPipeline();
+}
+
+void AmazeStillProcessor::prewarm(bool includeWorkspace) {
+    if (!configured()) return;
+    if (includeWorkspace) ensureRuntimeResources();
+    else buildPipeline();
+}
+
+void AmazeStillProcessor::buildPipeline() {
     if (pipeline_) return;
 
     emit("AMAZE_STILL_INIT_BEGIN raw=" + std::to_string(width_) + "x" + std::to_string(height_));
-    runtime_.ensureResources();
 
     ::amaze::PipelineConfig cfg{};
     cfg.width = width_;
     cfg.height = height_;
     cfg.pattern = pattern_;
     cfg.inputMode = ::amaze::InputMode::PackedCfaRgba16fImage;
+    cfg.halfScratch = runtime_.float16Compute();
+    applyAmazeFastPolicy(cfg);
 
     const char* reason = nullptr;
     if (!::amaze::AmazePipeline::validateConfig(cfg, &reason)) {

@@ -1,13 +1,12 @@
 #version 450
+#extension GL_EXT_control_flow_attributes : require
 #extension GL_GOOGLE_include_directive : enable
-// Rexture alignment, levels 1 and 2: rx_block_match specialised to tile 16, radius 4, metric 1 (L2, window sampled with clamped
-// coordinates, ties-to-even rounding of the start) and the production tie rule (plain fp32 sums, first minimum in (sy, sx) scan
-// order), plus the prior preference below. Same work split as the general shader (one workgroup per tile, one thread per candidate, shared copies of the
-// reference tile and the window), with the loop bounds and addressing fixed at compile time. Verification builds (exactTies) and
-// the 8 px coarsest level keep using rx_block_match.
+// Rexture alignment, levels 1 and 2. One workgroup scores the 9x9 search around
+// the rounded prior for a 16x16 tile. Each lane accumulates up to four adjacent
+// horizontal offsets, in the original pixel order for each candidate.
 #include "rx_common.glsl"
 
-layout(local_size_x = 96) in;
+layout(local_size_x = 32) in;
 layout(set = 0, binding = 0, r32f) readonly uniform image2D refI;
 layout(set = 0, binding = 1, r32f) readonly uniform image2D movI;
 layout(set = 0, binding = 2, rg32f) uniform image2D flowI;
@@ -21,9 +20,12 @@ layout(push_constant) uniform P { int ts, radius, metric, exactTies; float prior
 
 const int TS = 16, R = 4, W = TS + 2 * R, N = 2 * R + 1, CAND = N * N;
 
-shared float sRef[TS * TS];
-shared float sMov[W * W];
-shared float sCost[96];
+const int REF_STRIDE = TS / 4, MOV_STRIDE = W / 4;
+const int GROUPS_PER_SEARCH_ROW = (N + 3) / 4;
+
+shared vec4 sRef[TS * REF_STRIDE];
+shared vec4 sMov[W * MOV_STRIDE];
+shared float sCost[CAND];
 
 float refinedCost(int c) {   // cost at the parabola minimum along x and along y (neighbours inside the search window only)
     const int sy = c / N, sx = c % N;
@@ -40,6 +42,17 @@ float refinedCost(int c) {   // cost at the parabola minimum along x and along y
     return max(c0 - red, 0.0);
 }
 
+vec4 loadRef4(ivec2 q) {
+    return vec4(imageLoad(refI, q).x,
+                imageLoad(refI, q + ivec2(1, 0)).x,
+                imageLoad(refI, q + ivec2(2, 0)).x,
+                imageLoad(refI, q + ivec2(3, 0)).x);
+}
+
+float loadMov(ivec2 q, ivec2 n) {
+    return imageLoad(movI, clamp(q, ivec2(0), n - 1)).x;
+}
+
 void main() {
     const ivec2 t = ivec2(gl_WorkGroupID.xy);
     const int tid = int(gl_LocalInvocationID.x);
@@ -48,22 +61,44 @@ void main() {
     const ivec2 base = ivec2(roundEven(fl));
     const ivec2 w0 = t * TS + base - R;
     const ivec2 n = imageSize(movI);
-    for (int i = tid; i < TS * TS; i += 96) sRef[i] = imageLoad(refI, t * TS + ivec2(i % TS, i / TS)).x;
-    for (int i = tid; i < W * W; i += 96)
-        sMov[i] = imageLoad(movI, clamp(w0 + ivec2(i % W, i / W), ivec2(0), n - 1)).x;
-    barrier();
-    float cost = 3.4e38;
-    if (tid < CAND) {
-        const int sy = tid / N, sx = tid % N;
-        float acc = 0.0;
-        for (int py = 0; py < TS; ++py)
-            for (int px = 0; px < TS; ++px) {
-                float e = sRef[py * TS + px] - sMov[(py + sy) * W + px + sx];
-                acc += e * e;
-            }
-        cost = acc;
+    for (int i = tid; i < TS * REF_STRIDE; i += int(gl_WorkGroupSize.x))
+        sRef[i] = loadRef4(t * TS + ivec2(4 * (i % REF_STRIDE), i / REF_STRIDE));
+    for (int i = tid; i < W * MOV_STRIDE; i += int(gl_WorkGroupSize.x)) {
+        const ivec2 q = w0 + ivec2(4 * (i % MOV_STRIDE), i / MOV_STRIDE);
+        sMov[i] = vec4(loadMov(q, n), loadMov(q + ivec2(1, 0), n),
+                       loadMov(q + ivec2(2, 0), n), loadMov(q + ivec2(3, 0), n));
     }
-    sCost[tid] = cost;
+    barrier();
+    if (tid < GROUPS_PER_SEARCH_ROW * N) {
+        const int sy = tid / GROUPS_PER_SEARCH_ROW, groupX = tid % GROUPS_PER_SEARCH_ROW;
+        vec4 acc = vec4(0.0);
+        for (int py = 0; py < TS; ++py) {
+            const int row = (sy + py) * MOV_STRIDE;
+            vec4 left = sMov[row + groupX];
+            [[unroll]] for (int g = 0; g < REF_STRIDE; ++g) {
+                // The final read can reach the row end. Only discarded components need that word.
+                const vec4 right = sMov[row + min(groupX + g + 1, MOV_STRIDE - 1)];
+                const vec4 r = sRef[py * REF_STRIDE + g];
+                vec4 e = r.x - left;
+                acc += e * e;
+                e = r.y - vec4(left.yzw, right.x);
+                acc += e * e;
+                e = r.z - vec4(left.zw, right.xy);
+                acc += e * e;
+                e = r.w - vec4(left.w, right.xyz);
+                acc += e * e;
+                left = right;
+            }
+        }
+        // The three groups own offsets 0..3, 4..7, and 8.
+        const int c = sy * N + 4 * groupX;
+        sCost[c] = acc.x;
+        if (groupX < GROUPS_PER_SEARCH_ROW - 1) {
+            sCost[c + 1] = acc.y;
+            sCost[c + 2] = acc.z;
+            sCost[c + 3] = acc.w;
+        }
+    }
     barrier();
     if (tid == 0) {
         float best = sCost[0];

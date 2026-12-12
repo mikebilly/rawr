@@ -72,6 +72,7 @@ internal class StabilizerSensor(context: Context) : SensorEventListener {
         enabled = active
         runCatching { NativeStabilizer.setEnabled(active) }
         StabilizerState.setActive(active)
+        if (!active) StabilizerState.setApplied(false)
 
         if (!active && !listeningGravity) {
             sensorThread?.quitSafely()
@@ -85,12 +86,19 @@ internal class StabilizerSensor(context: Context) : SensorEventListener {
         configure(false, 1.0f, false)
     }
 
+    private var appliedCountdown = 0
+
     override fun onSensorChanged(event: SensorEvent) {
         if (!enabled || event.values.size < 3) return
         when (event.sensor.type) {
             Sensor.TYPE_GYROSCOPE -> {
                 runCatching {
                     NativeStabilizer.pushGyro(event.timestamp, event.values[0], event.values[1], event.values[2])
+                }
+                // Whether recorded frames are really being warped, a few times a second: OIS goes off only then.
+                if (--appliedCountdown <= 0) {
+                    appliedCountdown = 50
+                    StabilizerState.setApplied(runCatching { NativeStabilizer.applied() }.getOrDefault(false))
                 }
             }
             Sensor.TYPE_GRAVITY -> {
@@ -127,7 +135,6 @@ internal class StabilizerSensor(context: Context) : SensorEventListener {
 
         // Stabilisation lab (Settings > Video encoder): experimental parts, A/B testable without a reinstall.
         private const val KEY_LAB_WIDE_ROLL = "stab_lab_wide_roll"
-        private const val KEY_LAB_OIS_HYBRID = "stab_lab_ois_hybrid"
         private const val KEY_LAB_LOOKAHEAD = "stab_lab_lookahead"
         private const val KEY_LAB_OIS_DIAG = "stab_lab_ois_diag"
         private const val KEY_LAB_VIDEO_AE = "stab_lab_video_ae_responsive"
@@ -137,7 +144,6 @@ internal class StabilizerSensor(context: Context) : SensorEventListener {
 
         data class Lab(
             val wideRoll: Boolean = true,
-            val oisHybrid: Boolean = false,
             val lookaheadFrames: Int = 0,
             val oisDiagnostics: Boolean = com.rawr.camera.BuildConfig.DEBUG,
             /** Rawr AE in video: responsive (true) or upstream's slow, eased behaviour. */
@@ -148,7 +154,6 @@ internal class StabilizerSensor(context: Context) : SensorEventListener {
             val p = context.applicationContext.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
             return Lab(
                 wideRoll = p.getBoolean(KEY_LAB_WIDE_ROLL, true),
-                oisHybrid = p.getBoolean(KEY_LAB_OIS_HYBRID, false),
                 lookaheadFrames = p.getInt(KEY_LAB_LOOKAHEAD, 0).let { if (it in LOOKAHEAD_CHOICES) it else 0 },
                 oisDiagnostics = p.getBoolean(KEY_LAB_OIS_DIAG, com.rawr.camera.BuildConfig.DEBUG),
                 videoAeResponsive = p.getBoolean(KEY_LAB_VIDEO_AE, true)
@@ -159,7 +164,6 @@ internal class StabilizerSensor(context: Context) : SensorEventListener {
         fun setLab(context: Context, lab: Lab) {
             context.applicationContext.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit()
                 .putBoolean(KEY_LAB_WIDE_ROLL, lab.wideRoll)
-                .putBoolean(KEY_LAB_OIS_HYBRID, lab.oisHybrid)
                 .putInt(KEY_LAB_LOOKAHEAD, lab.lookaheadFrames)
                 .putBoolean(KEY_LAB_OIS_DIAG, lab.oisDiagnostics)
                 .putBoolean(KEY_LAB_VIDEO_AE, lab.videoAeResponsive)
@@ -171,16 +175,20 @@ internal class StabilizerSensor(context: Context) : SensorEventListener {
             val lab = lab(context)
             runCatching {
                 NativeStabilizer.setTuning(
-                    lab.wideRoll, lab.oisHybrid, lab.lookaheadFrames, lab.oisDiagnostics, lab.videoAeResponsive
+                    lab.wideRoll, lab.lookaheadFrames, lab.oisDiagnostics, lab.videoAeResponsive
                 )
             }
-            StabilizerState.setOisHybrid(effectiveLab()?.oisHybrid ?: lab.oisHybrid)
         }
 
         /** The values the stabiliser really uses (an adb debug.rawr.stab_* property overrides the app), or null. */
         fun effectiveLab(): Lab? = runCatching {
             val v = NativeStabilizer.effectiveTuning()
-            Lab(v[0] != 0, v[1] != 0, v[2], v[3] != 0, v.getOrElse(4) { 1 } != 0)
+            Lab(
+                wideRoll = v[0] != 0,
+                lookaheadFrames = v[1],
+                oisDiagnostics = v[2] != 0,
+                videoAeResponsive = v.getOrElse(3) { 1 } != 0
+            )
         }.getOrNull()
 
         /** Adaptive SO(3) smoothing time constant: Standard (1.8 s) handles steady, walking, running & pans; Strong (2.4 s) is extra locked-in. */

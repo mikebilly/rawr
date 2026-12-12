@@ -151,10 +151,27 @@ void VideoProcessingResources::beginRecording() {
     monitorSumMs_ = 0.0;
     monitorSamples_ = 0;
     fastLogged_ = false;
+    fastZoomed_ = false;
     stagePending_.fill(false);
     stageSumMs_.fill(0.0);
     stageSamples_ = 0;
     totalPeak_.reset();
+}
+void VideoProcessingResources::switchRaw(uint32_t rawWidth, uint32_t rawHeight, const VideoKeptArea& kept) {
+    if (!demosaic_ || (processingKey_.rawWidth == rawWidth && processingKey_.rawHeight == rawHeight &&
+                       processingKey_.kept == kept))
+        return;
+    auto next = std::make_unique<VideoDemosaic>(context_.gpuContext(), rawWidth, rawHeight, processingKey_.width,
+                                                processingKey_.height, kept, videoResampleEnabled(),
+                                                processingKey_.zoom);
+    next->selectDownscaleFilter();
+    (void)context_.waitIdle();
+    demosaic_ = std::move(next);
+    processingKey_.rawWidth = rawWidth;
+    processingKey_.rawHeight = rawHeight;
+    processingKey_.kept = kept;
+    fastLogged_ = false;  // log the fast path state of the new lens
+    fastZoomed_ = false;
 }
 VideoProcessingResources::Prepared VideoProcessingResources::prepare(rawrcam::vulkan::VulkanContext& context,
                                                                      const ProcessingKey& key,
@@ -180,7 +197,7 @@ VideoProcessingResources::Prepared VideoProcessingResources::prepare(rawrcam::vu
         check(vkCreateQueryPool(context.device(), &queryInfo, nullptr, &pool), "video monitor query pool");
     out.demosaic =
         std::make_unique<VideoDemosaic>(context.gpuContext(), key.rawWidth, key.rawHeight, key.width, key.height,
-                                        key.kept, videoResampleEnabled());
+                                        key.kept, videoResampleEnabled(), key.zoom);
     for (auto& stage : out.post) {
         stage = std::make_unique<rawr::post::PostDemosaicProcessor>(
             context.physicalDevice(), context.device(), context.queueFamily(), key.width, key.height, key.fccSteps,
@@ -197,8 +214,10 @@ VideoProcessingResources::Prepared VideoProcessingResources::prepare(rawrcam::vu
     char fastProp[PROP_VALUE_MAX] = {};
     __system_property_get("debug.rawr.video.fast", fastProp);
     const bool fastTenBit = key.outputFormat == VK_FORMAT_A2B10G10R10_UNORM_PACK32;
+    // Rawr 17U fork: a recording that follows the zoom (Photography Kit, Leitz ring) gets it too when its base
+    // area is the 1:1 crop, used while the zoom is at 1x (it lost the fast path at 4K60: 23% frames dropped).
     if (fastProp[0] != '0' && (fastTenBit || key.outputFormat == VK_FORMAT_R8G8B8A8_UNORM) &&
-        out.demosaic->sensorScale() == 1u && std::string(out.demosaic->method()) == "quad_guided_chroma") {
+        out.demosaic->fastGeometry()) {
         try {
             out.fastBake = makeTonemap(context, VK_FORMAT_R16G16B16A16_SFLOAT, renderLut);
             out.fast = std::make_unique<VideoFastPath>(context.physicalDevice(), context.device(), key.width,

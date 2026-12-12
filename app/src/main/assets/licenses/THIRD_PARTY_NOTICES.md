@@ -19,6 +19,7 @@ of this file. The GNU GPL v3 text is the repository `LICENSE`.
 | QB binning, adapted from a privately shared GPL-3.0 implementation (2026) | `app/src/main/cpp/renderer/NaturalBayerBin.h` | — | GPL-3.0 |
 | spektrafilm / spektrafilm-ofx | `native/spektrafilm`, `app/src/main/assets/spektrafilm` | https://github.com/chaert-s/spektrafilm-ofx , https://github.com/andreavolpato/spektrafilm | GPL-3.0-only |
 | hdr-plus-swift / Burst Photo (HDR+ spatial merge) | `native/multiframe/merge_hdrplus` | https://github.com/martin-marek/hdr-plus-swift | GPL-3.0 |
+| OpenDRT v1.1.0 (Jed Smith), ported to GLSL from Klipp's Kotlin port (Flabbjaxaren) | `native/tonemap_engine/shaders/color/opendrt.glsl` | https://github.com/jedypod/open-display-transform , https://github.com/Flabbjaxaren/klipp | GPL-3.0 |
 | libultrahdr (Ultra HDR / JPEG_R mux) | `native/gainmap` | https://github.com/google/libultrahdr | Apache-2.0 |
 | Oklab gamut clipping (Björn Ottosson) | `native/tonemap_engine` | https://bottosson.github.io/posts/gamutclipping/ | MIT |
 | tinydng | `native/tinydng` | https://github.com/syoyo/tinydng | MIT |

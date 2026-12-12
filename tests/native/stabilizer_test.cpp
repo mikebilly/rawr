@@ -314,36 +314,6 @@ void testWideRollBudget() {
     }
 }
 
-void testOisHybridLeavesFastPitchYawToTheLens() {
-    // 10 Hz tremor on yaw (device X) and roll (device Z). Without the hybrid the warp cancels both; with it the
-    // lens OIS is assumed to remove fast yaw, so the warp leaves it (cancelling it again doubled the jitter) but
-    // still cancels roll, which the lens cannot.
-    float yawCorrection[2] = {0, 0}, rollCorrection[2] = {0, 0};
-    for (int hybrid = 0; hybrid < 2; ++hybrid) {
-        StabilizerEngine engine;
-        engine.setEnabled(true);
-        engine.setConfig(1.8f, false);
-        engine.setOisHybrid(hybrid == 1);
-        assert(engine.oisHybrid() == (hybrid == 1));
-        engine.setRoom(0.1f, 0.1f, 0.05f);
-        int64_t t = 1'000'000'000LL;
-        for (int i = 0; i < 800; ++i, t += 2'500'000LL) {
-            const float sec = float(i) * 0.0025f;
-            const float w = 2.0f * kPi * 10.0f * 0.004f * std::cos(2.0f * kPi * 10.0f * sec);
-            engine.pushGyro(t, w, 0.0f, w);
-            if (i > 400) {
-                const auto m = engine.sampleFrame({t, t, t, false});
-                assert(m.valid && m.midShake.finite());
-                yawCorrection[hybrid] = std::max(yawCorrection[hybrid], std::fabs(m.midShake.y));
-                rollCorrection[hybrid] = std::max(rollCorrection[hybrid], std::fabs(m.midShake.z));
-            }
-        }
-    }
-    assert(yawCorrection[0] > 0.003f);                       // plain: cancels the 0.004 rad tremor
-    assert(yawCorrection[1] < 0.35f * yawCorrection[0]);    // hybrid: leaves most of it to the lens
-    assert(rollCorrection[1] > 0.8f * rollCorrection[0]);   // roll still corrected
-}
-
 void testLookaheadAnticipatesAndReducesPanLag() {
     // 1.5 s still, then a steady 0.5 rad/s yaw pan. All gyro data is in (the recorder renders late).
     StabilizerEngine engine;
@@ -387,17 +357,16 @@ void testTuningClamp() {
     // The app's settings reach the stabiliser at once (no property layer on the host).
     StabilizerTuning app;
     app.wideRoll = false;
-    app.oisHybrid = true;
     app.lookaheadFrames = 2;
     app.oisDiagnostics = false;
     setAppStabilizerTuning(app);
     const StabilizerTuning used = stabilizerTuning();
-    assert(!used.wideRoll && used.oisHybrid && used.lookaheadFrames == 4 && !used.oisDiagnostics);
+    assert(!used.wideRoll && used.lookaheadFrames == 4 && !used.oisDiagnostics);
     setAppStabilizerTuning(StabilizerTuning{});
     assert(stabilizerTuning().wideRoll && stabilizerTuning().lookaheadFrames == 0);
     // Host build: no system properties, the defaults apply.
     const auto tuning = stabilizerTuning();
-    assert(tuning.wideRoll && !tuning.oisHybrid && tuning.lookaheadFrames == 0 && !tuning.oisDiagnostics);
+    assert(tuning.wideRoll && tuning.lookaheadFrames == 0 && !tuning.oisDiagnostics);
 }
 
 }  // namespace
@@ -410,7 +379,6 @@ int main() {
     testRollingShutterWhipPanAndMarginGuarantee();
     testHorizonLevellingAnd1080pFallback();
     testWideRollBudget();
-    testOisHybridLeavesFastPitchYawToTheLens();
     testLookaheadAnticipatesAndReducesPanLag();
     testTuningClamp();
     std::puts("stabilizer_test: ALL PASSED");

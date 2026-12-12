@@ -46,7 +46,7 @@ internal fun LensDcpProfiles(
             onClick = { open = true }
         )
         error?.let {
-            Text(it, color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall,
+            Text(tr(it), color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall,
                 modifier = Modifier.padding(horizontal = SettingsRowHorizontalPadding, vertical = 12.dp))
         }
     }
@@ -63,7 +63,7 @@ internal fun LensDcpProfiles(
                             modifier = Modifier.testTag(lensEditorTag("dcpSort"))) { Text(tr("Sort")) }
                         DropdownMenu(expanded = sorting, onDismissRequest = { sorting = false }) {
                             listOf(false to "Name (A–Z)", true to "Name (Z–A)").forEach { (descending, label) ->
-                                DropdownMenuItem(text = { Text(label) }, onClick = { sorting = false; onSort(descending) },
+                                DropdownMenuItem(text = { Text(tr(label)) }, onClick = { sorting = false; onSort(descending) },
                                     modifier = Modifier.testTag(lensEditorTag(if (descending) "dcpSortDescending" else "dcpSortAscending")))
                             }
                         }
@@ -136,7 +136,7 @@ private fun DcpChoice(
         verticalAlignment = Alignment.CenterVertically
     ) {
         RadioButton(selected = selected, onClick = null)
-        Text(name, style = MaterialTheme.typography.bodyMedium,
+        Text(tr(name), style = MaterialTheme.typography.bodyMedium,
             modifier = Modifier.weight(1f).padding(start = 12.dp, top = 8.dp, bottom = 8.dp))
         trailing()
     }

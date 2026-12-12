@@ -148,6 +148,16 @@ class ArtifactDiagnosticExporter(private val context: Context) {
                         file.inputStream().buffered().use { it.copyTo(z) }
                         z.closeEntry()
                     }
+                    // Rawr 17U fork: the newest video journals (start, a sample a second with the frame stats, drop
+                    // reasons, video path, processing and heat, stop): what a release build's missing logcat would hold.
+                    for (journal in recentVideoJournals()) {
+                        z.putNextEntry(java.util.zip.ZipEntry("video_jobs/${journal.name}"))
+                        journal.inputStream().buffered().use { input ->
+                            if (journal.length() > MAX_JOURNAL_BYTES) input.skip(journal.length() - MAX_JOURNAL_BYTES)
+                            input.copyTo(z)
+                        }
+                        z.closeEntry()
+                    }
                     if (logcat != null) {
                         z.putNextEntry(java.util.zip.ZipEntry("logcat.txt"))
                         z.write(deviceHeader().toByteArray())
@@ -162,6 +172,11 @@ class ArtifactDiagnosticExporter(private val context: Context) {
         }
         return displayName
     }
+
+    /** Rawr 17U fork: the last few recordings' journals (noBackupFiles/video_jobs), newest first. */
+    private fun recentVideoJournals(): List<File> =
+        File(context.noBackupFilesDir, "video_jobs").listFiles { f -> f.isFile && f.name.endsWith(".jsonl") && f.length() > 0L }
+            ?.sortedByDescending { it.lastModified() }?.take(MAX_JOURNALS).orEmpty()
 
     /** First file in the zip: what is in it and where it came from, so a thin bundle is obvious. */
     private fun bundleInfo(stamp: String, files: List<File>, logcat: ByteArray?): String {
@@ -182,6 +197,8 @@ class ArtifactDiagnosticExporter(private val context: Context) {
             appendLine("files:")
             if (files.isEmpty()) appendLine("  (none: the camera has not run since install or data was cleared)")
             for (f in files) appendLine("  ${f.name} bytes=${f.length()} modified=${time.format(java.util.Date(f.lastModified()))}")
+            for (f in recentVideoJournals())
+                appendLine("  video_jobs/${f.name} bytes=${f.length()} modified=${time.format(java.util.Date(f.lastModified()))}")
             appendLine(
                 if (logcat != null) {
                     // threadtime lines carry the pid as their third field. Some vendors
@@ -583,6 +600,9 @@ class ArtifactDiagnosticExporter(private val context: Context) {
                 PRE_TONEMAP_RGB,
                 MANIFEST
             )
+        /** Rawr 17U fork: video journals in the bundle, and the tail kept of a long one. */
+        private const val MAX_JOURNALS = 5
+        private const val MAX_JOURNAL_BYTES = 3L * 1024 * 1024
         private val DIAGNOSTIC_BUNDLE_FILES =
             listOf(
                 "rawrcam_validation_current.txt",

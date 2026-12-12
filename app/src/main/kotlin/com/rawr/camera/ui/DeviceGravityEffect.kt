@@ -12,6 +12,8 @@ import androidx.compose.runtime.remember
 import androidx.compose.ui.platform.LocalContext
 import androidx.lifecycle.compose.LifecycleResumeEffect
 import kotlin.math.abs
+import com.rawr.camera.ui.viewfinder.LevelReading
+import com.rawr.camera.ui.viewfinder.LevelTracker
 
 /**
  * Streams the smoothed posture while the overlay is composed and the app is resumed; the sensor is

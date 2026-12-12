@@ -85,7 +85,6 @@ fun PreviewVectorExpanded() =
 @Composable
 fun PreviewProcessing() = PreviewState(
     base().copy(
-        captureLayout = CaptureControlLayout.Compact,
         pendingCaptures =
             listOf(
                 PendingCapture(1, jpegEnabled = true, phase = CaptureSavePhase.JpegProcessing),
@@ -98,7 +97,6 @@ fun PreviewProcessing() = PreviewState(
 @Composable
 fun PreviewProcessingFailed() = PreviewState(
     base().copy(
-        captureLayout = CaptureControlLayout.Compact,
         pendingCaptures =
             listOf(
                 PendingCapture(1, jpegEnabled = true, phase = CaptureSavePhase.JpegFailed)
@@ -110,7 +108,6 @@ fun PreviewProcessingFailed() = PreviewState(
 @Composable
 fun PreviewSaveSuccess() = PreviewState(
     base().copy(
-        captureLayout = CaptureControlLayout.Compact,
         pendingCaptures =
             listOf(
                 PendingCapture(1, jpegEnabled = true, phase = CaptureSavePhase.JpegSaved)

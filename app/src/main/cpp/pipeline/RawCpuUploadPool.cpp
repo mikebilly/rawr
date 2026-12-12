@@ -4,6 +4,8 @@
 #include <unistd.h>
 
 #include <algorithm>
+#include <chrono>
+#include <cmath>
 #include <cstring>
 #include <sstream>
 #include <stdexcept>
@@ -11,7 +13,9 @@
 
 #include "imaging/Raw16CpuSnapshot.h"
 #include "imaging/LoficGrab.h"
+#include "imaging/LoficViewfinderMerge.h"
 #include "imaging/RawPixelSource.h"
+#include "tonemap/TonemapMath.h"
 #include "vulkan/Synchronization.h"
 
 namespace rawrcam::pipeline {
@@ -27,7 +31,7 @@ uint32_t hostVisibleType(VkPhysicalDevice physical, uint32_t bits) {
         if ((bits & (1u << i)) && (mp.memoryTypes[i].propertyFlags & wanted) == wanted) return i;
     throw std::runtime_error("RAW CPU upload: no host-visible coherent memory type");
 }
-constexpr uint32_t kParityRows = 8;
+constexpr uint32_t kParityRows = 32;
 uint32_t parityOrigin(uint32_t index, uint32_t height) { return index == 0 ? 0u : (height / 2u) & ~1u; }
 }  // namespace
 
@@ -84,8 +88,20 @@ void RawCpuUploadPool::destroy() noexcept {
     remosaicker_.reset();
 }
 
+void RawCpuUploadPool::releaseShort(Slot& slot) noexcept {
+    if (!device_) return;
+    if (slot.shortMapped) vkUnmapMemory(device_, slot.shortMemory);
+    if (slot.shortBuffer) vkDestroyBuffer(device_, slot.shortBuffer, nullptr);
+    if (slot.shortMemory) vkFreeMemory(device_, slot.shortMemory, nullptr);
+    slot.shortMapped = nullptr;
+    slot.shortBuffer = VK_NULL_HANDLE;
+    slot.shortMemory = VK_NULL_HANDLE;
+    slot.shortCapacity = 0;
+}
+
 void RawCpuUploadPool::release(Slot& slot) noexcept {
     if (!device_) return;
+    releaseShort(slot);
     if (slot.mapped) vkUnmapMemory(device_, slot.bufferMemory);
     if (slot.buffer) vkDestroyBuffer(device_, slot.buffer, nullptr);
     if (slot.bufferMemory) vkFreeMemory(device_, slot.bufferMemory, nullptr);
@@ -193,7 +209,8 @@ rawrcam::vulkan::ImportedRaw& RawCpuUploadPool::upload(uint32_t slotIndex, AImag
 }
 
 rawrcam::vulkan::ImportedRaw& RawCpuUploadPool::gpuUnpack(uint32_t slotIndex,
-                                                          const rawrcam::vulkan::ImportedRaw& camera, uint32_t bits) {
+                                                          const rawrcam::vulkan::ImportedRaw& camera, uint32_t bits,
+                                                          int64_t timestampNs, float viewfinderGain) {
     if (!device_ || slotIndex >= slots_.size() || !width_ || !height_)
         throw std::runtime_error("RAW GPU unpack: pool not configured");
     if (!camera.gpuUnpack || !camera.importBufferAvailable || !camera.importBuffer)
@@ -219,6 +236,71 @@ rawrcam::vulkan::ImportedRaw& RawCpuUploadPool::gpuUnpack(uint32_t slotIndex,
     raw.unpacker = unpacker_.get();
     raw.unpackSlot = slotIndex;
     raw.unpackBits = bits;
+    // Rawr 17U fork, LOFIC viewfinder (phase 2): the Short of this frame (or the nearest within 70 ms) goes to this
+    // slot's buffer; the unpack merges it into the Long's highlights.
+    // A frame under the parity probe is left as the Long alone, so it can be compared with the CPU's unpack.
+    const bool parityFrame = parity_.armed && !parity_.recorded && parity_.slot == slotIndex;
+    if (bits == 14u && !parityFrame && rawrcam::imaging::LoficGrab::viewfinderMergeEnabled()) {
+        auto& grab = rawrcam::imaging::LoficGrab::instance();
+        const int32_t iso = grab.viewfinderIso();
+        const float k = 207.0f * std::min(float(iso > 0 ? iso : 50) / 50.0f, 15.94f);
+        const auto range = rawrcam::imaging::loficViewfinderRange(k, viewfinderGain, tonemap::kMaxAePostGain);
+        const auto t0 = std::chrono::steady_clock::now();
+        bool merged = false;
+        try {
+            const auto keep = [&](const uint8_t* s, size_t rowBytes, uint32_t rows) {
+                const VkDeviceSize bytes = VkDeviceSize(rowBytes) * rows;
+                if (bytes > slot.shortCapacity) {
+                    releaseShort(slot);
+                    VkBufferCreateInfo bi{};
+                    bi.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
+                    bi.size = bytes;
+                    bi.usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT;
+                    bi.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+                    vkCheck(vkCreateBuffer(device_, &bi, nullptr, &slot.shortBuffer), "LOFIC Short buffer");
+                    VkMemoryRequirements req{};
+                    vkGetBufferMemoryRequirements(device_, slot.shortBuffer, &req);
+                    VkMemoryAllocateInfo ai{};
+                    ai.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
+                    ai.allocationSize = req.size;
+                    ai.memoryTypeIndex = hostVisibleType(physical_, req.memoryTypeBits);
+                    vkCheck(vkAllocateMemory(device_, &ai, nullptr, &slot.shortMemory), "LOFIC Short memory");
+                    vkCheck(vkBindBufferMemory(device_, slot.shortBuffer, slot.shortMemory, 0), "LOFIC Short bind");
+                    vkCheck(vkMapMemory(device_, slot.shortMemory, 0, VK_WHOLE_SIZE, 0, &slot.shortMapped),
+                            "LOFIC Short map");
+                    slot.shortCapacity = bytes;
+                }
+                std::memcpy(slot.shortMapped, s, size_t(bytes));
+                raw.loficShortBuffer = slot.shortBuffer;
+                raw.loficShortRowBytes = uint32_t(rowBytes);
+                raw.loficShortRows = rows;
+            };
+            merged = range.merging() && grab.withViewfinderShort(timestampNs, keep);
+        } catch (const std::exception& e) {
+            releaseShort(slot);
+            merged = false;
+            raw.loficShortBuffer = VK_NULL_HANDLE;
+            __android_log_print(ANDROID_LOG_WARN, "RawrCamNative", "LOFIC_VF_MERGE_FAILED %s", e.what());
+        }
+        if (merged && raw.loficShortBuffer) {
+            raw.loficK = k;
+            raw.loficHeadroom = range.headroom;
+            raw.loficOutScale = range.outScale;
+        } else {
+            raw.loficShortBuffer = VK_NULL_HANDLE;
+            if (range.merging()) ++loficMergeMissed_;  // no Short for this frame: shown as the Long alone
+        }
+        if ((loficMergeLogCounter_++ % 60u) == 0u) {
+            __android_log_print(ANDROID_LOG_INFO, "RawrCamNative",
+                                "LOFIC_VF_MERGE gpu=1 merged=%d iso=%d k=%.0f gain=%.2f headroom=%.2f (%.2f EV) "
+                                "outScale=%.3f missed=%u copyMs=%.1f",
+                                merged ? 1 : 0, iso, double(k), double(viewfinderGain), double(range.headroom),
+                                double(std::log2(std::max(range.headroom, 1.0f))), double(range.outScale),
+                                loficMergeMissed_,
+                                std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count());
+            loficMergeMissed_ = 0;
+        }
+    }
     applyRemosaic(raw, true);
     if (parity_.armed && !parity_.recorded && parity_.slot == slotIndex) {
         const VkBuffer source = camera.importBuffer;
@@ -272,9 +354,12 @@ void RawCpuUploadPool::releaseParity() noexcept {
     parity_ = Parity{};
 }
 
-void RawCpuUploadPool::armRaw10Parity(uint32_t slotIndex, AImage* image, AHardwareBuffer* ahb, int acquireFenceFd) {
-    int32_t rowStride = 0;
-    if (!image || !ahb || AImage_getPlaneRowStride(image, 0, &rowStride) != AMEDIA_OK || rowStride <= 0) return;
+void RawCpuUploadPool::armRaw10Parity(uint32_t slotIndex, AImage* image, AHardwareBuffer* ahb, int acquireFenceFd,
+                                      uint32_t bits, uint32_t rowStrideBytes) {
+    int32_t rowStride = int32_t(rowStrideBytes);
+    if (!ahb) return;
+    if (rowStride <= 0 && (!image || AImage_getPlaneRowStride(image, 0, &rowStride) != AMEDIA_OK || rowStride <= 0))
+        return;
     const auto makeHost = [&](VkDeviceSize bytes, VkBuffer& buffer, VkDeviceMemory& memory, void*& mapped) {
         VkBufferCreateInfo bi{};
         bi.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
@@ -313,6 +398,7 @@ void RawCpuUploadPool::armRaw10Parity(uint32_t slotIndex, AImage* image, AHardwa
         if (releaseFence >= 0) close(releaseFence);
         parity_.armed = true;
         parity_.slot = slotIndex;
+        parity_.bits = bits;
     } catch (...) {
         releaseParity();
     }
@@ -324,8 +410,21 @@ std::string RawCpuUploadPool::takeRaw10ParityReport(uint32_t slotIndex) {
     const auto* gpuPacked = static_cast<const uint8_t*>(parity_.packedMapped);
     const auto* gpuUnpacked = static_cast<const uint16_t*>(parity_.unpackedMapped);
     size_t packedDiff = 0, firstPacked = SIZE_MAX, unpackDiff = 0, firstUnpack = SIZE_MAX, cpuVsGpuBytes = 0;
-    const size_t rowBytes = size_t(width_) / 4u * 5u;
+    const bool raw14 = parity_.bits == 14u;
+    const size_t rowBytes = size_t(width_) / 4u * (raw14 ? 7u : 5u);
     std::vector<uint16_t> expected(width_);
+    // MIPI RAW14: four MSB bytes, then 24 bits with the four 6-bit LSBs (as imaging/RawPixelSource Raw14Packed).
+    const auto unpackRow = [&](const uint8_t* row, uint16_t* dst) {
+        if (!raw14) {
+            rawrcam::imaging::unpackRaw10Row(row, width_, dst);
+            return;
+        }
+        for (uint32_t x = 0; x + 3 < width_; x += 4) {
+            const uint8_t* g = row + size_t(x / 4u) * 7u;
+            const uint32_t lsb = uint32_t(g[4]) | (uint32_t(g[5]) << 8) | (uint32_t(g[6]) << 16);
+            for (uint32_t i = 0; i < 4; ++i) dst[x + i] = uint16_t((uint32_t(g[i]) << 6) | ((lsb >> (6u * i)) & 63u));
+        }
+    };
     for (uint32_t r = 0; r < 2u * kParityRows; ++r) {
         const uint8_t* cpuRow = parity_.cpuPacked.data() + size_t(r) * stride;
         const uint8_t* gpuRow = gpuPacked + size_t(r) * stride;
@@ -333,14 +432,14 @@ std::string RawCpuUploadPool::takeRaw10ParityReport(uint32_t slotIndex) {
             if (cpuRow[b] != gpuRow[b] && packedDiff++ == 0) firstPacked = size_t(r) * stride + b;
         // Unpack check against what the GPU itself read, so layout and
         // shader errors are told apart.
-        rawrcam::imaging::unpackRaw10Row(gpuRow, width_, expected.data());
+        unpackRow(gpuRow, expected.data());
         for (uint32_t x = 0; x < width_; ++x)
             if (gpuUnpacked[size_t(r) * width_ + x] != expected[x] && unpackDiff++ == 0)
                 firstUnpack = size_t(r) * width_ + x;
         cpuVsGpuBytes += rowBytes;
     }
     std::ostringstream out;
-    out << "RAW10_PARITY stride=" << stride << " rows=" << 2u * kParityRows << " packedBytesDiff=" << packedDiff << "/"
+    out << (raw14 ? "RAW14_PARITY stride=" : "RAW10_PARITY stride=") << stride << " rows=" << 2u * kParityRows << " packedBytesDiff=" << packedDiff << "/"
         << cpuVsGpuBytes;
     if (firstPacked != SIZE_MAX) {
         out << " firstPacked=(row" << firstPacked / stride << ",byte" << firstPacked % stride << ") cpu=";
@@ -355,7 +454,7 @@ std::string RawCpuUploadPool::takeRaw10ParityReport(uint32_t slotIndex) {
     if (firstUnpack != SIZE_MAX) out << " firstUnpack=(" << firstUnpack % width_ << "," << firstUnpack / width_ << ")";
     {
         // First row's mismatches as x:expected/got, to show the pattern.
-        rawrcam::imaging::unpackRaw10Row(gpuPacked, width_, expected.data());
+        unpackRow(gpuPacked, expected.data());
         out << " row0:";
         uint32_t shown = 0;
         uint32_t byK[4] = {};
@@ -365,6 +464,26 @@ std::string RawCpuUploadPool::takeRaw10ParityReport(uint32_t slotIndex) {
                 if (shown++ < 10) out << ' ' << x << ':' << expected[x] << '/' << gpuUnpacked[x];
             }
         out << " byK=" << byK[0] << ',' << byK[1] << ',' << byK[2] << ',' << byK[3];
+    }
+    if (raw14) {
+        // The data itself: the mean of each column modulo 16, over the even and the odd rows (one CFA colour per
+        // column parity in each), less the mean of the columns of the same parity. A column pattern of the sensor
+        // or of the readout shows here whatever the unpack does.
+        for (uint32_t parity = 0; parity < 2; ++parity) {
+            double sum[16] = {};
+            uint32_t count[16] = {};
+            for (uint32_t r = parity; r < 2u * kParityRows; r += 2)
+                for (uint32_t x = 0; x < width_; ++x) {
+                    sum[x & 15u] += gpuUnpacked[size_t(r) * width_ + x];
+                    ++count[x & 15u];
+                }
+            double mean[2] = {};
+            for (uint32_t c = 0; c < 16; ++c) mean[c & 1u] += sum[c] / std::max(1u, count[c]) / 8.0;
+            out << (parity ? " oddRows(mean " : " evenRows(mean ") << std::lround(mean[0]) << '/' << std::lround(mean[1])
+                << "):";
+            for (uint32_t c = 0; c < 16; ++c)
+                out << ' ' << std::lround((sum[c] / std::max(1u, count[c]) - mean[c & 1u]) * 10.0) / 10.0;
+        }
     }
     releaseParity();
     return out.str();
@@ -466,7 +585,9 @@ void acquireRawInputImage(VkCommandBuffer command, const rawrcam::vulkan::Import
         vkCmdPipelineBarrier(command, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 0,
                              nullptr, 0, nullptr, 1, &toWrite);
         raw.unpacker->record(command, raw.unpackSlot, raw.unpackSource, raw.view, raw.desc.width, raw.desc.height,
-                             raw.rowStrideBytes, raw.unpackBits);
+                             raw.rowStrideBytes, raw.unpackBits,
+                             {raw.loficShortBuffer, raw.loficShortRowBytes, raw.loficShortRows, raw.loficK,
+                              raw.loficOutScale});
         if (raw.afterUnpack) raw.afterUnpack(command);
         VkImageMemoryBarrier toRead = toWrite;
         toRead.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;

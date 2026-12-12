@@ -51,6 +51,7 @@ internal class RendererViewModel(application: Application) : AndroidViewModel(ap
                 else synchronizeEditor()
             }
         }
+        viewModelScope.launch { store.linearResult.collect { report(it) } }
         viewModelScope.launch {
             store.completion.filterNotNull().collect {
                 select(null)
@@ -138,6 +139,11 @@ internal class RendererViewModel(application: Application) : AndroidViewModel(ap
     fun export(id: String) {
         if (state.value.loading || store.busy.value) return
         runCatching { store.export(id) }.onFailure { report(it.message) }
+    }
+    /** Rawr 17U fork: Linear DNG of the open edit. */
+    fun exportLinearDng(id: String) {
+        if (state.value.loading || store.busy.value) return
+        runCatching { store.exportLinearDng(id) }.onFailure { report(it.message) }
     }
     fun backToQueue() { select(null); store.cancel() }
     fun back() {

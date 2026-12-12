@@ -108,7 +108,7 @@ bool validRawParams(const RawStateOverlayParams& p) noexcept {
 bool validFocusParams(const FocusPeakingParams& p) noexcept {
     return finite(p.sensitivity) && p.sensitivity >= 0 && p.sensitivity <= 1 && validColor(p.color) &&
            finite(p.absoluteNoiseFloor) && p.absoluteNoiseFloor >= 0 && finite(p.normalizationFloor) &&
-           p.normalizationFloor > 0;
+           p.normalizationFloor > 0 && finite(p.detailScale) && p.detailScale >= 1.0f && p.detailScale <= 8.0f;
 }
 
 bool validShadowParams(const TonemapShadowParams& p) noexcept {
@@ -489,6 +489,7 @@ struct MonitoringOverlays::Impl {
         g.controls[0] = ri.params.sensitivity;
         g.controls[1] = ri.params.absoluteNoiseFloor;
         g.controls[2] = ri.params.normalizationFloor;
+        g.controls[3] = ri.params.detailScale;
         g.meta[0] = ri.input.width;
         g.meta[1] = ri.input.height;
         g.meta[2] = ri.composeOverExisting ? 1u : 0u;
@@ -542,6 +543,7 @@ struct MonitoringOverlays::Impl {
         g.focusControls[0] = r.focusParams.sensitivity;
         g.focusControls[1] = r.focusParams.absoluteNoiseFloor;
         g.focusControls[2] = r.focusParams.normalizationFloor;
+        g.focusControls[3] = r.focusParams.detailScale;
         for (uint32_t i = 0; i < 3; i++) {
             copyColor(g.highlight[i], r.rawParams.highlightSeverity[i]);
         }

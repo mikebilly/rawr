@@ -32,6 +32,7 @@ enum class ChromaSubsampling : std::uint8_t {
 struct JpegCaptureContext {
     // Owned destination; moves to JpegCaptureWriter, which closes it on every outcome.
     OutputFd outputFd;
+    std::optional<rawrcam::color::GainMapFitResult> fittedGainMap;
     int deviceRotationDegrees = 0;
     std::int64_t wallClockUnixMillis = 0;
     std::int16_t utcOffsetMinutes = 0;
@@ -47,6 +48,9 @@ struct JpegCaptureContext {
     // crops the JPEG (and its gain map) to it; the DNG is never cropped.
     std::uint32_t aspectNum = 0;
     std::uint32_t aspectDen = 0;
+    // Rawr 17U fork: digital zoom at the shutter (camera/DigitalZoom.h); 1 = none. Cropped after the aspect, then
+    // scaled back to the size the aspect left.
+    float digitalZoom = 1.0f;
     ChromaSubsampling subsampling = ChromaSubsampling::Yuv420;
     rawrcam::color::UltraHdrParams ultraHdr;
     std::string rendererDisplayName;
@@ -60,6 +64,8 @@ struct JpegCaptureContext {
     std::uint16_t exifOrientation = 1;
     std::int64_t exposureTimeNs = 0;
     std::int32_t sensitivity = 0;
+    // Flash (from apos-fandango's rawr-xiaomi14u) (Dec 5): EXIF Flash (0x9209): 1 fired, 0 not; unset when the camera didn't report it.
+    std::optional<std::uint16_t> exifFlash;
     std::optional<float> aperture;
     std::optional<float> focalLengthMm;
     std::optional<std::array<std::uint32_t, 2>> digitalZoomRatio;
@@ -136,6 +142,9 @@ struct JpegCaptureContext {
     bool mfDirectRgb = false;
     // Multiframe: when the capture was accepted (burst save and queue wait happen between this and the stages above).
     std::chrono::steady_clock::time_point acceptedAt{};
+    // Multiframe: the shutter press on CLOCK_BOOTTIME (Android elapsedRealtimeNanos); 0 = unknown (e.g. a recovered
+    // job). The capture itself (burst acquisition and journal writes) happens between this and acceptedAt.
+    int64_t pressedAtBoottimeNs = 0;
 };
 
 }  // namespace rawrcam::encoding::jpeg

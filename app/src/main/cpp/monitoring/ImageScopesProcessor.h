@@ -52,7 +52,7 @@ class ImageScopesProcessor final {
                              const std::array<float, 4>& spot = {}, uint32_t weighting = 0,
                              const std::array<float, 3>& channelCeilings = {},
                              const std::array<float, 4>& focus = {},
-                             const std::array<float, 4>& sample = {});
+                             const std::array<float, 4>& sample = {}, float inputScale = 1.0f);
     [[nodiscard]] std::optional<SceneExposureStats> consumeSceneExposure(uint32_t frameSlot);
     // Clip luma the slot's scene statistics were binned with (0 if none).
     [[nodiscard]] float sceneClipLuma(uint32_t frameSlot) const noexcept {

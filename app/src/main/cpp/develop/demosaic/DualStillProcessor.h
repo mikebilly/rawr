@@ -65,6 +65,11 @@ class DualStillProcessor final {
 
     [[nodiscard]] bool configured() const noexcept { return runtime_.configured() && width_ && height_; }
     [[nodiscard]] bool busy() const noexcept;
+    // Builds the pipelines and frame-sized workspace ahead of start(), e.g. on another thread while the multiframe
+    // merge runs. Not concurrent with start(): the caller joins it first.
+    void prewarm() {
+        if (configured()) ensureRuntimeResources();
+    }
     [[nodiscard]] VkImage outputImage() const noexcept { return runtime_.outputImage(); }
     [[nodiscard]] VkImageView outputView() const noexcept { return runtime_.outputView(); }
     [[nodiscard]] VkImage clipStateImage() const noexcept { return runtime_.clipStateImage(); }

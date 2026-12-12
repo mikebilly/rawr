@@ -1,4 +1,5 @@
 #pragma once
+#include <android/hardware_buffer.h>
 #include <rawr/raw_ingress/RawRemosaicker.h>
 
 #include <cstdint>
@@ -45,12 +46,36 @@ class BlockRemosaicGpu final {
     // (imaging::quadConvert), which needs wider strip margins.
     void run(std::vector<uint8_t>& pixels, uint32_t block, uint32_t order, imaging::CfaRemosaicQuality quality,
              float black, const imaging::QuadGainField* fit = nullptr, bool disparity = false, bool convert = false);
+    // Zero copy, same result as run(): the camera's RAW16 buffer (`rowStrideBytes` per row, no pending fence) is
+    // imported and each strip window read from it in place; the GPU writes each strip's rows straight into
+    // `resultSlot`'s frame-sized host buffer (result()). No CPU copy in or out. Synchronous: on return the result is
+    // complete and the camera buffer is no longer read. Throws on any failure (nothing the caller owns is written).
+    void runImported(AHardwareBuffer* ahb, uint32_t rowStrideBytes, uint32_t resultSlot, uint32_t block, uint32_t order,
+                     imaging::CfaRemosaicQuality quality, float black, const imaging::QuadGainField* fit = nullptr,
+                     bool disparity = false, bool convert = false);
+    // The Bayer frame (width x height RAW16, tight rows) of runImported's `slot`; valid until its next run.
+    const uint8_t* result(uint32_t slot) const { return static_cast<const uint8_t*>(resultMapped_[slot % kSlots]); }
 
    private:
+    // Where a window's source rows are and where its Bayer rows go: the window image rows [copyFirstRow,
+    // copyFirstRow + copyRows) are copied to `copyTo` at copyOffset.
+    struct WindowIo {
+        VkBuffer source = VK_NULL_HANDLE;
+        VkDeviceSize sourceOffset = 0, sourceRange = VK_WHOLE_SIZE;
+        uint32_t rowStrideBytes = 0;
+        VkBuffer copyTo = VK_NULL_HANDLE;
+        VkDeviceSize copyOffset = 0;
+        uint32_t copyFirstRow = 0, copyRows = 0;
+    };
     // Records and submits one window on `slot`; waitSlot blocks until it is done.
     void submitWindow(uint32_t slot, uint32_t block, uint32_t order, imaging::CfaRemosaicQuality, float black,
                       const imaging::QuadGainField* field, bool disparity, bool convert, float noiseSlope,
-                      float noiseFloor, uint32_t firstRow);
+                      float noiseFloor, uint32_t firstRow, const WindowIo& io);
+    // Whether run()/runImported() take the thin-feature stage, and the layout they use with it.
+    bool prepareRun(uint32_t block, imaging::CfaRemosaicQuality quality, const imaging::QuadGainField* fit,
+                    bool& disparity, bool convert, const imaging::QuadGainField*& field);
+    void allocateHostBuffer(VkDeviceSize bytes, VkBufferUsageFlags usage, VkBuffer& buffer, VkDeviceMemory& memory,
+                            void*& mapped);
     void waitSlot(uint32_t slot);
     void waitAll() noexcept;
     void destroy() noexcept;
@@ -73,5 +98,9 @@ class BlockRemosaicGpu final {
     VkFence fence_[kSlots]{};
     std::unique_ptr<rawr::raw_ingress::RawRemosaicker> remosaic_;
     std::vector<float> fieldUpload_;  // QuadGainField coef then grid (RawRemosaicker::kGainFieldFloats)
+    // runImported's frame-sized results, allocated at its first use.
+    VkBuffer result_[kSlots]{};
+    VkDeviceMemory resultMemory_[kSlots]{};
+    void* resultMapped_[kSlots]{};
 };
 }  // namespace rawrcam::capture

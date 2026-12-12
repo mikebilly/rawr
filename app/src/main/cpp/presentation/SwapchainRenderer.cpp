@@ -6,6 +6,7 @@
 #include <vector>
 
 #include "present_frag.h"
+#include "video/VideoPip.h"
 #include "present_vert.h"
 
 namespace rawrcam::presentation {
@@ -186,6 +187,12 @@ void SwapchainRenderer::record(VkCommandBuffer command, uint32_t frameSlot, uint
     info.lensWarp = videoSource ? nullptr : lensWarp;
     // Video-source frames were mirrored by the recorder.
     info.lensMirror = videoSource ? 0u : lensMirror;
+    // Rawr 17U fork, DUAL front camera: the main picture centred in its half, in the record window.
+    info.dualMode = rawrcam::video::pip::dualViewMode();
+    if (info.dualMode != 0u && info.cropW != 0u && previewWidth != 0u) {
+        info.dualX0 = float(info.cropX) / float(previewWidth);
+        info.dualX1 = float(info.cropX + info.cropW) / float(previewWidth);
+    }
     if (!videoSource) {
         // Same gate as PresentRecorder (live view only, no diagnostic/EXIF review).
         const bool live = exifOrientation == 0u && diagnosticMode == 0u;

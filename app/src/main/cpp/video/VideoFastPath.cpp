@@ -276,7 +276,7 @@ void VideoFastPath::record(VkCommandBuffer command, uint32_t frameSlot, const Vi
                            const VideoDemosaic& geometry, tonemap::TonemapEngine& bake,
                            tonemap::TonemapRecordInfo tone, const EncoderTarget& target, uint32_t queueFamily,
                            VkImageView monitorView, bool monitorEnabled, bool meterEnabled, VkQueryPool stagePool,
-                           const Warp* warp) {
+                           const Warp* warp, const std::function<void()>& beforeRelease) {
     if (frameSlot >= kSlots || !target.buffer || (!frame.rawBuffer && !frame.rawView) || frame.cfa > 3u ||
         frame.white <= 0.0f)
         throw std::invalid_argument("video fast path frame invalid");
@@ -370,6 +370,11 @@ void VideoFastPath::record(VkCommandBuffer command, uint32_t frameSlot, const Vi
     params.yuv1[0] = target.swapUV;
     params.yuv1[1] = monitorEnabled ? 1u : 0u;
     params.yuv1[2] = meterEnabled ? 1u : 0u;
+    // Rawr 17U fork: HLG (11) and PQ (12) video is written with the BT.2020 matrix (video_fast_yuv.comp).
+    {
+        const auto transfer = static_cast<uint32_t>(tone.params.outputSpace.transfer);
+        params.yuv1[3] = (transfer >= 11u && transfer <= 14u) ? 1u : 0u;  // 13/14: OpenDRT
+    }
     VkPipeline selectedPipeline = pipeline_;
     bool subpixelWarp = false;
     if (warp != nullptr && warp->active && warp->subpixel) {
@@ -470,6 +475,7 @@ void VideoFastPath::record(VkCommandBuffer command, uint32_t frameSlot, const Vi
     // 16x16 threads, one 2x2 cell each: 32x32 output pixels per workgroup.
     vkCmdDispatch(command, (width_ + 31u) / 32u, (height_ + 31u) / 32u, 1);
     if (stagePool) vkCmdWriteTimestamp(command, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, stagePool, 15);
+    if (beforeRelease) beforeRelease();  // Rawr 17U fork: the front camera box (VideoPip)
 
     if (meterEnabled) {
         VkImageMemoryBarrier meterReady = imageBarrier(meter_[frameSlot].image, VK_IMAGE_LAYOUT_GENERAL,

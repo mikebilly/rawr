@@ -1,5 +1,6 @@
 package com.rawr.camera.settings.ui
 
+import com.rawr.camera.i18n.tr
 import androidx.compose.foundation.layout.*
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
@@ -363,7 +364,7 @@ private fun FilmIntStepper(
             enabled = value > range.first
         ) { androidx.compose.material3.Text("−") }
         androidx.compose.material3.Text(
-            value.toString(),
+            tr(value.toString()),
             style = MaterialTheme.typography.labelLarge,
             modifier = Modifier.padding(horizontal = 8.dp)
         )

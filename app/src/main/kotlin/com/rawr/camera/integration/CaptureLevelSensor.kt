@@ -6,8 +6,8 @@ import android.hardware.SensorEvent
 import android.hardware.SensorEventListener
 import android.hardware.SensorManager
 import android.os.SystemClock
-import com.rawr.camera.ui.LevelReading
-import com.rawr.camera.ui.LevelTracker
+import com.rawr.camera.ui.viewfinder.LevelReading
+import com.rawr.camera.ui.viewfinder.LevelTracker
 import java.util.concurrent.atomic.AtomicReference
 
 /** Pure mapping from the on-screen reading to what a capture records (see [CaptureLevel] for the signs). */

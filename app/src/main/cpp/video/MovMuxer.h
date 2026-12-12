@@ -36,6 +36,8 @@ public:
 
     // Video::colorStandard for unspecified primaries with the BT.709 matrix (LOG, as the HEVC path signals it).
     static constexpr int kColorUnspecifiedBt709Matrix = -1;
+    // Rawr 17U fork: BT.2020 primaries with the BT.709 matrix (HLG video, as its SPS/APV headers are rewritten).
+    static constexpr int kColorBt2020Bt709Matrix = -2;
 
     struct Video {
         // Encoder csd-0: Annex B VPS, SPS and PPS; for APV, the APVDecoderConfigurationRecord.
@@ -51,6 +53,10 @@ public:
         int colorStandard = 0;
         int colorTransfer = 0;
         int colorRange = 0;
+        // Rawr 17U fork: Dolby Vision profile 8.4 (a 'dvvC' box after 'hvcC', level from size and rate).
+        bool dolbyVision = false;
+        // Rawr 17U fork: HDR10 static metadata ('mdcv' + 'clli': BT.2020 mastering display, 1000 cd/m2).
+        bool hdr10Static = false;
     };
     struct Audio {
         enum class Codec { Aac, Pcm };

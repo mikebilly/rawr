@@ -37,6 +37,10 @@ struct RecordInfo {
     const rawrcam::geometry::LensDistortionModel* lensWarp = nullptr;
     // Lens profile mirror (geometry::kLensMirror* bits), live viewfinder only.
     uint32_t lensMirror = 0;
+    // Rawr 17U fork, DUAL front camera (video/VideoPip.h pip::dualViewMode): 1/2 = the main picture is the low/high
+    // half of the source x between dualX0 and dualX1 (the record window) and shows its centre, as recorded.
+    uint32_t dualMode = 0;
+    float dualX0 = 0.0f, dualX1 = 1.0f;
     std::array<ScopeDraw, 3> scopes{};
 };
 class PresentRecorder final {

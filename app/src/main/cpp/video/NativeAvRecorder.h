@@ -1,5 +1,6 @@
 #pragma once
 
+#include "video/HevcLogMetadata.h"
 #include <android/native_window.h>
 #include <media/NdkMediaCodec.h>
 
@@ -66,6 +67,8 @@ public:
         // Rawr 17U fork: APV instead of HEVC (debug.rawr.video_codec=apv), at apvBitrate bits/s.
         bool apv = false;
         int64_t apvBitrate = 0;
+        // Rawr 17U fork: Dolby Vision 8.4 on the hardware Dolby Vision encoder (HLG profile only; HEVC if refused).
+        bool dolbyVision = false;
         TimestampPolicy timestampPolicy = TimestampPolicy::PreserveRealtime;
     };
 
@@ -124,6 +127,7 @@ private:
     mutable std::mutex muxerMutex_;
     mutable std::mutex statsMutex_;
     std::string failure_;
+    bool eosTimedOut_ = false;  // Rawr 17U fork: stop ended without the encoder's EOS; clip kept
     std::string metadataStatus_ = "pending";
     uint64_t encodedFrames_ = 0;
     uint64_t encodedAudioPackets_ = 0;
@@ -149,6 +153,20 @@ private:
     int16_t audioPeak_ = 0;
     int32_t audioXruns_ = 0;
     bool apvLogWarned_ = false;
+    // Rawr 17U fork: the Dolby Vision encoder is recording (its SPS already says BT.2020/HLG: no LOG rewrite).
+    bool dvActive_ = false;
+    // Rawr 17U fork: the HEVC encoder took Main10 HDR10 (PQ): its SPS already says BT.2020/PQ, and the LOG SPS
+    // rewrite refuses it (hdrdv1: "invalid or unsupported HEVC LOG metadata" on its first frame).
+    bool hdr10Active_ = false;
+    // HEVC with the LOG colour rewrite (LOG, HLG and PQ on HEVC; not APV, Dolby Vision or HDR10).
+    [[nodiscard]] bool hevcLogRewrite() const noexcept {
+        return settings_.log && !settings_.apv && !dvActive_ && !hdr10Active_;
+    }
+    // Rawr 17U fork: the colour the LOG rewrite writes (HLG / PQ: BT.2020 + the HDR curve; the LOG profiles: unspecified).
+    [[nodiscard]] LogColour logColour() const noexcept {
+        return logColourFor(settings_.transfer.c_str());
+    }
+    std::vector<uint8_t> apvScratch_;  // APV LOG: the access unit copied, then rewritten
 };
 
 }  // namespace rawrcam::video

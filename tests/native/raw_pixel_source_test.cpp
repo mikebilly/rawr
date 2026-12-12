@@ -47,6 +47,10 @@ void testPackedCopyHonoursStride() {
     assert(copyRawToPackedRaw16(s16, packed.data()));
     for (uint32_t y = 0; y < h; ++y)
         for (uint32_t x = 0; x < w; ++x) assert(packed[y * w + x] == y * 100 + x);
+    // The measured maximum is the largest copied code: the 0xFFFF row padding is not part of the image.
+    uint16_t maximum = 0;
+    assert(copyRawToPackedRaw16(s16, packed.data(), &maximum));
+    assert(maximum == (h - 1) * 100 + (w - 1));
 
     // RAW10 with row padding (stride 8 bytes for a 4-pixel row).
     std::vector<uint8_t> raw10(8 * h, 0xEE);
@@ -60,6 +64,9 @@ void testPackedCopyHonoursStride() {
         assert(packed[x] == row0[x]);
         assert(packed[w + x] == row1[x]);
     }
+    // RAW10 codes are bounded by 1023 without a scan.
+    maximum = 0;
+    assert(copyRawToPackedRaw16(s10, packed.data(), &maximum) && maximum == 1023);
 
     // Too-small stride is rejected.
     RawPixelSource bad{raw10.data(), RawPixelFormat::Raw10, w, h, 4};

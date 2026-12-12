@@ -1,5 +1,6 @@
 package com.rawr.camera.settings.ui
 
+import com.rawr.camera.i18n.tr
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ColumnScope
@@ -28,7 +29,7 @@ import com.rawr.camera.settings.model.FilmPreset
 @Composable
 internal fun FilmOptionLabel(text: String) {
     Text(
-        text.uppercase(),
+        tr(text.uppercase()),
         style = MaterialTheme.typography.labelSmall,
         color = MaterialTheme.colorScheme.primary,
         fontWeight = FontWeight.SemiBold,
@@ -186,7 +187,7 @@ internal fun CollapsibleSettingsCard(
         SettingsRow(
             title = title,
             value = summary,
-            trailing = { Text(if (expanded) "−" else "+", style = MaterialTheme.typography.titleMedium) },
+            trailing = { Text(tr(if (expanded) "−" else "+"), style = MaterialTheme.typography.titleMedium) },
             onClick = { expanded = !expanded }
         )
         if (expanded) {

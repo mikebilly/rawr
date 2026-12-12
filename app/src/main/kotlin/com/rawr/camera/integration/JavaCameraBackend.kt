@@ -316,6 +316,13 @@ class JavaCameraSession internal constructor(
         0
     }
 
+    /** From apos-fandango's rawr-xiaomi14u (Night): stop early drops the long frames still queued. */
+    @Keep
+    fun abortCaptures(): Int = submit { s ->
+        s.abortCaptures()
+        0
+    }
+
     @Keep
     fun close() {
         session?.close()

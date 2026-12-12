@@ -1,5 +1,6 @@
 package com.rawr.camera.settings.ui
 
+import com.rawr.camera.i18n.tr
 import android.Manifest
 import android.content.pm.PackageManager
 import androidx.activity.compose.rememberLauncherForActivityResult
@@ -20,6 +21,7 @@ import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.LifecycleResumeEffect
 import com.rawr.camera.settings.architecture.*
 import com.rawr.camera.settings.model.*
+import kotlin.math.roundToInt
 
 @Composable
 internal fun CaptureSettings(state: SettingsUiState, dispatch: SettingsDispatch) {
@@ -53,7 +55,7 @@ internal fun CaptureSettings(state: SettingsUiState, dispatch: SettingsDispatch)
                 checked = state.values.experimentalMultiframeEnabled,
                 value =
                     if (state.values.experimentalMultiframeEnabled) {
-                        state.values.activeMultiframeTuning.mergeAlgorithm.label
+                        "${tr(state.values.activeMultiframeTuning.mergeAlgorithm.label)} · ${state.values.activeMultiframeTuning.maxFrames} ${tr("frames")}"
                     } else {
                         "Off"
                     },
@@ -99,36 +101,6 @@ internal fun CaptureSettings(state: SettingsUiState, dispatch: SettingsDispatch)
                 ) { dispatch.invoke(SetShutterSoundFollowSystem(it)) }
             }
             SettingDivider()
-            // Rawr 17U fork: take a photo by voice (offline recognizer; the viewfinder does the listening).
-            SettingsSwitchRow(
-                title = "Voice Shutter",
-                checked = state.values.voiceShutter,
-                supportingText = "Say \"Cheese\" or \"Capture\" to take a photo. It listens through the microphone only while the " +
-                    "viewfinder is open in Photo mode (Android shows its microphone indicator), and the speech model runs on this " +
-                    "phone: nothing is recorded or sent. English only. The first start unpacks a 68 MB speech model.",
-                testTag = SettingsTestTags.row("Capture", "voice_shutter")
-            ) { dispatch.invoke(SetVoiceShutter(it)) }
-            SettingDivider()
-            // Rawr 17U fork: the Wear OS companion (the watch app is installed separately).
-            SettingsSwitchRow(
-                title = "Watch Remote",
-                checked = state.values.watchRemote,
-                supportingText = "Lets the Rawr Remote app on your paired Wear OS watch show this viewfinder and take photos. " +
-                    "Open Rawr here first, in Photo mode, then open Rawr Remote on the watch. It streams over Bluetooth only " +
-                    "while both are open.",
-                testTag = SettingsTestTags.row("Capture", "watch_remote")
-            ) { dispatch.invoke(SetWatchRemote(it)) }
-            SettingDivider()
-            // Rawr 17U fork: the tele optical zoom control's look (bar above the exposure row, or a vertical
-            // wheel / dial / rocker on the viewfinder's edge, ported from the Telezoom module).
-            val teleStyle = com.rawr.camera.model.TeleZoomStyle.fromId(state.values.teleZoomStyle)
-            SettingsRow(
-                title = "Tele Zoom Control",
-                value = teleStyle.label,
-                testTag = SettingsTestTags.row("Capture", "tele_zoom_style"),
-                onClick = { dispatch.invoke(SetTeleZoomStyle(teleStyle.next().id)) }
-            )
-            SettingDivider()
             // Rawr 17U fork: the LOFIC camera (both LOFIC exposures of the main camera as RAW, merged into a float
             // DNG), from Anton Tretiakov's X17U LOFIC RAW specification; needs his root module. Xiaomi 17 Ultra only.
             if (android.os.Build.DEVICE == "nezha") {
@@ -138,6 +110,16 @@ internal fun CaptureSettings(state: SettingsUiState, dispatch: SettingsDispatch)
                     testTag = SettingsTestTags.row("Capture", "lofic_camera"),
                     onClick = {
                         context.startActivity(android.content.Intent(context, com.rawr.camera.lofic.LoficActivity::class.java))
+                    }
+                )
+                SettingDivider()
+                // Rawr 17U fork: the multi-lens camera (test): 0.6x, 1x and 3.2x at once, one DNG from each per press.
+                SettingsRow(
+                    title = "Multi-lens Camera (test)",
+                    value = "0.6x, 1x and 3.2x at once, one DNG each",
+                    testTag = SettingsTestTags.row("Capture", "multi_camera"),
+                    onClick = {
+                        context.startActivity(android.content.Intent(context, com.rawr.camera.multi.MultiLensActivity::class.java))
                     }
                 )
                 SettingDivider()
@@ -154,6 +136,16 @@ internal fun CaptureSettings(state: SettingsUiState, dispatch: SettingsDispatch)
                     ) notificationPermission.launch(Manifest.permission.POST_NOTIFICATIONS)
                 }
                 SettingDivider()
+                // Rawr 17U fork (Anton, Dec 6): float LOFIC DNGs (the default) or Ed's 16-bit integers.
+                androidx.compose.runtime.LaunchedEffect(Unit) { com.rawr.camera.lofic.LoficDngFormat.load(context) }
+                SettingsSwitchRow(
+                    title = "LOFIC DNG as 16-bit float",
+                    checked = com.rawr.camera.lofic.LoficDngFormat.float,
+                    supportingText = "On: 16-bit float with a whole-number black level, the merge's full range (Anton's request: " +
+                        "no banding in the darkest parts). Off: 16-bit integers, black 1024 (Ed's layout).",
+                    testTag = SettingsTestTags.row("Capture", "lofic_dng_float")
+                ) { com.rawr.camera.lofic.LoficDngFormat.set(context, it) }
+                SettingDivider()
                 // Anton's own LOFIC RAW app (comes with the module); the module's post when it is not installed.
                 SettingsRow(
                     title = "LOFIC RAW app",
@@ -164,12 +156,6 @@ internal fun CaptureSettings(state: SettingsUiState, dispatch: SettingsDispatch)
                 )
                 SettingDivider()
             }
-            SettingsSwitchRow(
-                title = "Tele Zoom Always On",
-                checked = state.values.teleZoomAlwaysOn,
-                testTag = SettingsTestTags.row("Capture", "tele_zoom_always_on")
-            ) { dispatch.invoke(SetTeleZoomAlwaysOn(it)) }
-            SettingDivider()
             // Rawr 17U fork (asked for by iG0Lka): one tap between ISO priority and shutter priority, each with its value.
             val priorityStyle = com.rawr.camera.model.PriorityToggleStyle.fromId(state.values.priorityToggleStyle)
             val presets = com.rawr.camera.model.PriorityTogglePresets
@@ -205,20 +191,6 @@ internal fun CaptureSettings(state: SettingsUiState, dispatch: SettingsDispatch)
                     testTag = SettingsTestTags.row("Capture", "priority_toggle_shutter")
                 ) { dispatch.invoke(SetPriorityToggleShutter(it)) }
             }
-            SettingDivider()
-            // Rawr 17U fork: from apos-fandango's Rawr X14U (dd8556fa).
-            val context = androidx.compose.ui.platform.LocalContext.current
-            androidx.compose.runtime.LaunchedEffect(Unit) { com.rawr.camera.settings.model.TapFocusSettings.load(context) }
-            val tapHold by com.rawr.camera.settings.model.TapFocusSettings.holdMs.collectAsState()
-            DropdownChoiceRow(
-                title = "Tap focus holds for",
-                selected = tapHold,
-                values = com.rawr.camera.settings.model.TapFocusSettings.HOLDS,
-                label = { if (it == 0) "Until next tap" else "${it / 1000} s" },
-                supportingText = if (tapHold == 0) "Until another tap, or a focus mode or lens change"
-                    else "In continuous AF; then AF goes back to the whole frame",
-                testTag = SettingsTestTags.row("Capture", "tap_focus_hold")
-            ) { com.rawr.camera.settings.model.TapFocusSettings.update(it) }
             SettingDivider()
             SettingsSwitchRow(
                 title = "Location Tagging",
@@ -297,14 +269,29 @@ internal fun ExposureSettings(state: SettingsUiState, dispatch: SettingsDispatch
                         }
                     }
                 ) { setAe(ae.copy(nightLook = it)) }
-                RawrAeChoice(
-                    "Slowest Shutter",
-                    RawrMaxShutter.entries,
-                    ae.maxShutter,
-                    { it.label },
-                    "In dim light the shutter never goes slower than this; ISO makes up the rest. " +
-                        "Auto is 1/15 s for photo and the frame time for video"
-                ) { setAe(ae.copy(maxShutter = it)) }
+                SettingDivider()
+                StandaloneNumericSliderRow(
+                    identity = "rawr_ae_slowest_shutter",
+                    label = "Slowest Shutter",
+                    supportingText = "In dim light the shutter never goes slower than this; ISO makes up the rest. " +
+                        "Auto is 1/15 s for photo and the frame time for video",
+                    minimum = 0f,
+                    maximum = RawrShutterLimit.MAX_POSITION.toFloat(),
+                    step = 1f,
+                    decimals = 0,
+                    value = RawrShutterLimit.positionOf(ae.maxShutterNs).toFloat(),
+                    defaultValue = 0f,
+                    valueFormatter = { RawrShutterLimit.label(it.roundToInt()) },
+                    textEntry = SliderTextEntry(
+                        prefix = "1/", hint = "Whole number, 5 to 125. Empty or 0 is Auto",
+                        toText = { position -> RawrShutterLimit.denominatorAt(position.roundToInt()).takeIf { position >= 1f }?.toString().orEmpty() },
+                        parse = { text ->
+                            val t = text.trim()
+                            if (t.isEmpty() || t == "0") 0f
+                            else t.toIntOrNull()?.let(RawrShutterLimit::positionOfDenominator)?.toFloat()
+                        }
+                    )
+                ) { setAe(ae.copy(maxShutterNs = RawrShutterLimit.nsAt(it.roundToInt()))) }
                 RawrAeChoice(
                     "Shutter / ISO Balance", RawrBalance.entries, ae.balance, { it.label },
                     "Shifts the shutter by whole stops and ISO makes up the difference, so brightness stays the same. " +

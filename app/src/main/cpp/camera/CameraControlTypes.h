@@ -70,6 +70,15 @@ struct RawrAeConfig {
     int metering = 0;  // rawr_ae::Metering id
 };
 
+struct CameraProfileLens {
+    std::string id;
+    std::string label;
+    std::string cameraId;
+    std::string physicalCameraId;
+    // Rawr 17U fork: optical group (lenses on the same physical optics).
+    std::string group;
+};
+
 struct CameraControlCapabilities {
     uint64_t generation = 0;
     std::string cameraId;
@@ -86,11 +95,9 @@ struct CameraControlCapabilities {
     // Rawr 17U fork: the row past the last image row (the HAL pads the bottom; above 30 fps more), for RAW video.
     int32_t keptRowsEnd = 0;
     int32_t keptRowsEndHighFps = 0;
-    // Active camera profile and its UI lenses as (lensId, label).
+    // Active camera profile and the route used by each of its lenses (Rawr 17U fork: with its optical group).
     std::string cameraProfileId;
-    std::vector<std::pair<std::string, std::string>> profileLenses;
-    // Optical group per profileLenses entry (same order): lenses on the same physical optics.
-    std::vector<std::string> profileLensGroups;
+    std::vector<CameraProfileLens> profileLenses;
 
     int32_t sensitivityMin = 0;
     int32_t sensitivityMax = 0;
@@ -174,6 +181,9 @@ struct CameraControlCapabilities {
     // Stills save DNG only: a JPEG develop of a 200 MP full-size still
     // doesn't fit in memory.
     bool dngOnly = false;
+    // Rawr 17U fork: the lens streams a wide RAW (16:9, e.g. the 17U's Front DAG at 4096x2304), so its Full photo is
+    // wide too and the capture screen frames it like a 16:9 photo (full width) instead of inside the 3:4 box.
+    bool wideRaw = false;
     // The lens's session never delivered a frame and recovery gave up; the
     // camera is stopped until a lens or profile switch.
     bool lensUnavailable = false;
@@ -196,6 +206,13 @@ struct CameraControlCapabilities {
 struct CameraControlState {
     CameraControlCapabilities capabilities;
     ExposureControlMode exposureMode = ExposureControlMode::Auto;
+    // Flash (from apos-fandango's rawr-xiaomi14u) (Dec 5): 0 off, 1 auto, 2 on (stills: the camera's AE runs its flash modes and meters with a
+    // pre-flash; M fires FLASH_MODE_SINGLE on the still), 3 torch (video).
+    uint8_t flashMode = 0;
+    // Auto / On run the camera's flash AE only from the press to the still (Dec 5 test: with it on the repeating
+    // request the 0.5x and 3x viewfinders hunted).
+    int32_t flashTorchLevel = 0;
+    bool flashSequence = false;
     FocusControlMode focusMode = FocusControlMode::Continuous;
     bool tapAfActive = false;
     // A continuous-AF tap past its dwell whose area AF still follows (faces do not take it over).

@@ -26,6 +26,9 @@
 #include <string>
 #include <vector>
 
+#ifdef RAWR_HAVE_ALIGN_CPU
+#include "CpuAlignFeed.h"
+#endif
 #include "RextureStageObserver.h"
 #include "StageDump.h"
 #include "vk_test_common.hpp"
@@ -41,6 +44,7 @@ std::mutex& queueMutex() {
 }
 
 struct Commands {
+    std::mutex commandMutex;
     VkDevice device{};
     VkCommandPool pool{};
     VkCommandBuffer command{};
@@ -63,6 +67,8 @@ struct Commands {
         if (pool) vkDestroyCommandPool(device, pool, nullptr);
     }
     template <typename F> void submit(VkQueue queue, F&& record) {
+        // Lazy frame uploads and stage readbacks share this command buffer and fence.
+        std::lock_guard<std::mutex> commandLock(commandMutex);
         vktest::ck(vkResetCommandBuffer(command, 0), "reset command");
         VkCommandBufferBeginInfo bi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
         bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
@@ -115,12 +121,14 @@ int main(int argc, char** argv) {
     try {
         std::string dir, merge = "rexture", dumpDir, dumpFinalDir, dumpFlagsDir, inject, noiseAb;
         int frames = 0, repeat = 1;
+        bool pipelined = false;
         bool scores = false;
         bool lazy = false;           // --lazy: load and release frames on demand, as the app does from its journal
         bool detailRestore = false;   // --detail-restore (the app's Rexturation, off by default)
         bool movingRestore = true;    // --moving (moving-texture restore, on by default)
         int nativeRgb = -1;           // --native-rgb 0|1: time the native-RGB prepare step after the merge
         bool amazePath = false;       // --amaze-path: time the other JPEG input (re-mosaic prepare + AMaZE) after the merge
+        int cpuAlign = 0;             // --cpu-align N: companions aligned on the CPU (N threads) from the far end of the burst, the GPU does the rest
         for (int i = 1; i < argc; ++i) {
             const std::string a = argv[i];
             auto need = [&]() { if (i + 1 >= argc) throw std::invalid_argument("missing value for " + a); return std::string(argv[++i]); };
@@ -132,12 +140,14 @@ int main(int argc, char** argv) {
             else if (a == "--dump-flags") dumpFlagsDir = need();
             else if (a == "--inject-flow") inject = need();
             else if (a == "--repeat") repeat = std::stoi(need());
+            else if (a == "--pipelined") pipelined = std::stoi(need()) != 0;   // queued companion chunks, as the app on Adreno
             else if (a == "--scores") scores = true;
             else if (a == "--lazy") lazy = std::stoi(need()) != 0;
             else if (a == "--detail-restore") detailRestore = std::stoi(need()) != 0;
             else if (a == "--moving") movingRestore = std::stoi(need()) != 0;
             else if (a == "--native-rgb") nativeRgb = std::stoi(need());
             else if (a == "--amaze-path") amazePath = true;
+            else if (a == "--cpu-align") cpuAlign = std::stoi(need());
             else if (a == "--strip-rows")   // the grain pass's strip height: the output must not depend on it
                 rawr::raw_gpu_pipeline::RextureRecorder::setStripRowsForTesting(std::uint32_t(std::stoul(need())));
             else if (a.rfind("--", 0) == 0) throw std::invalid_argument("unknown flag " + a);
@@ -271,7 +281,20 @@ int main(int argc, char** argv) {
                 dump->image("support", arena.image("rx_support"), 1);
             });
         }
+#ifdef RAWR_HAVE_ALIGN_CPU
+        std::unique_ptr<CpuAlignFeed> cpuFeed;
+        if (cpuAlign > 0) {
+            if (merge != "rexture" || lazy || !dumpDir.empty()) throw std::invalid_argument("--cpu-align needs --merge rexture, no --lazy and no --dump-stages");
+            std::vector<const std::uint16_t*> rawPointers;
+            for (int i = 0; i < count; ++i) rawPointers.push_back(reinterpret_cast<const std::uint16_t*>(raws[i % stored].data()));
+            cpuFeed = std::make_unique<CpuAlignFeed>(std::move(rawPointers), std::vector<std::array<float, 4>>(count, blackSeen),
+                                                     std::vector<float>(count, whiteSeen), ref, int(width), int(height), cpuAlign);
+            coordinator.setExternalFlow([&](float alpha, float beta) { cpuFeed->begin(alpha, beta); },
+                                        [&](std::uint32_t frame, std::uint32_t gw, std::uint32_t gh) { return cpuFeed->fetch(frame, gw, gh); });
+        }
+#endif
         coordinator.setRextureDetailRestore(detailRestore);
+        coordinator.setPipelinedChunks(pipelined);
         coordinator.setRextureMovingRestore(movingRestore);
         coordinator.initialize(ctx.pd, ctx.dev, ctx.qf,
                                [&](const VkSubmitInfo& si, VkFence f) {
@@ -304,6 +327,9 @@ int main(int argc, char** argv) {
                 };
             }
             result = coordinator.run(burst, ref, consumed, load);
+#ifdef RAWR_HAVE_ALIGN_CPU
+            if (cpuFeed) cpuFeed->report();
+#endif
             const auto& t = result.timings;
             std::printf("run=%d frames=%d total_ms=%.2f base_prepare_ms=%.2f base_kernel_rcd_ms=%.2f companion_prepare_ms=%.2f "
                         "alignment_ms=%.2f robustness_ms=%.2f accumulation_ms=%.2f finalize_ms=%.2f init_ms=%.2f "
@@ -312,6 +338,8 @@ int main(int argc, char** argv) {
                         t.robustnessMs, t.accumulationMs, t.finalizeMs, t.initializeMs,
                         double(result.physicalImageBytes) / 1048576.0, double(result.physicalBufferBytes) / 1048576.0,
                         double(peakRssKb()) / 1024.0);
+            std::printf("chunks n=%u wall=%.2f record=%.2f submit=%.2f wait=%.2f gpu=%.2f\n", unsigned(t.chunkCount), t.chunkWallMs,
+                        t.chunkRecordMs, t.chunkSubmitMs, t.chunkWaitMs, t.chunkGpuMs);
         }
         // The app's dispatch layer gives every pipeline its shared, disk-backed cache, so pipelines are compiled once: the
         // native RGB / AMaZE path timings below share one cache across runs (run 0 is the cold compile).

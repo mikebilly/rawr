@@ -6,13 +6,45 @@
 layout(local_size_x = 16, local_size_y = 16) in;
 layout(std430, set = 0, binding = 0) readonly buffer Packed { uint words[]; } src;
 layout(set = 0, binding = 1, r16ui) writeonly uniform uimage2D dst;
+// Rawr 17U fork, LOFIC viewfinder (phase 2): the Short of the same frame (packed RAW10) is merged into the Long's
+// highlights, linear, as the photo does it (LoficMerge.kt). The merged value runs past the Long's clip, so the whole
+// frame is written at outScale (app imaging/LoficViewfinderMerge.h gives the matching black and white levels).
+// Bound to the source when there is none.
+layout(std430, set = 0, binding = 2) readonly buffer Short { uint words[]; } shortSrc;
 layout(push_constant) uniform P {
     uint width;
     uint height;
     uint rowStrideBytes;
     uint bits;  // 10: MIPI RAW10; 14: MIPI RAW14 (Rawr 17U fork, the LOFIC Long)
+    uint shortRowBytes;  // 0: no merge
+    uint shortRows;
+    float k;         // Short-to-Long gain
+    float outScale;  // written value = (merged + Long black) * outScale
 }
 p;
+
+uint shortByteAt(uint offset) { return (shortSrc.words[offset >> 2u] >> ((offset & 3u) * 8u)) & 0xffu; }
+
+const float kRampLo = 13000.0, kRampHi = 14800.0, kLongBlack = 1024.0;
+
+uint mergeLofic(uint raw, uint x, uint y) {
+    float lv = float(raw) - kLongBlack;
+    float m = lv;
+    if (lv > kRampLo) {
+        // Rows the Short does not cover count as clipped: the top of the written range.
+        float top = 65535.0 / p.outScale;
+        if (y < p.shortRows) {
+            uint base = y * p.shortRowBytes + (x >> 2u) * 5u;
+            uint k4 = x & 3u;
+            int sv = int((shortByteAt(base + k4) << 2u) | ((shortByteAt(base + 4u) >> (2u * k4)) & 3u)) - 64;
+            top = float(max(sv, 0)) * p.k;
+        }
+        float t = clamp((lv - kRampLo) / (kRampHi - kRampLo), 0.0, 1.0);
+        float w = t * t * (3.0 - 2.0 * t);
+        m = lv * (1.0 - w) + top * w;
+    }
+    return uint(clamp((m + kLongBlack) * p.outScale + 0.5, 0.0, 65535.0));
+}
 
 uint byteAt(uint offset) { return (src.words[offset >> 2u] >> ((offset & 3u) * 8u)) & 0xffu; }
 
@@ -26,9 +58,19 @@ void main() {
     if (p.bits == 14u) {
         // Rawr 17U fork: RAW14 groups are 7 bytes, four MSB bytes then 24 bits holding the four 6-bit LSBs
         // (pixel k at bits 6k..6k+5), as imaging/RawPixelSource readRawPixel's Raw14Packed.
+        // The LSBs are read as bits out of whole words: three byteAt() calls OR-ed together came back wrong on the
+        // Xiaomi 17 Ultra's Adreno whenever the three bytes spanned two words (RAW14_PARITY: every pixel whose LSBs
+        // lay in the second word, a pattern 16 columns wide that showed as stripes in the viewfinder).
         uint base = y * p.rowStrideBytes + (x >> 2u) * 7u;
-        uint lsb = byteAt(base + 4u) | (byteAt(base + 5u) << 8u) | (byteAt(base + 6u) << 16u);
-        v = (byteAt(base + k) << 6u) | ((lsb >> (6u * k)) & 63u);
+        // The pixel's six bits by their position in the buffer.
+        uint bit = (base + 4u) * 8u + 6u * k;
+        uint w = bit >> 5u;
+        uint sh = bit & 31u;
+        uint low = src.words[w] >> sh;
+        if (sh > 26u) low |= src.words[w + 1u] << (32u - sh);
+        low &= 63u;
+        v = (byteAt(base + k) << 6u) | low;
+        if (p.shortRowBytes != 0u) v = mergeLofic(v, x, y);
     } else {
         uint base = y * p.rowStrideBytes + (x >> 2u) * 5u;
         v = (byteAt(base + k) << 2u) | ((byteAt(base + 4u) >> (2u * k)) & 3u);

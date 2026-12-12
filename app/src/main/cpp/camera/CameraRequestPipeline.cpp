@@ -112,6 +112,85 @@ bool CameraRequestPipeline::captureBracket(CameraSessionDriver* session, const C
     diag(line);
     return true;
 }
+bool CameraRequestPipeline::captureOneShotBurst(CameraSessionDriver* session, const CameraRequest* repeating,
+                                                const CameraControlState& control, uint64_t tagId, uint32_t count,
+                                                const PrepareRequest& prepare, const char* what) {
+    if (!session || !repeating || tagId == 0 || count == 0) return false;
+    std::vector<std::unique_ptr<CameraRequest>> owned;
+    std::vector<CameraRequest*> requests;
+    for (uint32_t i = 0; i < count; ++i) {
+        auto request = repeating->copy();
+        if (!request) {
+            diag(std::string("CAMERA_ONESHOT_COPY_FAIL what=") + what);
+            return false;
+        }
+        const uint8_t afIdle = ACAMERA_CONTROL_AF_TRIGGER_IDLE;
+        const uint8_t precaptureIdle = ACAMERA_CONTROL_AE_PRECAPTURE_TRIGGER_IDLE;
+        (void)request->setU8(ACAMERA_CONTROL_AF_TRIGGER, 1, &afIdle);
+        (void)request->setU8(ACAMERA_CONTROL_AE_PRECAPTURE_TRIGGER, 1, &precaptureIdle);
+        if (prepare && !prepare(request.get())) {
+            diag(std::string("CAMERA_ONESHOT_PREPARE_FAIL what=") + what);
+            return false;
+        }
+        auto provenance =
+            std::make_unique<CameraRequestProvenance>(CameraRequestProvenance::from(control, nextRequestSerial_++));
+        provenance->optimizedStillRequestId = tagId;
+        if (request->setUserContext(provenance.get()) != ACAMERA_OK) {
+            diag("CAMERA_REQUEST_PROVENANCE_FAIL");
+            return false;
+        }
+        provenance_.push_back(std::move(provenance));
+        requests.push_back(request.get());
+        owned.push_back(std::move(request));
+    }
+    int sequenceId = 0;
+    const RequestStatus s = session->capture(requests, &sequenceId);
+    if (!ok(s)) {
+        diag(std::string("CAMERA_ONESHOT_FAILURE what=") + what + " status=" + statusText(s));
+        return false;
+    }
+    lastCaptureSequence_ = sequenceId;
+    diag(std::string("CAMERA_ONESHOT_BURST_SUBMIT what=") + what + " tag=" + std::to_string(tagId) +
+         " count=" + std::to_string(count) + " sequenceId=" + std::to_string(sequenceId));
+    return true;
+}
+bool CameraRequestPipeline::captureOneShot(CameraSessionDriver* session, const CameraRequest* repeating,
+                                           const CameraControlState& control, uint64_t tagId,
+                                           const PrepareRequest& prepare, const char* what) {
+    if (!session || !repeating) return false;
+    auto request = repeating->copy();
+    if (!request) {
+        diag(std::string("CAMERA_ONESHOT_COPY_FAIL what=") + what);
+        return false;
+    }
+    const uint8_t afIdle = ACAMERA_CONTROL_AF_TRIGGER_IDLE;
+    const uint8_t precaptureIdle = ACAMERA_CONTROL_AE_PRECAPTURE_TRIGGER_IDLE;
+    (void)request->setU8(ACAMERA_CONTROL_AF_TRIGGER, 1, &afIdle);
+    (void)request->setU8(ACAMERA_CONTROL_AE_PRECAPTURE_TRIGGER, 1, &precaptureIdle);
+    if (prepare && !prepare(request.get())) {
+        diag(std::string("CAMERA_ONESHOT_PREPARE_FAIL what=") + what);
+        return false;
+    }
+    auto provenance =
+        std::make_unique<CameraRequestProvenance>(CameraRequestProvenance::from(control, nextRequestSerial_++));
+    if (tagId != 0) provenance->optimizedStillRequestId = tagId;
+    if (request->setUserContext(provenance.get()) != ACAMERA_OK) {
+        diag("CAMERA_REQUEST_PROVENANCE_FAIL");
+        return false;
+    }
+    provenance_.push_back(std::move(provenance));
+    std::vector<CameraRequest*> requests{request.get()};
+    int sequenceId = 0;
+    const RequestStatus s = session->capture(requests, &sequenceId);
+    if (!ok(s)) {
+        diag(std::string("CAMERA_ONESHOT_FAILURE what=") + what + " status=" + statusText(s));
+        return false;
+    }
+    lastCaptureSequence_ = sequenceId;
+    diag(std::string("CAMERA_ONESHOT_SUBMIT what=") + what + " tag=" + std::to_string(tagId) +
+         " sequenceId=" + std::to_string(sequenceId));
+    return true;
+}
 bool CameraRequestPipeline::repeatBracket(CameraSessionDriver* session, const CameraRequest* repeating,
                                           const CameraControlState& control, const BracketExposure& exposure,
                                           uint64_t tagId, const PrepareRequest& prepare) {
@@ -182,6 +261,17 @@ bool CameraRequestPipeline::captureAfTrigger(CameraSessionDriver* session, const
     const uint8_t value = trigger == CameraFocusTrigger::Start ? ACAMERA_CONTROL_AF_TRIGGER_START
                                                                : ACAMERA_CONTROL_AF_TRIGGER_CANCEL;
     if (request->setU8(ACAMERA_CONTROL_AF_TRIGGER, 1, &value) != ACAMERA_OK) return false;
+    // Flash (from apos-fandango's rawr-xiaomi14u) (Dec 5, user): under an AE flash mode the camera lights the LED for a tap's AF scan, a good focus
+    // assist. The repeating request runs plain AE now (flash AE only from the press), so the tap's copy asks for it.
+    if (control.flashMode == 1 || control.flashMode == 2) {
+        RequestEntry aeMode{};
+        if (request->get(ACAMERA_CONTROL_AE_MODE, &aeMode) == ACAMERA_OK && aeMode.count == 1 && aeMode.data.u8 &&
+            aeMode.data.u8[0] != ACAMERA_CONTROL_AE_MODE_OFF) {
+            const uint8_t flashAe = control.flashMode == 1 ? ACAMERA_CONTROL_AE_MODE_ON_AUTO_FLASH
+                                                           : ACAMERA_CONTROL_AE_MODE_ON_ALWAYS_FLASH;
+            (void)request->setU8(ACAMERA_CONTROL_AE_MODE, 1, &flashAe);
+        }
+    }
     // vivo's camera sequence: the cancel returns to continuous AF; the start
     // carries the tap region for AE as well as AF. The cancel keeps whatever AF
     // region the repeating request already carries: none after a cleared tap, the

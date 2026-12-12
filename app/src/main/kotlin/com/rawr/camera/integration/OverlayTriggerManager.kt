@@ -46,6 +46,7 @@ internal class OverlayTriggerManager(
     private var peakManualPulse = false
     private var afPeaking = false
     private var afInFlight = false
+    private var manualFocus = false
     private var lastMask = -1
 
     private var hideShadow: Job? = null
@@ -81,6 +82,16 @@ internal class OverlayTriggerManager(
             rawPulse = false
             emitLocked()
         }
+        emitLocked()
+    }
+
+    /**
+     * From apos-fandango's rawr-xiaomi14u: in MF, armed peaking shows the whole time (like the zebras), not only while the ruler moves: shown
+     * for 0.35 s per drag it read as broken.
+     */
+    fun setManualFocus(active: Boolean) = synchronized(lock) {
+        if (manualFocus == active) return
+        manualFocus = active
         emitLocked()
     }
 
@@ -152,7 +163,10 @@ internal class OverlayTriggerManager(
 
     private fun emitLocked() {
         var mask = 0
-        if (OverlayMode.Peaking in armed && (peakManualPulse || afPeaking)) mask = mask or BIT_PEAK
+        // Rawr 17U fork: PEAKING ALWAYS (the chip's third state) shows armed peaking all the time, also in AF; in MF it
+        // shows all the time too (from apos-fandango's rawr-xiaomi14u 13ca6b92).
+        if (OverlayMode.Peaking in armed && (OverlayMode.PeakingAlways in armed || manualFocus || peakManualPulse || afPeaking))
+            mask = mask or BIT_PEAK
         if (OverlayMode.RawHighlights in armed && rawPulse) mask = mask or BIT_RAW
         if (OverlayMode.TonemapShadows in armed && shadowPulse) mask = mask or BIT_SHADOW
         if (falseColor) mask = mask or BIT_FALSE

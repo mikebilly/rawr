@@ -62,6 +62,10 @@ float flatCurveHalf(float u) {
 // (1 + c)^2 with c = curve - 0.5, doubled below zero: 0 off the bump.
 float hueWeight(vec2 ab) {
     const float x0 = .668944571, xPeak = .8287775246, x1 = .9908883827, yPeak = .97835991;
+    // The bump spans Lab hue -1.567..0.522 rad. Hues of a < 0, or with
+    // b > .6a (above 0.540 rad), lie outside it and score exactly 0 below,
+    // so skip the atan. a = b = 0 (hue 0, inside the bump) takes the full path.
+    if (ab.x < 0. || ab.y > .6 * ab.x) return 0.;
     // atan2(0, 0) is 0 in RawTherapee; GLSL leaves it undefined.
     float hr = huelabToHuehsv2(any(notEqual(ab, vec2(0.))) ? atan(ab.y, ab.x) : 0.);
     float y = 0.;

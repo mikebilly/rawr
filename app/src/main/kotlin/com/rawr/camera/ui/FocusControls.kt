@@ -42,8 +42,15 @@ import com.rawr.camera.architecture.Refocus
 import com.rawr.camera.architecture.SetFocusMode
 import com.rawr.camera.integration.tofDistanceForFocus
 import com.rawr.camera.architecture.SetManualFocus
+import androidx.compose.ui.draw.clipToBounds
 import com.rawr.camera.model.*
 import kotlin.math.roundToInt
+
+/** Rawr 17U fork: the viewfinder's digital zoom (DigitalZoomSettings); the markers sit where their point shows. */
+internal val LocalViewfinderZoom = androidx.compose.runtime.compositionLocalOf { 1f }
+
+private fun NormalizedPoint.shownAt(zoom: Float): NormalizedPoint =
+    if (zoom <= 1.001f) this else NormalizedPoint(x = .5f + (x - .5f) * zoom, y = .5f + (y - .5f) * zoom)
 
 @Composable
 internal fun AfTarget(state: CaptureUiState, dispatch: CaptureDispatch) {
@@ -54,7 +61,7 @@ internal fun AfTarget(state: CaptureUiState, dispatch: CaptureDispatch) {
     // no focus point (the lens sits at a distance), so the box goes too.
     if (state.focus.status == TargetStatus.Hidden || state.focus.mode == FocusMode.Mf) return
     val haptics = LocalCaptureHaptics.current
-    val target = state.focus.target
+    val target = state.focus.target.shownAt(LocalViewfinderZoom.current)
     val color = targetColor(state.focus.status)
     val alpha = pulsingAlpha(state.focus.status)
 
@@ -123,9 +130,13 @@ internal fun AfTarget(state: CaptureUiState, dispatch: CaptureDispatch) {
 @Composable
 internal fun FaceBoxes(faces: List<com.rawr.camera.model.FaceDetection>) {
     if (faces.isEmpty()) return
+    // Rawr 17U fork: with the digital zoom the boxes are scaled about the centre, like the picture.
+    val zoom = LocalViewfinderZoom.current
+    fun zx(v: Float) = if (zoom <= 1.001f) v else .5f + (v - .5f) * zoom
     BoxWithConstraints(
         Modifier
             .fillMaxSize()
+            .clipToBounds()
             .testTag(CaptureTestTags.FACE_BOXES)
             .semantics { contentDescription = "Detected faces, ${faces.size}" }
     ) {
@@ -137,7 +148,7 @@ internal fun FaceBoxes(faces: List<com.rawr.camera.model.FaceDetection>) {
                     val side = 16.dp.toPx()
                     drawRect(
                         color = CaptureColors.Success,
-                        topLeft = Offset(size.width * face.eyeX!! - side / 2, size.height * face.eyeY!! - side / 2),
+                        topLeft = Offset(size.width * zx(face.eyeX!!) - side / 2, size.height * zx(face.eyeY!!) - side / 2),
                         size = androidx.compose.ui.geometry.Size(side, side),
                         style = androidx.compose.ui.graphics.drawscope.Stroke(2.dp.toPx())
                     )
@@ -145,8 +156,8 @@ internal fun FaceBoxes(faces: List<com.rawr.camera.model.FaceDetection>) {
             }
             Box(
                 Modifier
-                    .offset(x = maxWidth * face.x, y = maxHeight * face.y)
-                    .size(width = maxWidth * face.w, height = maxHeight * face.h)
+                    .offset(x = maxWidth * zx(face.x), y = maxHeight * zx(face.y))
+                    .size(width = maxWidth * face.w * zoom.coerceAtLeast(1f), height = maxHeight * face.h * zoom.coerceAtLeast(1f))
                     .testTag(CaptureTestTags.faceBox(index))
             ) {
                 Canvas(Modifier.matchParentSize()) {
@@ -184,6 +195,8 @@ internal fun FaceBoxes(faces: List<com.rawr.camera.model.FaceDetection>) {
 internal fun SpotAeTarget(state: CaptureUiState, dispatch: CaptureDispatch) {
     if (!state.spotAe.active || state.exposureControl.mode != ExposureMode.Auto) return
     val haptics = LocalCaptureHaptics.current
+    val zoom = LocalViewfinderZoom.current
+    val shown = state.spotAe.target.shownAt(zoom)
     val target = state.spotAe.target
     val color = targetColor(state.spotAe.status)
     val alpha = pulsingAlpha(state.spotAe.status)
@@ -204,7 +217,7 @@ internal fun SpotAeTarget(state: CaptureUiState, dispatch: CaptureDispatch) {
 
         Box(
             Modifier
-                .offset(x = maxWidth * target.x - 26.dp, y = maxHeight * target.y - 26.dp)
+                .offset(x = maxWidth * shown.x - 26.dp, y = maxHeight * shown.y - 26.dp)
                 // 52dp gesture target around the 44dp visual target makes dragging reliable
                 // without making the AE graphic visually larger than the prototype.
                 .size(52.dp)
@@ -219,7 +232,7 @@ internal fun SpotAeTarget(state: CaptureUiState, dispatch: CaptureDispatch) {
                             dispatch(CancelSpotAe)
                         }
                     )
-                }.pointerInput(surfaceSize) {
+                }.pointerInput(surfaceSize, zoom) {
                     detectDragGestures(
                         onDragStart = {
                             haptics.selection()
@@ -230,8 +243,8 @@ internal fun SpotAeTarget(state: CaptureUiState, dispatch: CaptureDispatch) {
                             if (surfaceSize.width > 0 && surfaceSize.height > 0) {
                                 dragTarget =
                                     NormalizedPoint(
-                                        x = dragTarget.x + drag.x / surfaceSize.width,
-                                        y = dragTarget.y + drag.y / surfaceSize.height
+                                        x = dragTarget.x + drag.x / surfaceSize.width / zoom,
+                                        y = dragTarget.y + drag.y / surfaceSize.height / zoom
                                     ).clamped()
                                 dispatch(MoveSpotAe(dragTarget))
                             }

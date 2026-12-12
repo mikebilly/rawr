@@ -13,7 +13,6 @@ import com.rawr.camera.architecture.MoveSpotAe
 import com.rawr.camera.architecture.OpenFocusSelector
 import com.rawr.camera.architecture.RestoreCapturePreferences
 import com.rawr.camera.architecture.SelectLens
-import com.rawr.camera.architecture.SetCaptureLayout
 import com.rawr.camera.architecture.SetCaptureMode
 import com.rawr.camera.architecture.SetCaptureSelfTimer
 import com.rawr.camera.architecture.StartSelfTimerCountdown
@@ -32,7 +31,6 @@ import com.rawr.camera.architecture.TriggerCapture
 import com.rawr.camera.fixtures.CaptureFixtures
 import com.rawr.camera.fixtures.CaptureSimulationTimings
 import com.rawr.camera.fixtures.InMemoryCaptureScreenController
-import com.rawr.camera.model.CaptureControlLayout
 import com.rawr.camera.model.WhiteBalanceMode
 import com.rawr.camera.settings.model.SelfTimer
 import com.rawr.camera.ui.classifyPhysicalOrientation
@@ -839,10 +837,6 @@ class CaptureModelTest {
 
     @Test
     fun compactTogglesFlipPresentationState() = withController { controller ->
-        val before = controller.state.value
-        assertEquals(CaptureControlLayout.Compact, before.captureLayout)
-        controller.dispatch(SetCaptureLayout(CaptureControlLayout.Classic))
-        assertEquals(CaptureControlLayout.Classic, controller.state.value.captureLayout)
         controller.dispatch(ToggleFilmSim)
         assertTrue(controller.state.value.filmSimEnabled)
         controller.dispatch(ToggleMultiframe)

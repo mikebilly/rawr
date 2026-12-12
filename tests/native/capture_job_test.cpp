@@ -3,6 +3,7 @@
 #include <sys/statvfs.h>
 #include <unistd.h>
 
+#include <array>
 #include <cassert>
 #include <future>
 #include <cstring>
@@ -27,6 +28,7 @@ int main(int argc, char** argv) {
         assert(legacy.tone.adaptiveTone.liftEv == 0.0f);
         assert(!legacy.dng.outputFd.valid() && !legacy.jpeg.output.outputFd.valid());
         assert(!legacy.dng.gps && !legacy.mergedDng.gps && !legacy.jpeg.output.gps);
+        assert(legacy.tuning.rextureLongFrameCount == 0u);
     }
     std::string directory = (std::filesystem::temp_directory_path() / "rawr-capture-job-XXXXXX").string();
     assert(mkdtemp(directory.data()));
@@ -97,6 +99,7 @@ int main(int argc, char** argv) {
     j.tuning.hdrplusStrength = 18.0f;
     j.tuning.hdrplusTileSize = 16;
     j.tuning.rextureDetailRestore = 1;   // not the default: the round trip must keep it
+    j.tuning.rextureLongFrameCount = 2;
     auto path = jobPath(root, j.dng.displayName);
     save(path, j);
     auto restored = load(path);
@@ -197,6 +200,7 @@ int main(int argc, char** argv) {
     assert(restored.tuning.mergeAlgorithm == 2 && restored.tuning.hdrplusStrength == 18.0f &&
            restored.tuning.hdrplusTileSize == 16);
     assert(restored.tuning.rextureDetailRestore == 1);
+    assert(restored.tuning.rextureLongFrameCount == 2u);
     // Jobs written before the Rexture detail-restoration flag carry the tuning up to bracketCurveEv: they read it as on.
     {
         std::ifstream in(path, std::ios::binary);
@@ -254,6 +258,94 @@ int main(int argc, char** argv) {
     }
     assert(failed && !std::filesystem::exists(burstPath + ".tmp"));
     assert(load(burstPath).multiframe);
+    // The overlapped writer (frame i+1 read while frame i is stored) leaves the same file as the plain one.
+    {
+        const auto bytesOf = [](const std::string& file) {
+            std::ifstream in(file, std::ios::binary);
+            return std::vector<char>(std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>());
+        };
+        auto many = j;
+        many.metadata.assign(7, j.frame.metadata);
+        many.parameters.resize(7);
+        many.sharpnessScores.assign(7, 1.0f);
+        const auto fill = [&](size_t i, std::vector<uint8_t>& raw) {
+            raw = j.frame.raw16;
+            raw[0] = uint8_t(i + 7);
+            raw[raw.size() - 1] = uint8_t(200 - i);
+        };
+        const auto plainPath = jobPath(root, "burst_plain.dng");
+        const auto overlapPath = jobPath(root, "burst_overlap.dng");
+        save(plainPath, many, std::function<void(size_t, std::vector<uint8_t>&)>(fill));
+        saveOverlapped(overlapPath, many, fill);
+        assert(bytesOf(plainPath) == bytesOf(overlapPath));
+        size_t seen = 0;
+        (void)load(overlapPath, [&](CaptureJob&, size_t i, const std::vector<uint8_t>& raw) {
+            assert(raw.size() == 384 && raw[0] == i + 7 && raw[383] == 200 - i);
+            ++seen;
+        });
+        assert(seen == 7);
+        // The slot writer (frames in caller-owned memory, e.g. mapped GPU readbacks) leaves the same bytes too, and
+        // never has a slot refilled while the writer still stores it.
+        {
+            std::array<std::vector<uint8_t>, 2> slots;
+            const auto slotPath = jobPath(root, "burst_slots.dng");
+            saveOverlappedSlots(slotPath, many, [&](size_t i, unsigned slot) -> const uint8_t* {
+                fill(i, slots[slot]);
+                return slots[slot].data();
+            });
+            assert(bytesOf(plainPath) == bytesOf(slotPath));
+            // The base DNG reads its frame back out of the durable journal.
+            const auto read = journalFrameReader(slotPath);
+            std::vector<uint8_t> frame;
+            for (size_t i : {size_t(6), size_t(0), size_t(3)}) {
+                read(i, frame);
+                std::vector<uint8_t> expected;
+                fill(i, expected);
+                assert(frame == expected);
+            }
+            bool outOfRange = false;
+            try {
+                read(7, frame);
+            } catch (const std::out_of_range&) {
+                outOfRange = true;
+            }
+            assert(outOfRange);
+            bool nullFailed = false;
+            try {
+                saveOverlappedSlots(slotPath, many, [&](size_t i, unsigned slot) -> const uint8_t* {
+                    if (i == 3) return nullptr;
+                    fill(i, slots[slot]);
+                    return slots[slot].data();
+                });
+            } catch (const std::runtime_error&) {
+                nullFailed = true;
+            }
+            assert(nullFailed && !std::filesystem::exists(slotPath + ".tmp") && bytesOf(plainPath) == bytesOf(slotPath));
+        }
+        // A read that fails part-way leaves the committed journal alone and no temporary file behind.
+        bool overlapFailed = false;
+        try {
+            saveOverlapped(overlapPath, many, [&](size_t i, std::vector<uint8_t>& raw) {
+                if (i == 4) throw std::runtime_error("readback failure");
+                fill(i, raw);
+            });
+        } catch (const std::runtime_error&) {
+            overlapFailed = true;
+        }
+        assert(overlapFailed && !std::filesystem::exists(overlapPath + ".tmp"));
+        assert(bytesOf(plainPath) == bytesOf(overlapPath));
+        // A frame of the wrong size is refused the same way.
+        overlapFailed = false;
+        try {
+            saveOverlapped(overlapPath, many, [&](size_t i, std::vector<uint8_t>& raw) {
+                fill(i, raw);
+                if (i == 2) raw.pop_back();
+            });
+        } catch (const std::runtime_error&) {
+            overlapFailed = true;
+        }
+        assert(overlapFailed && !std::filesystem::exists(overlapPath + ".tmp"));
+    }
     std::filesystem::resize_file(path, 32);
     failed = false;
     try {

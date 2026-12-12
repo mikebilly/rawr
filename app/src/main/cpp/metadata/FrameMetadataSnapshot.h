@@ -9,13 +9,20 @@
 
 namespace rawrcam::metadata {
 
+// Separate preview-stream bracket tags from single-photo IDs and full-size burst tags.
+inline constexpr uint64_t kFirstMultiframeBracketRequestId = uint64_t{1} << 61u;
+inline constexpr bool isMultiframeBracketRequest(uint64_t tag) noexcept {
+    return tag >= kFirstMultiframeBracketRequestId && tag < (kFirstMultiframeBracketRequestId << 1u);
+}
+
 inline constexpr uint64_t kSensitivityProbeRequestId = ~uint64_t{0};
 // One-shot frame before full-size stills (CameraDeviceSession::submitFullSizeDecision).
 inline constexpr uint64_t kFullSizeDecisionRequestId = ~uint64_t{0} - 1;
 
-// Calibration and decision requests are not images from the still-only stream.
+// Preview-stream brackets, calibration and decision requests are not images from the still-only stream.
 inline bool isCaptureStreamStill(bool photoStream, uint64_t tag) {
-    return photoStream && tag != 0 && tag != kSensitivityProbeRequestId && tag != kFullSizeDecisionRequestId;
+    return photoStream && tag != 0 && !isMultiframeBracketRequest(tag) &&
+           tag != kSensitivityProbeRequestId && tag != kFullSizeDecisionRequestId;
 }
 
 enum class EffectiveWhiteLevelSource : std::uint8_t {
@@ -103,6 +110,10 @@ struct FrameMetadataSnapshot {
     std::optional<float> focusDistanceDiopters;
     // Capture-result flash state (ACAMERA_FLASH_STATE). -1 = unknown.
     int32_t flashState = -1;
+    // From apos-fandango's rawr-xiaomi14u (Dec 5): capture-result FLASH_MODE (2 = torch); -1 unknown. Tells a torch-lit frame from a flash.
+    int32_t flashMode = -1;
+    // From apos-fandango's rawr-xiaomi14u (Dec 5): capture-result CONTROL_CAPTURE_INTENT (2 = still capture); -1 unknown.
+    int32_t captureIntent = -1;
     // Hot-pixel map from STATISTICS_HOT_PIXEL_MAP as flat [x0,y0,x1,y1,...]
     // in active-array pixels. Empty = unknown / not requested. Capped at read.
     std::vector<int32_t> hotPixelMap;

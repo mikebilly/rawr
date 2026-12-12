@@ -30,6 +30,9 @@ void SessionEngine::setExposureMode(int mode) {
             static_cast<std::int64_t>(tracedState.exposureMode), std::atoi(tracedState.capabilities.cameraId.c_str()));
     }
 }
+void SessionEngine::setFlashMode(int mode) {
+    if (auto* controller = cameraControls_.controller()) controller->setFlashMode(mode);
+}
 void SessionEngine::setManualExposureTimeNs(int64_t value) {
     if (!cameraControls_.controller()) return;
     const auto exposureMode = cameraControls_.controller()->controlState().exposureMode;

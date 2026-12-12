@@ -39,6 +39,8 @@ void setRawrAutoExposure(EngineHandle handle, bool enabled, int nightLook, int i
                          int64_t shutterStartNs, int64_t shutterMaxNs, float balanceEv, float maxDigitalGainEv,
                          int speed, int metering) noexcept;
 void selectLens(EngineHandle handle, const std::string& lensId) noexcept;
+// Rawr 17U fork: whether the lens's RAW fills the running recording (true when not recording).
+bool videoLensFits(EngineHandle handle, const std::string& lensId) noexcept;
 bool setCameraProfile(EngineHandle handle, const std::string& json) noexcept;
 void setPreferredCameraId(EngineHandle handle, const std::string& cameraId) noexcept;
 void setPreferredAccessRoute(EngineHandle handle, const std::string& route) noexcept;
@@ -46,7 +48,10 @@ void setPreferredColorMode(EngineHandle handle, const std::string& mode) noexcep
 void setPipelineDiagnostic(EngineHandle handle, uint32_t mode) noexcept;
 void setPersistentDiagnosticsEnabled(EngineHandle handle, bool enabled) noexcept;
 void setPersistZslRingEnabled(EngineHandle handle, bool enabled) noexcept;
-uint32_t prepareExperimentalMultiframe(EngineHandle handle, uint32_t maxFrames, uint32_t longFrames) noexcept;
+uint32_t prepareExperimentalMultiframe(EngineHandle handle, uint32_t maxFrames, uint32_t longFrames,
+                                       bool rextureLongFrame) noexcept;
+void setFlashMode(EngineHandle handle, int mode) noexcept;
+bool stopLongExposureBurst(EngineHandle handle) noexcept;
 uint64_t startPreparedMultiframeCapture(EngineHandle handle, rawrcam::encoding::dng::DngCaptureContext baseDng,
                                         rawrcam::encoding::dng::DngCaptureContext mergedDng,
                                         rawrcam::capture::JpegCaptureRequest mergedJpeg, bool dumpRzslRequested,

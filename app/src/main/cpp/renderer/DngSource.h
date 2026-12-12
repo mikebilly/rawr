@@ -33,6 +33,8 @@ class DngSource {
     DngSource(const DngSource&) = delete;
     DngSource& operator=(const DngSource&) = delete;
     const tinydng_image_info& info() const { return *image_; }
+    // Rawr 17U fork: a Rawr LOFIC merge (float or 16-bit integer DNG).
+    bool loficMerge() const { return loficMerge_; }
     std::vector<uint16_t> read(uint32_t x, uint32_t y, uint32_t w, uint32_t h);
     std::vector<float> normalized(uint32_t x, uint32_t y, uint32_t w, uint32_t h, bool shading);
     // normalized() for one sensor sample, given its read() value: callers
@@ -94,6 +96,8 @@ class DngSource {
     // Rawr 17U fork: 16-bit float CFA (LOFIC DNGs). read() returns the half
     // bits; normalizedSample() makes them float x floatScale_ (white 65535).
     bool floatSamples_ = false;
+    // Rawr 17U fork: a Rawr LOFIC merge (UniqueCameraModel ".../ LOFIC ..."), float or integer.
+    bool loficMerge_ = false;
     float floatScale_ = 65535.0f;
     double rawWhite_ = 65535.0;
     static void sanitizeHalves(uint16_t* samples, size_t count);

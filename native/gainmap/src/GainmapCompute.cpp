@@ -55,6 +55,8 @@ struct GainmapCompute::Impl {
     VkPipelineLayout pipelineLayout = VK_NULL_HANDLE;
     VkPipeline pipeline = VK_NULL_HANDLE;
     VkShaderModule module = VK_NULL_HANDLE;
+    VkPipeline plainPipeline = VK_NULL_HANDLE;
+    VkShaderModule plainModule = VK_NULL_HANDLE;
     VkDescriptorPool pool = VK_NULL_HANDLE;
     std::vector<VkDescriptorSet> sets;
     // 1x1 all-clear R16UI fallback for binding 3 when the caller has no clip
@@ -142,6 +144,16 @@ struct GainmapCompute::Impl {
         pci.layout = pipelineLayout;
         check(vkCreateComputePipelines(ctx.device, VK_NULL_HANDLE, 1, &pci, ctx.allocator, &pipeline),
               "gainmap vkCreateComputePipelines");
+        if (ci.plainShaderSpirv != nullptr && ci.plainShaderSpirvBytes != 0) {
+            if ((ci.plainShaderSpirvBytes % 4) != 0) throw std::invalid_argument("gainmap: bad plain SPIR-V");
+            mci.codeSize = ci.plainShaderSpirvBytes;
+            mci.pCode = ci.plainShaderSpirv;
+            check(vkCreateShaderModule(ctx.device, &mci, ctx.allocator, &plainModule),
+                  "gainmap plain vkCreateShaderModule");
+            pci.stage.module = plainModule;
+            check(vkCreateComputePipelines(ctx.device, VK_NULL_HANDLE, 1, &pci, ctx.allocator, &plainPipeline),
+                  "gainmap plain vkCreateComputePipelines");
+        }
 
         const uint32_t frames = ci.maxFramesInFlight == 0 ? 1 : ci.maxFramesInFlight;
         std::array<VkDescriptorPoolSize, 2> poolSizes{};
@@ -403,6 +415,8 @@ struct GainmapCompute::Impl {
         if (agxMemory) vkFreeMemory(ctx.device, agxMemory, ctx.allocator);
         if (pipeline) vkDestroyPipeline(ctx.device, pipeline, ctx.allocator);
         if (module) vkDestroyShaderModule(ctx.device, module, ctx.allocator);
+        if (plainPipeline) vkDestroyPipeline(ctx.device, plainPipeline, ctx.allocator);
+        if (plainModule) vkDestroyShaderModule(ctx.device, plainModule, ctx.allocator);
         if (pool) vkDestroyDescriptorPool(ctx.device, pool, ctx.allocator);
         if (pipelineLayout) vkDestroyPipelineLayout(ctx.device, pipelineLayout, ctx.allocator);
         if (setLayout) vkDestroyDescriptorSetLayout(ctx.device, setLayout, ctx.allocator);
@@ -624,7 +638,8 @@ void GainmapCompute::record(const GainmapRecordInfo& ri) {
     const bool wantBlur = sigma > 0.0f && impl_->blurPipeline != VK_NULL_HANDLE;
     if (wantBlur) impl_->ensureBlurScratch(ri.map.width, ri.map.height);
 
-    vkCmdBindPipeline(ri.commandBuffer, VK_PIPELINE_BIND_POINT_COMPUTE, impl_->pipeline);
+    const bool plain = !useClip && !useGlow && impl_->plainPipeline != VK_NULL_HANDLE;
+    vkCmdBindPipeline(ri.commandBuffer, VK_PIPELINE_BIND_POINT_COMPUTE, plain ? impl_->plainPipeline : impl_->pipeline);
     vkCmdBindDescriptorSets(ri.commandBuffer, VK_PIPELINE_BIND_POINT_COMPUTE, impl_->pipelineLayout, 0, 1,
                             &impl_->sets[ri.frameSlot], 0, nullptr);
     vkCmdPushConstants(ri.commandBuffer, impl_->pipelineLayout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(push), &push);

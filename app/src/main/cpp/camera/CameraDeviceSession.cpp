@@ -187,6 +187,21 @@ ANativeWindow* CameraDeviceSession::addDrainedReader(uint32_t width, uint32_t he
                         imaging::LoficGrab::instance().offerShort(timestampNs, data, uint32_t(width), rows);
                     }
                 }
+                // Rawr 17U fork, LOFIC viewfinder (phase 2): every Short is kept for the upload of its Long.
+                if (imaging::LoficGrab::viewfinderMergeEnabled()) {
+                    uint8_t* data = nullptr;
+                    int length = 0;
+                    int32_t width = 0, height = 0;
+                    int64_t timestampNs = 0;
+                    AImage_getWidth(image, &width);
+                    AImage_getHeight(image, &height);
+                    AImage_getTimestamp(image, &timestampNs);
+                    if (AImage_getPlaneData(image, 0, &data, &length) == AMEDIA_OK && data && width > 0 && height > 0) {
+                        const size_t rowBytes = size_t(width) / 4u * 5u;
+                        const uint32_t rows = uint32_t(std::min<int64_t>(height, int64_t(length) / int64_t(rowBytes)));
+                        imaging::LoficGrab::instance().keepViewfinderShort(timestampNs, data, rowBytes, rows);
+                    }
+                }
                 // Rawr 17U fork, adaptive LOFIC exposure: the Short's highlight headroom, every 15th frame (0.5 s).
                 if ((counter % 15u) == 0u) {
                     uint8_t* data = nullptr;
@@ -296,6 +311,18 @@ void CameraDeviceSession::closeDeviceDetached(std::function<void()> afterClose) 
     }).detach();
 }
 
+std::optional<std::pair<uint32_t, uint32_t>> CameraDeviceSession::negotiatedRawSize(const LensRoute& route) const {
+    if (!manager_) return std::nullopt;
+    if (route.highResLive && route.preferredStream.width && route.preferredStream.height)
+        return std::make_pair(uint32_t(route.preferredStream.width), uint32_t(route.preferredStream.height));
+    const std::string& id = route.physicalCameraId.empty() ? route.cameraId : route.physicalCameraId;
+    ACameraMetadata* chars = nullptr;
+    if (!ok(ACameraManager_getCameraCharacteristics(manager_, id.c_str(), &chars)) || !chars) return std::nullopt;
+    const auto negotiated = geometry::negotiateRawStream(rawOutputStreams(chars), route.preferredStream);
+    ACameraMetadata_free(chars);
+    if (!negotiated) return std::nullopt;
+    return std::make_pair(uint32_t(negotiated->width), uint32_t(negotiated->height));
+}
 std::optional<LensRoute> CameraDeviceSession::select(const LensRoute& requested, const Diagnostic& diag, bool retry) {
     ++generation_;
     selectRejectedTransient_ = false;
@@ -379,9 +406,12 @@ std::optional<LensRoute> CameraDeviceSession::select(const LensRoute& requested,
     parsed->rawBufferFallBack = route.rawBufferFallBack;
     parsed->photoBufferUsage = route.photoBufferUsage;
     parsed->photoBufferCount = route.photoBufferCount;
+    parsed->photoStream = route.photoStream.has_value();
     parsed->guardStillExposure = requiresStillExposureGuard(route);
     parsed->cfaBlock = route.sensorLayoutBlock;
     parsed->rawPacked14 = route.lofic;
+    parsed->lateViewfinderResults = route.photoStream.has_value() && route.companionSize.has_value();
+    parsed->photoKeepsCorner = route.photoStream.has_value() && route.photoKeepsCorner;
     parsed->photoCfaBlock = route.photoSensorLayoutBlock;
     parsed->cropLeft = route.cropLeft;
     parsed->cropTop = route.cropTop;
@@ -866,9 +896,15 @@ bool CameraDeviceSession::createSession(ANativeWindow* window, const std::option
         if (!physicalCameraId.empty()) return fail("capture_output", "reason=physical_camera_unsupported");
         // A separate photo session configures the photo stream at the shutter instead.
         if (!separatePhotoSession_) outputs.push_back({captureWindow_, std::string(), recipe.photoStreamUseCase});
+        stillHoldsViewfinderWb_ = false;
         if (selected) {
             stillKeys_ = keysForLens(*selected);
             stillKeysCameraId_ = selected->cameraId;
+            stillHoldsViewfinderWb_ =
+                selected->photoSensorLayoutBlock == 2u && !selected->photoReduced &&
+                std::any_of(stillKeys_.begin(), stillKeys_.end(), [](const CameraKeySetting& k) {
+                    return k.enabled && k.scope == CameraKeySetting::Scope::Still;
+                });
         }
     }
 
@@ -1338,6 +1374,23 @@ bool CameraDeviceSession::captureFullSize(CameraRequestPipeline& pipeline, const
                 diag(std::string("CAMERA_STILL_WB_COPY ") + (copied ? "ok" : "failed") +
                      (have ? " gains=" + std::to_string(gains.data.f[0]) + "," + std::to_string(gains.data.f[3])
                            : std::string(" missing")));
+        } else if (stillHoldsViewfinderWb_ && control.hasLastHalAwbGains &&
+                   control.hasManualWhiteBalanceTransformSeed) {
+            // Auto WB on a quad still of its own sensor mode (stillHoldsViewfinderWb_): the viewfinder's AWB result.
+            const uint8_t off = ACAMERA_CONTROL_AWB_MODE_OFF;
+            const uint8_t colorMode = ACAMERA_COLOR_CORRECTION_MODE_TRANSFORM_MATRIX;
+            RequestRational transform[9];
+            for (size_t i = 0; i < 9; ++i) {
+                transform[i].numerator =
+                    static_cast<int32_t>(std::lround(control.manualWhiteBalanceTransformSeed[i] * 10000.0f));
+                transform[i].denominator = 10000;
+            }
+            const bool copied = ok(request->setU8(ACAMERA_CONTROL_AWB_MODE, 1, &off)) &&
+                                ok(request->setU8(ACAMERA_COLOR_CORRECTION_MODE, 1, &colorMode)) &&
+                                ok(request->setFloat(ACAMERA_COLOR_CORRECTION_GAINS, 4, control.lastHalAwbGains.data())) &&
+                                ok(request->setRational(ACAMERA_COLOR_CORRECTION_TRANSFORM, 9, transform));
+            diag(std::string("CAMERA_STILL_WB_HOLD ") + (copied ? "ok" : "failed") + " gains=" +
+                 std::to_string(control.lastHalAwbGains[0]) + "," + std::to_string(control.lastHalAwbGains[3]));
         }
         // Only the user's MF mode owns a lens-distance request. An AF result's
         // distance is telemetry, not a reason to switch to manual on shutter.

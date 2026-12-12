@@ -16,13 +16,14 @@ internal object NativeStabilizer {
     external fun room(): FloatArray
     external fun setTuning(
         wideRoll: Boolean,
-        oisHybrid: Boolean,
         lookaheadFrames: Int,
         oisDiagnostics: Boolean,
         videoAeResponsive: Boolean
     )
-    /** What is used: {wideRoll, oisHybrid, lookaheadFrames, oisDiagnostics, videoAeResponsive}; adb properties win. */
+    /** What is used: {wideRoll, lookaheadFrames, oisDiagnostics, videoAeResponsive}; adb properties win. */
     external fun effectiveTuning(): IntArray
+    /** Rawr 17U fork: the stabilisation was applied to a recorded frame in the last half second. */
+    external fun applied(): Boolean
 }
 
 /**
@@ -35,8 +36,17 @@ object StabilizerState {
     val active: StateFlow<Boolean> = activeFlow
     internal fun setActive(on: Boolean) { activeFlow.value = on }
 
-    /** Stabilisation lab OIS hybrid (as the stabiliser uses it): lens OIS stays on while stabilising. */
-    private val oisHybridFlow = MutableStateFlow(false)
-    val oisHybrid: StateFlow<Boolean> = oisHybridFlow
-    internal fun setOisHybrid(on: Boolean) { oisHybridFlow.value = on }
+    /**
+     * Rawr 17U fork: the stabilisation is really being applied to the recording (not just set on): Open Gate, the
+     * full processing path and zoom-following recordings leave it no room, and turning OIS off there left neither
+     * (reported by Internet Explorer on Telegram). OIS goes off only while this is true.
+     */
+    private val appliedFlow = MutableStateFlow(false)
+    val applied: StateFlow<Boolean> = appliedFlow
+    internal fun setApplied(on: Boolean) { appliedFlow.value = on }
+
+    /** Rawr 17U fork: the lens OIS as last requested (CaptureSettingsSync), for the recording line's STAB value. */
+    private val oisFlow = MutableStateFlow(true)
+    val ois: StateFlow<Boolean> = oisFlow
+    fun setOis(on: Boolean) { oisFlow.value = on }
 }

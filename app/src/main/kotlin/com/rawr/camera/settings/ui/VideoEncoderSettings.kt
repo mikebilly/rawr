@@ -60,6 +60,10 @@ internal fun VideoEncoderSettings(state: SettingsUiState, dispatch: SettingsDisp
                     supportingText = (if (apvSupported) "APV (Advanced Professional Video): 4:2:2 10-bit, every frame " +
                         "a key frame, on this phone's hardware encoder - for grading and editing. Files are large " +
                         "(4K60 about 14 GB a minute) and open in DaVinci Resolve, FFmpeg and Klipp.\n" else "") +
+                        (if (codecs.hasHardwareDolbyVisionEncoder()) "DV (testing): Dolby Vision 8.4 - HEVC with an HLG " +
+                            "picture plus the phone encoder's Dolby Vision data; players without Dolby Vision show the " +
+                            "HLG. Picking DV turns LOG on with HLG ODRT (or HDR HLG if in use); turning LOG off or " +
+                            "picking another profile goes back to HEVC.\n" else "") +
                         "RAW (testing): the sensor's frames as the lens reads them (Open Gate on a 4:3 lens), " +
                         "losslessly compressed, with the sound, to one .rraw file in Documents/Rawr RAW - about " +
                         "11 GB a minute at 4096x3072 30 fps. At 60 fps it records 3408x2560 (the 4:3 Open Gate area of the " +
@@ -150,6 +154,8 @@ internal fun VideoEncoderSettings(state: SettingsUiState, dispatch: SettingsDisp
             }
         }
         RecordingDndGroup()
+        FrontCameraGroup()
+        ShutterReadoutGroup()
         StabilisationGroup()
         if (com.rawr.camera.BuildConfig.DEBUG) StabilisationLabGroup()
         SettingsGroup(
@@ -162,7 +168,7 @@ internal fun VideoEncoderSettings(state: SettingsUiState, dispatch: SettingsDisp
                 checked = encoder.gyroflowLog,
                 supportingText = "Records the gyroscope and accelerometer (about 200 Hz) into a .gcsv file named like the " +
                     "video. Videos in DCIM get it in Download/RAWR/Gyroflow; in a folder you picked it sits beside " +
-                    "the video, where Gyroflow loads it by itself.",
+                    "the video, where Gyroflow loads it by itself. RAW video: beside the .rraw, and in its CinemaDNG folder.",
                 testTag = SettingsTestTags.row("VideoEncoder", "gyroflow_log")
             ) { set(encoder.copy(gyroflowLog = it)) }
         }
@@ -219,6 +225,44 @@ internal fun VideoEncoderSettings(state: SettingsUiState, dispatch: SettingsDisp
                     set(encoder.copy(audioBitrateKbps = it))
                 }
             }
+        }
+    }
+}
+
+/** Rawr 17U fork: the video shutter read as a speed (default) or as an angle (itzdfplayer's request). */
+@Composable
+private fun ShutterReadoutGroup() {
+    val context = androidx.compose.ui.platform.LocalContext.current
+    androidx.compose.runtime.remember { com.rawr.camera.settings.model.VideoShutterDisplaySettings.load(context) }
+    SettingsGroup(title = "Shutter") {
+        SettingsSwitchRow(
+            title = "Shutter as an angle",
+            checked = com.rawr.camera.settings.model.VideoShutterDisplaySettings.showAngle,
+            supportingText = "In video the shutter reads as an angle (180° is half the frame time) instead of a " +
+                "speed (1/48 at 24 fps). The choices are the same.",
+            testTag = SettingsTestTags.row("VideoEncoder", "shutter_angle")
+        ) { com.rawr.camera.settings.model.VideoShutterDisplaySettings.update(it) }
+    }
+}
+
+/** Rawr 17U fork: the FRONT button beside the record button (FrontPip): the front camera in the video. */
+@Composable
+private fun FrontCameraGroup() {
+    val context = androidx.compose.ui.platform.LocalContext.current
+    androidx.compose.runtime.remember { com.rawr.camera.video.FrontPip.load(context) }
+    SettingsGroup(
+        title = "Front camera",
+        description = "The front camera recorded inside the video at the same time, as the stock camera's dual video: " +
+            "PIP, a box in the top right corner, or DUAL, half the picture. HEVC and APV, not RAW video. The scopes " +
+            "are hidden while it is on."
+    ) {
+        SettingsSwitchRow(
+            title = "FRONT button",
+            checked = com.rawr.camera.video.FrontPip.buttonEnabled,
+            supportingText = "Shows a FRONT button beside the record button: a tap changes OFF, PIP and DUAL.",
+            testTag = SettingsTestTags.row("VideoEncoder", "front_camera_button")
+        ) {
+            com.rawr.camera.video.FrontPip.setButtonEnabled(context, it)
         }
     }
 }
@@ -312,15 +356,6 @@ private fun StabilisationLabGroup() {
         ) { update(lab.copy(lookaheadFrames = it)) }
         SettingDivider()
         SettingsSwitchRow(
-            title = "OIS hybrid (experimental)",
-            checked = lab.oisHybrid,
-            supportingText = "Keeps lens OIS on: the lens takes fast shake, the gyro warp only slow motion and roll. " +
-                "Not recommended: without lens-position data the split is only estimated; it simulated worse " +
-                "and looks worse on the 17 Ultra (wobble). Left in for anyone who can feed it OIS data.",
-            testTag = SettingsTestTags.row("VideoEncoder", "stab_lab_ois_hybrid")
-        ) { update(lab.copy(oisHybrid = it)) }
-        SettingDivider()
-        SettingsSwitchRow(
             title = "OIS diagnostic log",
             checked = lab.oisDiagnostics,
             supportingText = "Writes the camera's OIS vendor data to logcat (tag RawrOisDiag), once a second.",
@@ -340,8 +375,7 @@ private fun StabilisationLabGroup() {
 
 private fun labSummary(lab: com.rawr.camera.video.StabilizerSensor.Companion.Lab): String =
     "wide roll ${if (lab.wideRoll) "on" else "off"}, look-ahead " +
-        "${if (lab.lookaheadFrames == 0) "off" else "${lab.lookaheadFrames}"}, OIS hybrid " +
-        "${if (lab.oisHybrid) "on" else "off"}, OIS log ${if (lab.oisDiagnostics) "on" else "off"}, " +
+        "${if (lab.lookaheadFrames == 0) "off" else "${lab.lookaheadFrames}"}, OIS log ${if (lab.oisDiagnostics) "on" else "off"}, " +
         "responsive exposure ${if (lab.videoAeResponsive) "on" else "off"}"
 
 /** Gyro stabilisation: gyro integrator and shake track from apos-fandango's Rawr X14U; the rest is this fork's. */
@@ -390,7 +424,14 @@ private fun RawVideoConvertRows() {
     val conversion = com.rawr.camera.video.RawVideoConversion
     val state by conversion.state.collectAsState()
     var lj92 by remember { mutableStateOf(conversion.compressed(context)) }
-    val clips = remember(state.running) { conversion.clips(context).take(12) }
+    // The list is read off the main thread: the MediaStore query can take seconds when the media provider is busy
+    // (after large recordings or deletions), and on the main thread it froze the page until Android offered to
+    // close the app.
+    val clips by androidx.compose.runtime.produceState(
+        initialValue = emptyList<com.rawr.camera.video.RawVideoConversion.Clip>(), state.running
+    ) {
+        value = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) { conversion.clips(context).take(12) }
+    }
     val picker = rememberLauncherForActivityResult(com.rawr.camera.storage.PickFile()) { uri ->
         if (uri != null) conversion.start(context, conversion.clipFromUri(context, uri))
     }

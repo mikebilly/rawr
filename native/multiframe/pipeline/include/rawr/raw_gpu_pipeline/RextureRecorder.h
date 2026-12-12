@@ -47,7 +47,7 @@ class RextureRecorder final {
     void recordBurstClear(VkCommandBuffer) const;
     // Robustness of the aligned companion (after its last alignment level): fused motion prior + photometric test + 5 x 5
     // minimum + support / cover update.
-    void recordRobustness(VkCommandBuffer, bool debug, std::uint32_t slot = 0) const;
+    void recordRobustness(VkCommandBuffer, bool debug, std::uint32_t slot, float gain, bool allowShadow) const;
     // A companion's detail fit motion weight (rx_fit op 3), after its robustness, same slot; nothing when the fit is off.
     void recordFitMotion(VkCommandBuffer, VkImageView rawU16, const MultiframeFrameParameters& f, float gain,
                          std::uint32_t slot = 0) const;
@@ -55,21 +55,26 @@ class RextureRecorder final {
     // Adds the aligned companion to the running per-pixel sums (after recordRobustness), scaled by gain (as in
     // recordPrepare); a companion exposed longer than the base (gain < 1) leaves its clipped samples out.
     void recordAccumulate(VkCommandBuffer, VkImageView rawU16, const MultiframeFrameParameters&, bool debug,
-                          float gain = 1.0f) const;
+                          float gain = 1.0f, bool allowShadow = true) const;
     // Two aligned companions (slots 0 and 1: fine flow + robustness kept apart) in one pass: the per-pixel state is read and
     // written once for both. The frames must share black / white levels.
     void recordAccumulatePair(VkCommandBuffer, VkImageView rawSlot0, VkImageView rawSlot1, const MultiframeFrameParameters&,
-                              float gain0 = 1.0f, float gain1 = 1.0f) const;
+                              float gain0 = 1.0f, float gain1 = 1.0f, int allowedShadowMask = 3) const;
 
     // Final pass (after the last companion): flags the 16 x 16 tiles that may need the fallback demosaic, then strip by strip
     // the merged own-site CFA and its RCD demosaic (near flagged tiles only) and the finalize into linear_output (RGBA16F), then the strip-wise
     // grain pass that lowers the noise where few frames were merged to the level of the merged areas around it.
     void recordFinalize(VkCommandBuffer, VkImageView baseRawU16, const MultiframeFrameParameters&, bool debug) const;
+    // Ordered parts of recordFinalize, split at existing compute barriers for live preview scheduling.
+    void recordFinalImage(VkCommandBuffer, VkImageView baseRawU16, const MultiframeFrameParameters&, bool debug) const;
+    void recordGrainPass(VkCommandBuffer) const;
+    void recordRestoration(VkCommandBuffer, VkImageView baseRawU16, const MultiframeFrameParameters&) const;
     // Tests and tools only: rows per strip of the grain pass (0 = default). The output must not depend on it.
     static void setStripRowsForTesting(std::uint32_t rows) noexcept;
 
-    // Number of marks recordFinalize emits for an image of this height.
-    static std::uint32_t finalizeMarks(std::uint32_t height, bool debug, bool detail = false) noexcept;
+    static std::uint32_t finalImageMarks(std::uint32_t height, bool debug) noexcept;
+    // Number of marks recordFinalize emits for the selected passes.
+    static std::uint32_t finalizeMarks(std::uint32_t height, bool debug, bool detail = false, bool moving = false) noexcept;
 
     // Profiling: called with the stage name after each dispatch group of the companion stages (never set in production).
     using Mark = std::function<void(const char*)>;
@@ -90,7 +95,6 @@ class RextureRecorder final {
     VulkanExecutor& executor_;
     rawr::raw_merge_rexture_gpu::Config config_;
     void recordPyramid(VkCommandBuffer, bool base) const;
-    void recordGrainPass(VkCommandBuffer) const;
     void recordMovingRestore(VkCommandBuffer, VkImageView rawU16, const MultiframeFrameParameters& f) const;
     // Detail fit (rx_fit.comp, config.detailRestore): op 0 base green plane, 1 fitted green (after the final pass), 2 its detail
     // added to the output (after the grain pass), 3 a companion's motion weight.

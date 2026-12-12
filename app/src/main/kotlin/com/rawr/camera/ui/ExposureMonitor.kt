@@ -12,6 +12,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
+import androidx.compose.foundation.layout.Column
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.PlatformTextStyle
 import androidx.compose.ui.text.TextStyle
@@ -21,6 +22,12 @@ import androidx.compose.ui.unit.sp
 import com.rawr.camera.model.CaptureMonitorState
 import com.rawr.camera.model.ExposureFormat
 import com.rawr.camera.model.ExposureMode
+
+/** Rawr 17U fork, regrouped capture screen: only what the value tiles do not already show (FPS, BST). */
+internal val LocalMonitorShort = androidx.compose.runtime.staticCompositionLocalOf { false }
+
+/** Rawr 17U fork, U6: in the narrow panel beside the picture the read-out takes two lines. */
+internal val LocalMonitorTwoRows = androidx.compose.runtime.staticCompositionLocalOf { false }
 
 @Composable
 internal fun ExposureMonitor(state: CaptureMonitorState) {
@@ -54,18 +61,39 @@ internal fun ExposureMonitor(state: CaptureMonitorState) {
             .fillMaxWidth()
             .testTag(CaptureTestTags.EXPOSURE_MONITOR)
             .background(CaptureColors.Surface)
-            .height(CaptureDimens.MonitorHeight),
+            .height(if (LocalMonitorTwoRows.current) CaptureDimens.MonitorHeight * 2 - 6.dp else CaptureDimens.MonitorHeight),
         horizontalArrangement = Arrangement.spacedBy(6.dp),
         verticalAlignment = Alignment.CenterVertically
     ) {
         // Fixed slots sized for each metric's widest value ("4870K +12", "1/8000", "12800", "29.97/29.97"...):
         // a value changing width never pushes the others, so the bar stays still.
-        Spacer(Modifier.width(2.dp))
-        MonitorMetric("WB", wbValue, modifier = Modifier.weight(12f))
-        MonitorMetric("SS", state.exposureApplied.shutter?.displayLabel ?: "—", modifier = Modifier.weight(8.5f))
-        MonitorMetric("ISO", state.exposureApplied.iso?.displayLabel ?: "—", modifier = Modifier.weight(8.5f))
-        MonitorMetric(meterLabel, state.exposureApplied.evOrMeter?.displayLabel ?: "—", modifier = Modifier.weight(9f))
-        MonitorMetric("FOC", focusValue, modifier = Modifier.weight(8.5f))
+        val short = LocalMonitorShort.current
+        if (LocalMonitorTwoRows.current) {
+            Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                Row(Modifier.fillMaxWidth().height(CaptureDimens.MonitorHeight - 4.dp), horizontalArrangement = Arrangement.spacedBy(6.dp, Alignment.CenterHorizontally), verticalAlignment = Alignment.CenterVertically) {
+                    MonitorMetric("WB", wbValue)
+                    MonitorMetric("SS", state.exposureApplied.shutter?.displayLabel ?: "—")
+                    MonitorMetric("ISO", state.exposureApplied.iso?.displayLabel ?: "—")
+                }
+                Row(Modifier.fillMaxWidth().height(CaptureDimens.MonitorHeight - 4.dp), horizontalArrangement = Arrangement.spacedBy(6.dp, Alignment.CenterHorizontally), verticalAlignment = Alignment.CenterVertically) {
+                    MonitorMetric(meterLabel, state.exposureApplied.evOrMeter?.displayLabel ?: "—")
+                    MonitorMetric("FOC", focusValue)
+                    MonitorMetric("FPS", fpsValue)
+                    MonitorMetric("BST", boostValue, valueColor = if (boostActive) Color.White else Color.White.copy(alpha = .45f))
+                }
+            }
+            return@Row
+        }
+        if (!short) {
+            Spacer(Modifier.width(2.dp))
+            MonitorMetric("WB", wbValue, modifier = Modifier.weight(12f))
+            MonitorMetric("SS", state.exposureApplied.shutter?.displayLabel ?: "—", modifier = Modifier.weight(8.5f))
+            MonitorMetric("ISO", state.exposureApplied.iso?.displayLabel ?: "—", modifier = Modifier.weight(8.5f))
+            MonitorMetric(meterLabel, state.exposureApplied.evOrMeter?.displayLabel ?: "—", modifier = Modifier.weight(9f))
+            MonitorMetric("FOC", focusValue, modifier = Modifier.weight(8.5f))
+        } else {
+            Spacer(Modifier.weight(10f))
+        }
         MonitorMetric("FPS", fpsValue, modifier = Modifier.weight(14f))
         MonitorMetric(
             "BST",
@@ -73,7 +101,7 @@ internal fun ExposureMonitor(state: CaptureMonitorState) {
             valueColor = if (boostActive) Color.White else Color.White.copy(alpha = .45f),
             modifier = Modifier.weight(8f)
         )
-        Spacer(Modifier.width(2.dp))
+        if (short) Spacer(Modifier.weight(10f)) else Spacer(Modifier.width(2.dp))
     }
     }
 }

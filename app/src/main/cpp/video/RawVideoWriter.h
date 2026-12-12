@@ -12,7 +12,12 @@
 //     "VFRM": u32 width, u32 height, u32 bits (LJ92 precision), u32 tileRows, u32 tileCount,
 //             u32 tileBytes[tileCount], then the tiles' JPEG streams back to back (each a full SOI..EOI).
 //     "META": f32 black[4] (R, Gr, Gb, B), f32 white, f32 asShotNeutral[3], i32 iso, i64 exposureNs - the capture
-//             result of the frame with this timestamp (it may come before or after the frame).
+//             result of the frame with this timestamp (it may come before or after the frame). 44 bytes; then, only
+//             when the camera's lens shading map changed since the last META that carried one (always on the first):
+//             u32 cols, u32 rows, f32 gains[rows][cols][4] (R, G even rows, G odd rows, B: Camera2's
+//             STATISTICS_LENS_SHADING_MAP, gains >= 1 that remove the lens vignetting). A META of 44 bytes keeps the
+//             last map. The map spans the header's "shadingMapArea" (x, y, width, height in raw-frame pixels; the
+//             stored frames are the header's "area" of it). Readers that take the first 44 bytes skip the map.
 //     "AUDI": PCM, signed 16-bit interleaved (rate and channels in the header).
 //     "END ": the recording's stats as JSON.
 
@@ -62,7 +67,8 @@ class RawVideoWriter final {
     void offerFrame(AImage* image, AHardwareBuffer* ahb, int acquireFenceFd, int64_t timestampNs);
     /** Result thread: the frame's levels and colour (see "META"). */
     void offerMeta(int64_t timestampNs, const std::array<float, 4>& blackRggb, float white,
-                   const std::array<float, 3>& neutral, int32_t iso, int64_t exposureNs);
+                   const std::array<float, 3>& neutral, int32_t iso, int64_t exposureNs,
+                   const std::vector<float>* shading = nullptr, uint32_t shadingCols = 0, uint32_t shadingRows = 0);
     /** Microphone thread: signed 16-bit interleaved PCM. */
     void offerAudio(const uint8_t* data, size_t bytes, int64_t timestampNs);
     /** Writes what is queued, closes the file; returns the stats JSON ("ok": true/false). */
@@ -177,11 +183,17 @@ class RawVideoWriter final {
     bool gpuSlots_ = false;                  // the queue's slots are the GPU encoder's input buffers
     std::atomic<bool> slotsInvalid_{false};  // ... and the device took them back
     std::thread gpuInit_;
+    // Rawr 17U fork: the GPU queue starts with kStartSlots and grows to growTarget_ while recording (growLoop).
+    std::thread grow_;
+    int growTarget_ = 0;
+    void growLoop();
     std::string gpuState_;
     uint64_t gpuFrames_ = 0, cpuFrames_ = 0;
     double gpuMsTotal_ = 0, gpuMsMax_ = 0;
     // Stats (under mutex_).
     uint64_t received_ = 0, written_ = 0, dropped_ = 0, audioBytes_ = 0, rawBytes_ = 0, fileBytes_ = 0, metas_ = 0;
+    uint64_t shadingMaps_ = 0;          // METAs that carried a lens shading map
+    std::vector<float> lastShading_;    // the last one written (a META repeats it only when it changes)
     double encodeMsTotal_ = 0, encodeMsMax_ = 0, encodeMsLast_ = 0;
     uint32_t maxQueued_ = 0;
     int64_t firstTs_ = 0, lastTs_ = 0, startedMs_ = 0;

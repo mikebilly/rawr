@@ -145,7 +145,8 @@ internal fun RendererRoute(viewModel: RendererViewModel, onExit: () -> Unit) {
                     onExport = {
                         notificationPermission.launch(Manifest.permission.POST_NOTIFICATIONS)
                         viewModel.export(job.id)
-                    }
+                    },
+                    onExportLinear = { viewModel.exportLinearDng(job.id) }
                 )
             } else {
                 RendererLibrary(

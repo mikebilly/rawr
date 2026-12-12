@@ -18,6 +18,7 @@
 #include "cs_select.h"
 #include "cs_tile_stats.h"
 #include "cs_transpose.h"
+#include "cs_rl.h"
 #include "cs_yold.h"
 #include "rawr/vk/DeviceObjects.h"
 #include "rawr/vk/OwnedImage.h"
@@ -100,7 +101,9 @@ void yvvFactors(double sigma, GpuParams& out) {
         for (int j = 0; j < 3; ++j) out.yvvM[i * 3 + j] = float(M[i][j] / d);
 }
 
-constexpr std::uint32_t kFlagAutoRadius = 1u, kFlagAutoContrast = 2u, kFlagIterCheck = 4u, kFlagClipState = 8u;
+constexpr std::uint32_t kFlagAutoRadius = 1u, kFlagAutoContrast = 2u, kFlagIterCheck = 4u, kFlagClipState = 8u,
+                        kFlagBanded = 16u;
+constexpr std::uint32_t kBandedMaxIterations = 12;  // halo 4 rows per iteration must stay inside kContextRows
 constexpr std::uint32_t kStateDone = 4u;
 constexpr std::uint32_t kRefineTiles = 21;  // (2 * stride + 1) for the 40px/10px pass
 constexpr std::uint32_t kMinSize = 48;      // largest tile window
@@ -147,7 +150,11 @@ struct CaptureSharpening::Impl {
     VkPipelineLayout layout = VK_NULL_HANDLE;
     VkPipeline radius = VK_NULL_HANDLE, select = VK_NULL_HANDLE, stats = VK_NULL_HANDLE, contrast = VK_NULL_HANDLE,
                blendRaw = VK_NULL_HANDLE, iir = VK_NULL_HANDLE, transpose = VK_NULL_HANDLE, yold = VK_NULL_HANDLE,
-               deconvGeneric = VK_NULL_HANDLE, lumaBlocks = VK_NULL_HANDLE;
+               deconvGeneric = VK_NULL_HANDLE, lumaBlocks = VK_NULL_HANDLE, bandedRl = VK_NULL_HANDLE;
+    // Banded Richardson-Lucy planes E and R (cs_rl.comp), grown on demand.
+    rawr::vk::DeviceObjects rlObjects;
+    VkBuffer rlBuffer = VK_NULL_HANDLE;
+    std::uint64_t rlBytes = 0;
     // Fixed kernel sizes 3, 5, 7, 9, 13 (cs_deconv KN specialization).
     VkPipeline deconvFixed[5]{};
     // Indirect sizes, per variant: one entry per band of tile rows, then the
@@ -174,15 +181,15 @@ struct CaptureSharpening::Impl {
     bool scratchInitialized = false;
     std::uint64_t bytes = 0;
 
-    explicit Impl(const rawr::vk::GpuContext& context) : gpu(context), objects(context.device), scratch(context.device) {
+    explicit Impl(const rawr::vk::GpuContext& context) : gpu(context), objects(context.device), rlObjects(context.device), scratch(context.device) {
         if (!gpu.device || !gpu.physicalDevice) throw std::invalid_argument("capture_sharpening: missing device");
-        VkDescriptorSetLayoutBinding bindings[9]{};
-        const VkDescriptorType types[9] = {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,  VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,
+        VkDescriptorSetLayoutBinding bindings[10]{};
+        const VkDescriptorType types[10] = {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,  VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,
                                            VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,
                                            VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
                                            VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
-                                           VK_DESCRIPTOR_TYPE_STORAGE_IMAGE};
-        for (std::uint32_t b = 0; b < 9; ++b) {
+                                           VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER};
+        for (std::uint32_t b = 0; b < 10; ++b) {
             bindings[b].binding = b;
             bindings[b].descriptorType = types[b];
             bindings[b].descriptorCount = b == 8 ? 2 : 1;  // binding 8: the two apron images
@@ -190,7 +197,7 @@ struct CaptureSharpening::Impl {
         }
         VkDescriptorSetLayoutCreateInfo lci{};
         lci.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO;
-        lci.bindingCount = 9;
+        lci.bindingCount = 10;
         lci.pBindings = bindings;
         check(vkCreateDescriptorSetLayout(gpu.device, &lci, nullptr, &setLayout), "set layout");
         objects.adoptDescriptorSetLayout(setLayout);
@@ -213,12 +220,13 @@ struct CaptureSharpening::Impl {
         yold = pipeline(cs_yold_spv, cs_yold_spv_size);
         lumaBlocks = pipeline(cs_luma_blocks_spv, cs_luma_blocks_spv_size);
         apronCopy = pipeline(cs_apron_spv, cs_apron_spv_size);
+        bandedRl = pipeline(cs_rl_spv, cs_rl_spv_size);
         deconvGeneric = pipeline(cs_deconv_spv, cs_deconv_spv_size, 0);
         const int fixedSizes[5] = {3, 5, 7, 9, 13};
         for (int v = 0; v < 5; ++v) deconvFixed[v] = pipeline(cs_deconv_spv, cs_deconv_spv_size, fixedSizes[v]);
 
         const VkDescriptorPoolSize sizes[] = {{VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 5},
-                                              {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 5}};
+                                              {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 6}};
         VkDescriptorPoolCreateInfo poolInfo{};
         poolInfo.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO;
         poolInfo.maxSets = 1;
@@ -343,7 +351,14 @@ struct CaptureSharpening::Impl {
                                              {dispatchBuffer, 0, VK_WHOLE_SIZE}, {blockStats, 0, VK_WHOLE_SIZE}};
         VkDescriptorImageInfo aprons[2] = {{VK_NULL_HANDLE, apron[0].view, VK_IMAGE_LAYOUT_GENERAL},
                                            {VK_NULL_HANDLE, apron[1].view, VK_IMAGE_LAYOUT_GENERAL}};
-        VkWriteDescriptorSet writes[9]{};
+        VkDescriptorBufferInfo rlInfo{rlBuffer ? rlBuffer : scratchBuffer, 0, VK_WHOLE_SIZE};
+        VkWriteDescriptorSet writes[10]{};
+        writes[9].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+        writes[9].dstSet = set;
+        writes[9].dstBinding = 9;
+        writes[9].descriptorCount = 1;
+        writes[9].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+        writes[9].pBufferInfo = &rlInfo;
         writes[8].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
         writes[8].dstSet = set;
         writes[8].dstBinding = 8;
@@ -362,7 +377,7 @@ struct CaptureSharpening::Impl {
             else
                 writes[b].pBufferInfo = &buffers[b];
         }
-        vkUpdateDescriptorSets(gpu.device, 9, writes, 0, nullptr);
+        vkUpdateDescriptorSets(gpu.device, 10, writes, 0, nullptr);
     }
 
     void toGeneral(VkCommandBuffer cmd, std::initializer_list<VkImage> images) {
@@ -452,6 +467,37 @@ struct CaptureSharpening::Impl {
             apronMax = std::max(apronMax, st.apronEnd - st.apronTop);
         }
         ensureScratch(W, H, ctxMax, apronMax);
+        // Banded Richardson-Lucy: each band runs on its rows plus a halo of 4 rows per iteration (two blurs of
+        // radius 2); rows outside the image or the strip context are replicated.
+        const bool banded = p.banded && p.radiusOffset == 0.0f && p.iterations <= kBandedMaxIterations;
+        const std::uint32_t halo = 4u * p.iterations;
+        struct BandWindow {
+            std::uint32_t outBegin, outEnd, winBegin, winEnd;
+        };
+        const auto bandWindow = [&](const Strip& st, std::uint32_t t) {
+            const std::uint32_t tEnd = std::min(t + bandRows, st.tile1);
+            BandWindow w{};
+            w.outBegin = t == 0 ? 0 : 5 + 32 * t;  // the tile rows' cores start 5 rows into each 32-row tile
+            w.outEnd = tEnd >= tileRows ? H : 5 + 32 * tEnd;
+            w.winBegin = std::max(st.ctxTop, w.outBegin > halo ? w.outBegin - halo : 0u);
+            w.winEnd = std::min(st.ctxTop + st.ctxRows, w.outEnd + halo);
+            return w;
+        };
+        std::uint32_t rlPlaneRows = 0;
+        if (banded) {
+            for (const auto& st : strips)
+                for (std::uint32_t t = st.tile0; t < st.tile1; t += bandRows) {
+                    const BandWindow w = bandWindow(st, t);
+                    rlPlaneRows = std::max(rlPlaneRows, w.winEnd - w.winBegin);
+                }
+            const std::uint64_t need = std::uint64_t((W + 3) / 4) * rlPlaneRows * 2u * 8u;  // two fp16 planes, 4 px per texel
+            if (need > rlBytes) {
+                rlObjects.reset();
+                rlBuffer = createBuffer(rlObjects, need, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
+                                        VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+                rlBytes = need;
+            }
+        }
         writeSet(info.view, info.clipState ? info.clipState : dummyClip.view);
         if (!scratchInitialized || !dummyClipInitialized) {
             if (!dummyClipInitialized)
@@ -490,7 +536,8 @@ struct CaptureSharpening::Impl {
         push.size[1] = std::int32_t(H);
         push.pattern = info.cfaPattern;
         push.flags = (p.autoRadius ? kFlagAutoRadius : 0u) | (p.autoContrast ? kFlagAutoContrast : 0u) |
-                     (p.iterationCheck ? kFlagIterCheck : 0u) | (info.clipState ? kFlagClipState : 0u);
+                     (p.iterationCheck ? kFlagIterCheck : 0u) | (info.clipState ? kFlagClipState : 0u) |
+                     (banded ? kFlagBanded : 0u);
         const float minWb = std::min({wb[0], wb[1], wb[2]});
         for (int c = 0; c < 3; ++c) push.toRt[c] = 65535.0f * wb[c] / minWb;
         push.toRt[3] = 0.0f;
@@ -605,6 +652,23 @@ struct CaptureSharpening::Impl {
             for (std::uint32_t t = st.tile0; t < st.tile1; t += bandRows) {
                 if (chunked) boundary();
                 deconvPhase(sp, 0, t, bandRows, t / bandRows);
+                if (banded) {
+                    // One of the two runs: the GPU-chosen sigma gates both (cs_select / cs_rl).
+                    const BandWindow w = bandWindow(st, t);
+                    Push rp = sp;
+                    rp.gridH = w.winBegin;
+                    rp.gridW = w.winEnd - w.winBegin;
+                    rp.tileSize = w.outBegin;
+                    rp.tileSkip = w.outEnd;
+                    rp.pad[1] = rlPlaneRows;
+                    const std::uint32_t gx = ((W + 3) / 4 + 15) / 16, gy = (rp.gridW + 15) / 16;
+                    for (std::uint32_t it = 0; it < p.iterations; ++it) {
+                        rp.pad[0] = it == 0 ? 1u : 0u;
+                        dispatch(cmd, bandedRl, rp, 0, gx, gy);
+                        dispatch(cmd, bandedRl, rp, 1, gx, gy);
+                    }
+                    dispatch(cmd, bandedRl, rp, 2, gx, gy);
+                }
             }
             deconvPhase(sp, 1, st.tile0, st.tile1 - st.tile0, fullEntry);
             if (k + 1 == strips.size()) {

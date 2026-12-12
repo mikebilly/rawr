@@ -95,8 +95,9 @@ DngInfo probeDng(const std::string& path) {
     info.make = make ? make : "";
     info.model = model ? model : "";
     info.rawr = isRawrProvenance(image->raw);
-    // Rawr 17U fork: float DNGs (LOFIC) open in the Renderer but are not converted.
-    info.convertible = image->sample_format != TINYDNG_SAMPLEFORMAT_IEEEFP && image->samples_per_pixel == 1 && image->cfa.pattern_dim[0] == 2 &&
+    // Rawr 17U fork: LOFIC DNGs (float, or 16-bit integer from 02/12) open in the Renderer but are not converted.
+    const bool lofic = image->raw.unique_camera_model && std::strstr(image->raw.unique_camera_model, "/ LOFIC ");
+    info.convertible = image->sample_format != TINYDNG_SAMPLEFORMAT_IEEEFP && !lofic && image->samples_per_pixel == 1 && image->cfa.pattern_dim[0] == 2 &&
                        image->cfa.pattern_dim[1] == 2 && image->bits_per_sample >= 8 &&
                        image->bits_per_sample <= 16 && (image->compression == 1 || image->compression == 7) &&
                        image->width >= 16 && image->height >= 16;
@@ -131,6 +132,8 @@ std::vector<uint8_t> thumbnailDng(const std::string& path, uint32_t maxSide, uin
             if (color[y * 2 + x] > 2) return empty;
         }
     const bool floatSamples = image->sample_format == TINYDNG_SAMPLEFORMAT_IEEEFP && image->bits_per_sample == 16;
+    // Rawr 17U fork: a LOFIC merge (float or 16-bit integer) sits stops under a normal exposure: the same gain range.
+    const bool loficMerge = raw.unique_camera_model && std::strstr(raw.unique_camera_model, "/ LOFIC ");
     double white = raw.white_level_present ? raw.white_level[0]
                    : floatSamples         ? 1.0
                                           : double((1u << image->bits_per_sample) - 1);
@@ -202,7 +205,7 @@ std::vector<uint8_t> thumbnailDng(const std::string& path, uint32_t maxSide, uin
             luma += (0.2126 * sum[i * 3] + 0.7152 * sum[i * 3 + 1] + 0.0722 * sum[i * 3 + 2]) / count[i];
             ++sampled;
         }
-    const double gain = sampled && luma > 0 ? std::clamp(0.18 / (luma / sampled), 0.5, floatSamples ? 512.0 : 8.0) : 1.0;
+    const double gain = sampled && luma > 0 ? std::clamp(0.18 / (luma / sampled), 0.5, floatSamples || loficMerge ? 512.0 : 8.0) : 1.0;
     std::vector<uint8_t> out(size_t(ow) * oh * 3);
     for (size_t i = 0; i < size_t(ow) * oh; ++i) {
         const double* cam = &sum[i * 3];

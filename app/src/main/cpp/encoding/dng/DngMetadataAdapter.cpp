@@ -461,7 +461,8 @@ std::optional<TinyDngWriteParams> makeTinyDngWriteParams(const rawrcam::imaging:
     // Lens profile distortion as WarpRectilinear (OpcodeList3), under the
     // same rule: written exactly when the app's render undistorts. A frame the
     // calibration doesn't fit keeps its DNG, uncorrected (provenance says so).
-    if (const auto& lens = frame.metadata.cameraContext->profileDistortion;
+    // Rawr 17U fork: the camera's own distortion too when the profile has none (metadata::dngLensDistortion).
+    if (const auto lens = rawrcam::metadata::dngLensDistortion(*frame.metadata.cameraContext);
         lens && captureContext.appDistortionCorrection)
         (void)appendLensDistortionWarp(p, *lens, gm->activeRight - gm->activeLeft, gm->activeBottom - gm->activeTop,
                                        nullptr);

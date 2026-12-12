@@ -1,4 +1,5 @@
 #pragma once
+#include <functional>
 #include <vulkan/vulkan.h>
 
 #include <cstddef>
@@ -35,6 +36,11 @@ class RawImageRing final : public std::enable_shared_from_this<RawImageRing> {
     RawImageRing& operator=(const RawImageRing&) = delete;
     std::optional<RawImageRef> recordPush(VkCommandBuffer command, RawFrameId frameId, std::uint64_t timestampNs,
                                           VkImage source, VkImageLayout sourceLayout);
+    // Same, filling the ring image straight from a RAW16 buffer (rows rowLengthPixels apart) with no intermediate
+    // image. The caller makes the buffer's contents visible to the transfer stage first.
+    std::optional<RawImageRef> recordPushFromBuffer(VkCommandBuffer command, RawFrameId frameId,
+                                                    std::uint64_t timestampNs, VkBuffer source,
+                                                    std::uint32_t rowLengthPixels);
     void discardUnsubmitted(RawFrameId frameId) noexcept;
     void markReady(RawFrameId frameId) noexcept;
     std::size_t frameCount() const;
@@ -63,6 +69,8 @@ class RawImageRing final : public std::enable_shared_from_this<RawImageRing> {
     void clear() noexcept;
 
    private:
+    std::optional<RawImageRef> recordPushWith(VkCommandBuffer command, RawFrameId frameId, std::uint64_t timestampNs,
+                                              const std::function<void(VkImage)>& recordCopy);
     struct Entry {
         RawImageRef ref{};
         VkImage image = VK_NULL_HANDLE;

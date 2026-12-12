@@ -1,7 +1,13 @@
 package com.rawr.camera.model
 
-/** [group]: lenses on the same physical optics share it (blank: ungrouped). */
-data class LensCapability(val id: String, val displayName: String, val group: String = "") {
+/** Rawr 17U fork: [group]: lenses on the same physical optics share it (blank: ungrouped). */
+data class LensCapability(
+    val id: String,
+    val displayName: String,
+    val cameraId: String = "",
+    val physicalCameraId: String = "",
+    val group: String = ""
+) {
     init {
         require(id.isNotBlank()) { "Lens id must not be blank" }
         require(displayName.isNotBlank()) { "Lens display name must not be blank" }
@@ -79,6 +85,8 @@ data class CameraCapabilities(
     val manualWhiteBalanceSupported: Boolean = false,
     /** The lens saves DNG only (200 MP): the output format is shown and captured as DNG. */
     val dngOnly: Boolean = false,
+    /** Rawr 17U fork: the lens streams a 16:9 RAW (Front DAG), so its Full photo is framed like a 16:9 one. */
+    val wideRaw: Boolean = false,
     /**
      * Rawr 17U fork: the highest video frame rate the lens's sensor mode runs (the 17 Ultra tele's DCG / ISZ: 30);
      * 0 = no limit. The fps button shows and cycles only the rates up to it; the chosen rate comes back on other lenses.
@@ -87,7 +95,8 @@ data class CameraCapabilities(
     /** The lens's camera session never delivered a frame and recovery gave up. */
     val lensUnavailable: Boolean = false,
     /** Why the last lens profile was refused (the previous one stays in force); empty when none. */
-    val profileError: String = ""
+    val profileError: String = "",
+    val cameraProfileId: String = ""
 ) {
     init {
         require(lenses.isNotEmpty()) { "A usable camera capability snapshot must contain at least one lens" }

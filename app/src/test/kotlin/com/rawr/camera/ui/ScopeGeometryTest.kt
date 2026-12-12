@@ -2,6 +2,7 @@ package com.rawr.camera.ui
 
 import androidx.compose.ui.unit.dp
 import kotlin.test.*
+import com.rawr.camera.ui.viewfinder.calculateScopeGeometry
 
 class ScopeGeometryTest {
     @Test fun compactPortraitScopesUseSymmetricMarginsWithoutOverlap() {

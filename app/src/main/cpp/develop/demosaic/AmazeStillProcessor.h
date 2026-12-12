@@ -48,6 +48,9 @@ class AmazeStillProcessor final {
 
     [[nodiscard]] bool configured() const noexcept { return runtime_.configured() && width_ != 0 && height_ != 0; }
     [[nodiscard]] bool busy() const noexcept;
+    // Builds the AMaZE pipelines (and, with includeWorkspace, the frame-sized workspace) ahead of start(), e.g. on
+    // another thread while the multiframe merge runs. Not concurrent with start(): the caller joins it first.
+    void prewarm(bool includeWorkspace);
     [[nodiscard]] VkImage outputImage() const noexcept { return runtime_.outputImage(); }
     [[nodiscard]] VkImageView outputView() const noexcept { return runtime_.outputView(); }
     [[nodiscard]] VkImage clipStateImage() const noexcept { return runtime_.clipStateImage(); }
@@ -74,6 +77,7 @@ class AmazeStillProcessor final {
    private:
     void joinWorker() noexcept;
     void ensureRuntimeResources();
+    void buildPipeline();
     void emit(const std::string& line) const;
 
     rawrcam::develop::demosaic::SingleFlightWorker<StillCompletion> worker_;

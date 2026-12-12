@@ -19,8 +19,8 @@ class TeleOpticalZoomTest {
 
     @Test
     fun onlyLensesWithTheZoomKey() {
-        val tele = LensCapability("4.3x Normal", "4.3x Normal", "f1:9.70:7.00x5.00:z4.30")
-        val short = LensCapability("3.2x Normal", "3.2x Normal", "f1:9.70:7.00x5.00")
+        val tele = LensCapability("4.3x Normal", "4.3x Normal", group = "f1:9.70:7.00x5.00:z4.30")
+        val short = LensCapability("3.2x Normal", "3.2x Normal", group = "f1:9.70:7.00x5.00")
         assertEquals(4.3, TeleOpticalZoom.lensCode(tele)!!, 1e-9)
         assertTrue(TeleOpticalZoom.supports(tele))
         assertNull(TeleOpticalZoom.lensCode(short))
@@ -32,11 +32,11 @@ class TeleOpticalZoomTest {
 class TeleOpticalZoomTwinTest {
     private val g = "f1:9.70:7.00x5.00"
     private val lenses = listOf(
-        LensCapability("1x Normal", "1x Normal", "f1:6.30:9.80x7.30"),
-        LensCapability("3.2x Normal", "3.2x Normal", g),
-        LensCapability("3.2x DCG", "3.2x DCG", g),
-        LensCapability("4.3x Normal", "4.3x Normal", "$g:z4.30"),
-        LensCapability("4.3x DCG", "4.3x DCG", "$g:z4.30")
+        LensCapability("1x Normal", "1x Normal", group = "f1:6.30:9.80x7.30"),
+        LensCapability("3.2x Normal", "3.2x Normal", group = g),
+        LensCapability("3.2x DCG", "3.2x DCG", group = g),
+        LensCapability("4.3x Normal", "4.3x Normal", group = "$g:z4.30"),
+        LensCapability("4.3x DCG", "4.3x DCG", group = "$g:z4.30")
     )
 
     @Test
@@ -57,9 +57,9 @@ class TeleOpticalZoomTwinTest {
         assertNull(TeleOpticalZoom.legacyFixedLens("1x Normal", userList))
         assertNull(TeleOpticalZoom.legacyFixedLens("4.3x DCG", userList))
         val profile = listOf(
-            LensCapability("1x Normal", "1x Normal", "f1:6.30:9.80x7.30"),
-            LensCapability("Tele Normal", "Tele Normal", "$g:z4.30"),
-            LensCapability("Tele DCG", "Tele DCG", "$g:z4.30")
+            LensCapability("1x Normal", "1x Normal", group = "f1:6.30:9.80x7.30"),
+            LensCapability("Tele Normal", "Tele Normal", group = "$g:z4.30"),
+            LensCapability("Tele DCG", "Tele DCG", group = "$g:z4.30")
         )
         assertEquals("Tele DCG", TeleOpticalZoom.legacyFixedLens("3.2x DCG", profile))
         assertEquals("Tele DCG", TeleOpticalZoom.legacyFixedLens("4.3x DCG", profile))

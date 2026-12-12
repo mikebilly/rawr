@@ -40,22 +40,28 @@ object LoficModule {
      */
     suspend fun watch(context: Context) {
         var warned = false
-        while (true) {
-            delay(1000)
-            if (!LoficNative.active()) {
-                warned = false
-                continue
+        try {
+            watchLoop@ while (true) {
+                delay(1000)
+                val active = LoficNative.active()
+                LoficMotion.setActive(context, active)  // LOFIC exposure, phase 3: the gyroscope while the lens is on
+                if (!active) {
+                    warned = false
+                    continue@watchLoop
+                }
+                val rows = LoficNative.viewfinderRows()
+                if (!warned && rows in 16 until LoficSetup.RAW_HEIGHT) {
+                    warned = true
+                    Toast.makeText(
+                        context,
+                        "1x LOFIC: the X17U LOFIC RAW module is not active ($rows rows, 16:9 readout). LOFIC photos need " +
+                            "the root module (Settings > Photo > Capture > LOFIC RAW app)",
+                        Toast.LENGTH_LONG
+                    ).show()
+                }
             }
-            val rows = LoficNative.viewfinderRows()
-            if (!warned && rows in 16 until LoficSetup.RAW_HEIGHT) {
-                warned = true
-                Toast.makeText(
-                    context,
-                    "1x LOFIC: the X17U LOFIC RAW module is not active ($rows rows, 16:9 readout). LOFIC photos need " +
-                        "the root module (Settings > Photo > Capture > LOFIC RAW app)",
-                    Toast.LENGTH_LONG
-                ).show()
-            }
+        } finally {
+            LoficMotion.setActive(context, false)
         }
     }
 }

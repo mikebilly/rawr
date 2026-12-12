@@ -27,7 +27,7 @@ import com.rawr.camera.model.effectiveVideoFps
 import com.rawr.camera.settings.SettingsActivity
 import com.rawr.camera.ui.CaptureRoute
 import com.rawr.camera.ui.CaptureTheme
-import com.rawr.camera.ui.VideoControlState
+import com.rawr.camera.ui.controls.VideoControlState
 import com.rawr.camera.video.AvSyncProbe
 import com.rawr.camera.video.P010WriterProbe
 import com.rawr.camera.video.VideoCapabilityProbe
@@ -138,8 +138,11 @@ class MainActivity : ComponentActivity() {
         super.onCreate(savedInstanceState)
         com.rawr.camera.i18n.I18n.init(this) // Rawr 17U fork: UI language
         com.rawr.camera.integration.GripSettings.load(this)  // Rawr 17U fork: Photography Kit settings
+        com.rawr.camera.integration.LeitzRing.load(this)  // Rawr 17U fork: the Leitzphone's ring
         com.rawr.camera.video.VideoCodecSettings.load(this)  // Rawr 17U fork: HEVC or APV
         com.rawr.camera.lofic.LoficLensSwitch.load(this)  // Rawr 17U fork: the "1x LOFIC" lens is opt-in
+        com.rawr.camera.lofic.LoficDngFormat.load(this)
+        com.rawr.camera.ui.DockLayout.load(this)
         // Rawr 17U fork: the "1x LOFIC" lens says when the X17U LOFIC RAW module is not active.
         lifecycleScope.launch {
             repeatOnLifecycle(androidx.lifecycle.Lifecycle.State.RESUMED) {
@@ -353,12 +356,35 @@ class MainActivity : ComponentActivity() {
                         busy = recording.busy,
                         status = recording.status,
                         timing = recording.timing,
-                        audio = videoAudioInput
+                        audio = videoAudioInput,
+                        dataMbps = recordingDataMbps(selectedVideo.first, selectedVideo.second)
                     ),
                     onToggleVideoRecording = ::toggleVideoRecording,
                     auxSensors = captureViewModel.auxSensors.reading
                 )
             }
+        }
+    }
+
+    /**
+     * Rawr 17U fork: the data rate a recording will write (video + sound), for the panel's "time left" (Open Gate).
+     * HEVC: the bitrate set for the resolution; APV: its bits per pixel at a nominal frame size (approximate);
+     * RAW: 0 (not shown).
+     */
+    private fun recordingDataMbps(mode: com.rawr.camera.video.VideoResolutionMode, fps: Int): Float {
+        val cfg = captureViewModel.videoEncoderConfig()
+        val audio = cfg.audioBitrateKbps / 1000f
+        return when {
+            com.rawr.camera.video.VideoCodecSettings.codec == com.rawr.camera.video.VideoCodecSettings.Codec.Raw -> 0f
+            com.rawr.camera.video.VideoCodecSettings.apv() -> {
+                val (w, h) = when (mode) {
+                    com.rawr.camera.video.VideoResolutionMode.HD1080 -> 1920 to 1080
+                    com.rawr.camera.video.VideoResolutionMode.UHD4K -> 3840 to 2160
+                    com.rawr.camera.video.VideoResolutionMode.OPEN_GATE -> 4096 to 3072
+                }
+                com.rawr.camera.video.VideoCodecSettings.apvMbps(w, h, fps) + audio
+            }
+            else -> cfg.bitrateMbps(mode) + audio
         }
     }
 
@@ -377,7 +403,9 @@ class MainActivity : ComponentActivity() {
             val renderer = com.rawr.camera.renderer.RendererStore.get(this@MainActivity)
             renderer.awaitReady()
             if (!started || generation != startGeneration) return@launch
-            if (renderer.busy.value || renderer.hasInterruptedExport()) {
+            // Rawr 17U fork (Paulo): JPEGs from the background queue (multi-lens camera, LOFIC) keep rendering behind
+            // the camera instead of taking the screen to the Renderer.
+            if ((renderer.busy.value && !com.rawr.camera.lofic.LoficJpegQueue.working) || renderer.hasInterruptedExport()) {
                 startActivity(Intent(this@MainActivity, com.rawr.camera.renderer.RendererActivity::class.java))
                 return@launch
             }
@@ -460,8 +488,16 @@ class MainActivity : ComponentActivity() {
     private fun openGalleryImage(uri: Uri) {
         val intent =
             Intent(Intent.ACTION_VIEW).apply {
-                setDataAndType(uri, "image/jpeg")
+                // Rawr 17U fork: the newest capture can be a video (GalleryMediaStore.findLatestRawrMedia).
+                val type = runCatching { contentResolver.getType(uri) }.getOrNull()
+                setDataAndType(uri, if (type?.startsWith("video/") == true) type else "image/jpeg")
                 addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                // Rawr 17U fork: the viewer in a task of its own. A gallery that opens inside the caller's task (Oppo's,
+                // iG0Lka_ru on Telegram, Dec 8) stayed on top of Rawr's: reopening Rawr from the launcher showed the
+                // gallery instead of the viewfinder. A document task, not NEW_TASK: NEW_TASK would put the viewer on
+                // top of the gallery app's own task when that is open (Google Photos), and Back would land in the
+                // gallery's library instead of Rawr. Xiaomi's gallery already takes a task of its own.
+                addFlags(Intent.FLAG_ACTIVITY_NEW_DOCUMENT)
             }
         try {
             startActivity(intent)
@@ -474,6 +510,102 @@ class MainActivity : ComponentActivity() {
         super.onResume()
         captureViewModel.foreground.resume(this)
         captureViewModel.setUiPresentationActive(true)
+        // Rawr 17U fork: full screen (Settings > Display & Control): no status bar on the capture screen; a swipe
+        // from the top shows it for a moment.
+        androidx.core.view.WindowCompat.getInsetsController(window, window.decorView).let { bars ->
+            bars.systemBarsBehavior = androidx.core.view.WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
+            val status = androidx.core.view.WindowInsetsCompat.Type.statusBars()
+            if (com.rawr.camera.ui.DockLayout.fullscreen) bars.hide(status) else bars.show(status)
+        }
+        ringStart()
+    }
+
+    // Rawr 17U fork: the Leitzphone's ring (integration/LeitzRing.kt), read while the viewfinder is in front. Its
+    // counts become what Settings > Viewfinder & controls > Focus ring chooses: the stock-camera zoom (Normal: about a
+    // turn from 0.6x to 4.3x), manual focus (Normal: a turn across the whole range), EV / shutter / ISO (Normal: 12
+    // steps a turn) or the tele's optics (Normal: half a turn from 75 to 100 mm).
+    private var ringListener: android.hardware.SensorEventListener? = null
+    private var ringCounts = 0f
+    private var ringFocus = Float.NaN
+    private var ringFocusAt = 0L
+
+    private fun ringStart() {
+        ringStop()
+        val use = com.rawr.camera.integration.LeitzRing.use
+        if (use == com.rawr.camera.integration.LeitzRing.Use.Off) return
+        ringCounts = 0f
+        ringListener = com.rawr.camera.integration.LeitzRing.listen(this) { d -> if (started) ringTurn(d) }
+    }
+
+    private fun ringStop() {
+        com.rawr.camera.integration.LeitzRing.stop(this, ringListener)
+        ringListener = null
+    }
+
+    private var ringLogAt = 0L
+    private var scrollLogAt = 0L
+
+    // Diagnostics: what else the ring sends (REL_WHEEL from its focus_ring_bridge input arrives as a scroll).
+    override fun dispatchGenericMotionEvent(event: android.view.MotionEvent): Boolean {
+        if (event.actionMasked == android.view.MotionEvent.ACTION_SCROLL) {
+            val now = android.os.SystemClock.uptimeMillis()
+            if (now - scrollLogAt > 250) {
+                scrollLogAt = now
+                android.util.Log.i("RawrGrip", "SCROLL device=\"${event.device?.name.orEmpty()}\" v=${event.getAxisValue(android.view.MotionEvent.AXIS_VSCROLL)} h=${event.getAxisValue(android.view.MotionEvent.AXIS_HSCROLL)}")
+            }
+        }
+        return super.dispatchGenericMotionEvent(event)
+    }
+
+    private fun ringTurn(delta: Float) {
+        val scale = com.rawr.camera.integration.LeitzRing.speed.scale
+        val now = android.os.SystemClock.uptimeMillis()
+        if (now - ringLogAt > 250) {
+            ringLogAt = now
+            android.util.Log.i("RawrGrip", "RING use=${com.rawr.camera.integration.LeitzRing.use} delta=$delta " +
+                "reverse=${com.rawr.camera.integration.LeitzRing.reverse}")
+        }
+        // Counts per step at Normal; Fine doubles them, Fast halves them.
+        fun steps(perStep: Float): Int {
+            ringCounts += delta
+            val n = (ringCounts / (perStep * scale)).toInt()
+            ringCounts -= n * perStep * scale
+            return n
+        }
+        when (com.rawr.camera.integration.LeitzRing.use) {
+            com.rawr.camera.integration.LeitzRing.Use.Zoom ->
+                if (stockZoomDigital()) {
+                    gripStockZoom(Math.pow(STOCK_ZOOM_STEP, delta / (30.0 * scale)))
+                } else {
+                    // No digital zoom (RAW video, recording without Zoom while recording): the tele's optics move a
+                    // millimetre at a time, elsewhere a quarter turn changes lens.
+                    val state = captureViewModel.controller.state.value
+                    val lens = state.capabilities.lenses.firstOrNull { it.id == state.selectedLensId }
+                    val tele = lens != null && com.rawr.camera.model.TeleOpticalZoom.supports(lens)
+                    val n = steps(if (tele) 60f else 750f)
+                    if (n != 0) repeat(kotlin.math.abs(n)) { gripLensesAndZoom(if (n > 0) 1 else -1, repeat = false) }
+                }
+            com.rawr.camera.integration.LeitzRing.Use.TeleZoom -> steps(60f).let { if (it != 0) gripZoom(it) }
+            com.rawr.camera.integration.LeitzRing.Use.Ev -> steps(250f).let { if (it != 0) gripEvSteps(it) }
+            com.rawr.camera.integration.LeitzRing.Use.Shutter ->
+                steps(250f).let { if (it != 0) gripExposureSteps(com.rawr.camera.model.ExposureParameter.Shutter, it) }
+            com.rawr.camera.integration.LeitzRing.Use.Iso ->
+                steps(250f).let { if (it != 0) gripExposureSteps(com.rawr.camera.model.ExposureParameter.Iso, it) }
+            com.rawr.camera.integration.LeitzRing.Use.Focus -> {
+                val state = captureViewModel.controller.state.value
+                val capability = state.capabilities.manualFocus
+                if (!capability.supported) return
+                val now = android.os.SystemClock.uptimeMillis()
+                // From the last value the ring asked for while it turns (the state lags), else the focus shown.
+                val from = if (now - ringFocusAt < 1000 && !ringFocus.isNaN()) ringFocus else state.focus.mfNormalized
+                val to = (from + delta / (com.rawr.camera.integration.LeitzRing.COUNTS_PER_TURN * scale))
+                    .coerceIn(capability.minNormalized, capability.maxNormalized)
+                ringFocus = to
+                ringFocusAt = now
+                if (to != from) captureViewModel.controller.dispatch(com.rawr.camera.architecture.SetManualFocus(to))
+            }
+            com.rawr.camera.integration.LeitzRing.Use.Off -> Unit
+        }
     }
 
     override fun onUserLeaveHint() {
@@ -482,6 +614,7 @@ class MainActivity : ComponentActivity() {
     }
 
     override fun onPause() {
+        ringStop()
         captureViewModel.setUiPresentationActive(false)
         captureViewModel.foreground.pause(this)
         super.onPause()
@@ -518,7 +651,27 @@ class MainActivity : ComponentActivity() {
                 return true
             }
             KeyEvent.KEYCODE_ZOOM_IN, KeyEvent.KEYCODE_ZOOM_OUT -> {
-                if (started) gripZoom(if (keyCode == KeyEvent.KEYCODE_ZOOM_IN) 1 else -1)
+                val direction = if (keyCode == KeyEvent.KEYCODE_ZOOM_IN) 1 else -1
+                val device = event.device?.name.orEmpty()
+                if (event.repeatCount == 0) {
+                    android.util.Log.i("RawrGrip", "ZOOM_KEY ${KeyEvent.keyCodeToString(keyCode)} device=\"$device\" source=0x${Integer.toHexString(event.source)}")
+                }
+                // Rawr 17U fork: the Leitzphone's ring also reaches the foreground camera as zoom keys (its
+                // focus_ring_bridge input); Rawr reads the ring itself (LeitzRing), so those keys are dropped and the
+                // ring does what Settings chooses, in the direction chosen there.
+                if (device.contains("ring", ignoreCase = true) || device.contains("optical", ignoreCase = true)) return true
+                if (started) {
+                    if (com.rawr.camera.integration.GripSettings.lever == com.rawr.camera.integration.GripSettings.Lever.Zoom &&
+                        stockZoomDigital()) {
+                        gripStockZoom(if (direction > 0) STOCK_ZOOM_STEP else 1.0 / STOCK_ZOOM_STEP)
+                    } else if (com.rawr.camera.integration.GripSettings.lever == com.rawr.camera.integration.GripSettings.Lever.Zoom ||
+                        com.rawr.camera.integration.GripSettings.lever == com.rawr.camera.integration.GripSettings.Lever.LensesAndZoom) {
+                        // Key events repeat on their own while the lever is held: a lens step only on the first.
+                        if (event.repeatCount == 0) gripLensesAndZoom(direction, repeat = false) else gripZoom(direction)
+                    } else {
+                        gripZoom(direction)
+                    }
+                }
                 return true
             }
         }
@@ -557,9 +710,117 @@ class MainActivity : ComponentActivity() {
     private val gripLeverRepeat = object : Runnable {
         override fun run() {
             if (gripLeverDirection == 0 || !started) return
-            gripZoom(gripLeverDirection)
+            if (com.rawr.camera.integration.GripSettings.lever == com.rawr.camera.integration.GripSettings.Lever.Zoom &&
+                stockZoomDigital()) {
+                gripStockZoom(if (gripLeverDirection > 0) STOCK_ZOOM_STEP else 1.0 / STOCK_ZOOM_STEP)
+            } else {
+                gripZoom(gripLeverDirection)
+            }
             gripHandler.postDelayed(this, 60)
         }
+    }
+
+    // Rawr 17U fork: zoom like the stock camera (GripSettings.Lever.Zoom, Dial.Zoom). One zoom against the 23 mm main
+    // camera runs across every optic: the ultra-wide from 0.6x with digital zoom up to 1x, the main camera from 1x up
+    // to the tele, the tele's optics from 75 to 100 mm (3.2x to 4.3x), then digital zoom on the tele up to 16x of it.
+    // At each optic's own zoom the lens changes (the variant each optic was last left on, as on the lens bar), so the
+    // picture jumps a little there, as the session changes. Without digital zoom (Settings > Capture > Pinch to zoom
+    // off, or RAW video) only the lens changes and the tele's optics move. While recording the lens stays.
+    private var stockZoom = 0.0
+    private var stockZoomAt = 0L
+    private var stockZoomSwitchTo: String? = null
+    private var stockZoomSwitchAt = 0L
+
+    private class ZoomOptic(val base: Double, val lens: com.rawr.camera.model.LensCapability, val movable: Boolean) {
+        val top: Double get() = if (movable) {
+            base * com.rawr.camera.model.TeleOpticalZoom.MAX_MM / com.rawr.camera.model.TeleOpticalZoom.MIN_MM
+        } else base
+    }
+
+    /** The optics in zoom order, each as the lens it is on now (the one in use, or the variant it was left on). */
+    private fun stockZoomOptics(state: com.rawr.camera.model.CaptureUiState): List<ZoomOptic> {
+        val lenses = com.rawr.camera.model.TeleOpticalZoom.visibleLenses(state.capabilities.lenses)
+            .filterNot { it.id.startsWith("Front", ignoreCase = true) || it.group.equals("front", ignoreCase = true) }
+        val prefs = getSharedPreferences("rawr_lens_groups", MODE_PRIVATE)
+        return lenses.groupBy { it.group.ifBlank { "lens:" + it.id } }.mapNotNull { (key, members) ->
+            val lens = members.firstOrNull { it.id == state.selectedLensId }
+                ?: members.firstOrNull { it.id == prefs.getString(key, null) } ?: members.first()
+            val movable = com.rawr.camera.model.TeleOpticalZoom.supports(lens)
+            // "0.6 Normal", "1x LOFIC", "3.2x 50MP": the zoom is the name's first word. A lens that moves the tele's
+            // optics starts at 75 mm.
+            val base = if (movable) com.rawr.camera.model.TeleOpticalZoom.MIN_MM / 23.4
+            else (lens.id.substringBefore(' ').removeSuffix("x").toDoubleOrNull()
+                ?: lens.displayName.trim().substringBefore(' ').removeSuffix("x").toDoubleOrNull())
+            base?.takeIf { it > 0.0 }?.let { ZoomOptic(it, lens, movable) }
+        }.sortedBy { it.base }
+    }
+
+    /**
+     * Digital zoom can follow the lever: photo, or video before recording on HEVC / APV, with Pinch to zoom on. Without
+     * it (RAW video, Pinch to zoom off) the lever works as "Lenses + tele zoom": a press changes lens at once instead of
+     * zooming unseen up to the next lens.
+     */
+    private fun stockZoomDigital(): Boolean {
+        val state = captureViewModel.controller.state.value
+        val rawVideo = state.captureMode == CaptureMode.Video &&
+            com.rawr.camera.video.VideoCodecSettings.codec == com.rawr.camera.video.VideoCodecSettings.Codec.Raw
+        val recording = captureViewModel.recording.state.value.recording
+        // While recording only a recording built to follow the zoom (Zoom while recording) takes it.
+        return com.rawr.camera.settings.model.DigitalZoomSettings.enabled.value && !rawVideo &&
+            (!recording || com.rawr.camera.integration.GripSettings.liveVideoZoom ||
+                com.rawr.camera.settings.model.DigitalZoomSettings.whileRecording.value)
+    }
+
+    private fun gripStockZoom(factor: Double) {
+        val state = captureViewModel.controller.state.value
+        val optics = stockZoomOptics(state)
+        if (optics.isEmpty()) return
+        val now = android.os.SystemClock.uptimeMillis()
+        val recording = captureViewModel.recording.state.value.recording
+        val rawVideo = state.captureMode == CaptureMode.Video &&
+            com.rawr.camera.video.VideoCodecSettings.codec == com.rawr.camera.video.VideoCodecSettings.Codec.Raw
+        val digital = !rawVideo && stockZoomDigital()
+        val switching = stockZoomSwitchTo != null && now - stockZoomSwitchAt < 1500
+        val current = optics.firstOrNull { it.lens.id == (if (switching) stockZoomSwitchTo else state.selectedLensId) }
+            ?: return  // the lens in use is not on the bar (front camera): nothing to zoom from
+        // Where the zoom is: the last value asked for while the lever is in use (the state lags a lens change), else
+        // what the lens in use shows.
+        val from = if (now - stockZoomAt < 1500 && stockZoom > 0.0) stockZoom else {
+            val optical = if (current.movable) current.base * state.teleZoomMm / com.rawr.camera.model.TeleOpticalZoom.MIN_MM
+            else current.base
+            optical * (if (digital) com.rawr.camera.settings.model.DigitalZoomSettings.zoomOf(current.lens.id) else 1f)
+        }
+        val low = if (recording) current.base else optics.first().base
+        val high = (if (recording) current.top else optics.last().top) *
+            (if (digital) com.rawr.camera.settings.model.DigitalZoomSettings.MAX.toDouble() else 1.0)
+        val zoom = (from * factor).coerceIn(low, high)
+        stockZoom = zoom
+        stockZoomAt = now
+        val target = if (recording) current else optics.lastOrNull { it.base <= zoom * 1.0001 } ?: optics.first()
+        var rest = zoom / target.base
+        if (target.movable) {
+            val mm = Math.round(com.rawr.camera.model.TeleOpticalZoom.MIN_MM * rest).toInt()
+                .coerceIn(com.rawr.camera.model.TeleOpticalZoom.MIN_MM, com.rawr.camera.model.TeleOpticalZoom.MAX_MM)
+            if (mm != state.teleZoomMm) captureViewModel.controller.dispatch(com.rawr.camera.architecture.SetTeleZoomMm(mm))
+            rest /= mm.toDouble() / com.rawr.camera.model.TeleOpticalZoom.MIN_MM
+            if (mm < com.rawr.camera.model.TeleOpticalZoom.MAX_MM) rest = 1.0  // the optics cover it, to the millimetre
+        }
+        if (target.lens.id != current.lens.id) {
+            // The optic left behind goes back to 1x, as the stock camera does.
+            if (digital) com.rawr.camera.settings.model.DigitalZoomSettings.set(current.lens.id, 1f)
+            stockZoomSwitchTo = target.lens.id
+            stockZoomSwitchAt = now
+            captureViewModel.controller.dispatch(com.rawr.camera.architecture.SelectLens(target.lens.id))
+        } else if (!switching) {
+            stockZoomSwitchTo = null
+        }
+        if (digital) com.rawr.camera.settings.model.DigitalZoomSettings.set(target.lens.id, rest.toFloat())
+        android.util.Log.i(
+            "RawrGrip", "STOCK_ZOOM zoom=%.2f lens=%s digital=%.2f switch=%b rec=%b mode=%s codec=%s".format(
+                java.util.Locale.ROOT, zoom, target.lens.id, if (digital) rest else 1.0, target.lens.id != current.lens.id, recording,
+                state.captureMode, com.rawr.camera.video.VideoCodecSettings.codec
+            )
+        )
     }
 
     private fun gripLeverStop() {
@@ -576,6 +837,9 @@ class MainActivity : ComponentActivity() {
                     gripExposureSteps(com.rawr.camera.model.ExposureParameter.Shutter, clicks)
                 com.rawr.camera.integration.GripSettings.Dial.Iso ->
                     gripExposureSteps(com.rawr.camera.model.ExposureParameter.Iso, clicks)
+                com.rawr.camera.integration.GripSettings.Dial.Zoom ->
+                    if (stockZoomDigital()) gripStockZoom(Math.pow(STOCK_ZOOM_CLICK, clicks.toDouble()))
+                    else gripLensesAndZoom(if (clicks > 0) 1 else -1, repeat = false)
                 com.rawr.camera.integration.GripSettings.Dial.TeleZoom -> gripZoom(clicks)
                 com.rawr.camera.integration.GripSettings.Dial.Off -> Unit
             }
@@ -614,15 +878,31 @@ class MainActivity : ComponentActivity() {
             if (direction == 0 || !started) return
             val setting = com.rawr.camera.integration.GripSettings.lever
             if (setting == com.rawr.camera.integration.GripSettings.Lever.Off) return
-            val state = captureViewModel.controller.state.value
-            val lens = state.capabilities.lenses.firstOrNull { it.id == state.selectedLensId }
-            val tele = lens != null && com.rawr.camera.model.TeleOpticalZoom.supports(lens)
-            if (!tele || (direction < 0 && state.teleZoomMm <= com.rawr.camera.model.TeleOpticalZoom.MIN_MM)) {
-                if (setting == com.rawr.camera.integration.GripSettings.Lever.LensesAndZoom) gripLensStep(direction)
+            if (setting == com.rawr.camera.integration.GripSettings.Lever.Zoom && stockZoomDigital()) {
+                gripLeverDirection = direction
+                gripStockZoom(if (direction > 0) STOCK_ZOOM_STEP else 1.0 / STOCK_ZOOM_STEP)
+                gripHandler.postDelayed(gripLeverRepeat, 60)
                 return
             }
+            gripLensesAndZoom(direction, repeat = true, lenses = setting != com.rawr.camera.integration.GripSettings.Lever.ZoomOnly)
+        }
+    }
+
+    /**
+     * "Lenses + tele zoom": on the tele the optics move (held: a step, then repeats), elsewhere or pushed wide at 75 mm
+     * the lens bar steps one lens. While recording the lens stays.
+     */
+    private fun gripLensesAndZoom(direction: Int, repeat: Boolean, lenses: Boolean = true) {
+        val state = captureViewModel.controller.state.value
+        val lens = state.capabilities.lenses.firstOrNull { it.id == state.selectedLensId }
+        val tele = lens != null && com.rawr.camera.model.TeleOpticalZoom.supports(lens)
+        if (!tele || (direction < 0 && state.teleZoomMm <= com.rawr.camera.model.TeleOpticalZoom.MIN_MM)) {
+            if (lenses && !captureViewModel.recording.state.value.recording) gripLensStep(direction)
+            return
+        }
+        gripZoom(direction)
+        if (repeat) {
             gripLeverDirection = direction
-            gripZoom(direction)
             gripHandler.postDelayed(gripLeverRepeat, 300)
         }
     }
@@ -717,6 +997,10 @@ class MainActivity : ComponentActivity() {
     private fun triggerShutter() {
         if (captureViewModel.controller.state.value.captureMode == CaptureMode.Video) {
             toggleVideoRecording()
+        } else if (com.rawr.camera.night.NightSettings.modeOn.value) {
+            // NIGHT (from apos-fandango's rawr-xiaomi14u): a shutter key takes the planned shot, or stops a run going
+            // (the frames in are merged).
+            captureViewModel.controller.dispatch(com.rawr.camera.night.NightControl.pressAction())
         } else {
             captureViewModel.controller.dispatch(TriggerCapture)
         }
@@ -735,6 +1019,9 @@ class MainActivity : ComponentActivity() {
 
     private companion object {
         const val EXTRA_CAMERA_ID = "camera_id"
+        // Zoom like the stock camera: 2% per lever repeat (60 ms: 0.6x to 4.3x in about 6 s held), 6% per dial click.
+        const val STOCK_ZOOM_STEP = 1.02
+        const val STOCK_ZOOM_CLICK = 1.06
         const val EXTRA_CAMERA_ROUTE = "camera_route"
         const val EXTRA_DIAGNOSTIC_MODE = "diagnostic_mode"
         const val EXTRA_CPU_RAW_COPY_PROBE_FRAMES = "cpu_raw_copy_probe_frames"

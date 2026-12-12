@@ -98,7 +98,7 @@ internal fun CompactExposureButton(
         showApplied && isVideoShutter -> appliedAngleLabel ?: requestedLabels.current
         showApplied -> applied?.displayLabel ?: requestedLabels.current
         else -> requestedLabels.current
-    }
+    }.let { if (isVideoShutter) com.rawr.camera.model.ExposureFormat.videoShutterLabel(it, state.videoFps) else it }
 
     var rawTrackOffsetPx by remember(parameter) { mutableFloatStateOf(0f) }
     var dragging by remember(parameter) { mutableStateOf(false) }
@@ -130,14 +130,22 @@ internal fun CompactExposureButton(
     }
 
     // Single tap (Settings › Control Style): a horizontal slider bar with this axis's values above the row.
-    val barLabels = capability.candidates.map { it.displayLabel }
+    // Rawr 17U fork: the video shutter's angles read as speeds unless Shutter as an angle is on.
+    val barLabels = capability.candidates.map {
+        if (isVideoShutter) com.rawr.camera.model.ExposureFormat.videoShutterLabel(it.displayLabel, state.videoFps) else it.displayLabel
+    }
+    // Rawr 17U fork: the tap handler can outlive this composition; the bar opens with the labels shown now (the video
+    // shutter's change with Settings > Video > Shutter as an angle), or the SideEffect below would close it at once.
+    val latestBarLabels by rememberUpdatedState(barLabels)
     fun openBar() {
         var lockedForBar = false
         SliderBar.toggle(
             SliderBarSpec(
                 tag = testTag,
                 title = title,
-                labels = barLabels,
+                labels = latestBarLabels,
+                // Rawr 17U fork: the video shutter has few values with wide labels: room for a label on every one.
+                spacingDp = if (isVideoShutter) 40f else 14f,
                 autoLabel = if (isEv) "0.0" else "AUTO",
                 onAuto = if (isEv) {
                     zeroEvId?.let { id ->
@@ -186,7 +194,7 @@ internal fun CompactExposureButton(
             .then(
                 if (isEv && zeroEvId != null && zeroEvIndex != null && !isManualMeter) {
                     Modifier.pointerInput(capability, zeroEvId) {
-                        detectTapGestures(
+                        detectTapsNoDoubleTapWait(
                             onTap = {
                                 if (!dragging && CapturePalette.tapSliderBar) {
                                     haptics.selection()
@@ -212,7 +220,7 @@ internal fun CompactExposureButton(
                     }
                 } else if (!isEv && interactive) {
                     Modifier.pointerInput(parameter, capability.candidates.size) {
-                        detectTapGestures(
+                        detectTapsNoDoubleTapWait(
                             onTap = {
                                 if (!dragging && CapturePalette.tapSliderBar) {
                                     haptics.selection()

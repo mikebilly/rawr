@@ -71,6 +71,20 @@ bool RawVideoGpu::makeBuffer(Buffer& b, VkDeviceSize bytes, bool hostRead, std::
     return true;
 }
 
+bool RawVideoGpu::addInput(std::string& why) {
+    const int n = inputCount();
+    if (size_t(n) >= inputs_.size()) {
+        why = "full";
+        return false;
+    }
+    if (!makeBuffer(inputs_[size_t(n)], VkDeviceSize(width_) * rows_ * 2, false, why)) {
+        destroyBuffer(inputs_[size_t(n)]);
+        return false;
+    }
+    inputCount_.store(n + 1, std::memory_order_release);
+    return true;
+}
+
 void RawVideoGpu::destroyBuffer(Buffer& b) {
     if (b.mapped) vkUnmapMemory(dev_.device, b.memory);
     if (b.buffer) vkDestroyBuffer(dev_.device, b.buffer, nullptr);
@@ -106,7 +120,7 @@ VkPipeline RawVideoGpu::makePipeline(const unsigned char* spv, size_t size, std:
 }
 
 bool RawVideoGpu::init(const vulkan::ComputeDevice& device, uint32_t width, uint32_t rows, uint32_t tileRows,
-                       int contexts, int inputs, std::string& why) {
+                       int contexts, int inputs, std::string& why, int maxInputs) {
     destroy();
     if (!device.device || !device.queue || !device.queueMutex || width < 4 || rows == 0 || tileRows == 0) {
         why = "no device";
@@ -168,12 +182,14 @@ bool RawVideoGpu::init(const vulkan::ComputeDevice& device, uint32_t width, uint
         destroy();
         return false;
     }
-    inputs_.resize(size_t(std::max(0, inputs)));
-    for (Buffer& b : inputs_)
-        if (!makeBuffer(b, VkDeviceSize(width) * rows * 2, false, why)) {
+    inputs_.resize(size_t(std::max({0, inputs, maxInputs})));
+    for (int i = 0; i < inputs; ++i) {
+        if (!makeBuffer(inputs_[size_t(i)], VkDeviceSize(width) * rows * 2, false, why)) {
             destroy();
             return false;
         }
+        inputCount_.store(i + 1, std::memory_order_release);
+    }
     contexts_.resize(size_t(contexts));
     for (Context& c : contexts_) {
         // Frames come in the input buffers when there are some; else each context gets its own copy of the frame.
@@ -265,7 +281,7 @@ std::optional<RawVideoGpu::FrameResult> RawVideoGpu::encode(const uint16_t* samp
 std::optional<RawVideoGpu::FrameResult> RawVideoGpu::encodeInput(int input,
                                                                 const std::vector<std::array<uint32_t, 34>>& tables,
                                                                 std::string& why) {
-    if (!ready_ || tables.size() != tileCount_ || input < 0 || size_t(input) >= inputs_.size()) {
+    if (!ready_ || tables.size() != tileCount_ || input < 0 || input >= inputCount()) {
         why = "not ready";
         return std::nullopt;
     }
@@ -415,6 +431,7 @@ void RawVideoGpu::destroy() {
     contexts_.clear();
     for (Buffer& b : inputs_) destroyBuffer(b);
     inputs_.clear();
+    inputCount_.store(0, std::memory_order_release);
     if (pool_) vkDestroyDescriptorPool(dev_.device, pool_, nullptr);
     for (VkPipeline p : {count_, scan_, emit_})
         if (p) vkDestroyPipeline(dev_.device, p, nullptr);

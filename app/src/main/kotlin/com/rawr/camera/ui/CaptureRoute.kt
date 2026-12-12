@@ -19,6 +19,9 @@ import com.rawr.camera.model.effectiveVideoFps
 import com.rawr.camera.model.monitorProjection
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.map
+import com.rawr.camera.ui.controls.VideoControlState
+import com.rawr.camera.ui.viewfinder.ExposureMonitor
+import com.rawr.camera.ui.viewfinder.FaceBoxes
 
 @Composable
 fun CaptureRoute(
@@ -42,11 +45,22 @@ fun CaptureRoute(
     /** Rear light sensor readings for the light meter; null = not available. */
     auxSensors: kotlinx.coroutines.flow.StateFlow<com.rawr.camera.integration.AuxSensorReading?>? = null
 ) {
-    val controlFlow = androidx.compose.runtime.remember(controller) {
-        controller.state.map { it.controlProjection() }.distinctUntilChanged()
+    // Rawr 17U fork: only Ed's screen (Original, #193) reads the live readouts from LocalLiveReadouts; Classic, Studio
+    // and Minimal still read them from the state, so there the state keeps them.
+    val edUi = DockLayout.edUi
+    val controlFlow = androidx.compose.runtime.remember(controller, edUi) {
+        controller.state.map { if (edUi) it.controlProjection().withoutLiveReadouts() else it.controlProjection() }
+            .distinctUntilChanged()
     }
-    val initialControls = androidx.compose.runtime.remember(controller) { controller.state.value.controlProjection() }
+    val initialControls = androidx.compose.runtime.remember(controller, edUi) {
+        controller.state.value.controlProjection().let { if (edUi) it.withoutLiveReadouts() else it }
+    }
     val state by controlFlow.collectAsStateWithLifecycle(initialControls)
+    // Read only by the controls that show them, so a camera result does not recompose the screen.
+    val liveFlow = androidx.compose.runtime.remember(controller) {
+        controller.state.map { it.liveReadouts() }.distinctUntilChanged()
+    }
+    val live = liveFlow.collectAsStateWithLifecycle(controller.state.value.liveReadouts())
     val monitor: @Composable () -> Unit = androidx.compose.runtime.remember(controller) {
         {
             val monitorFlow = androidx.compose.runtime.remember(controller) {
@@ -54,7 +68,8 @@ fun CaptureRoute(
             }
             val initialMonitor = androidx.compose.runtime.remember(controller) { controller.state.value.monitorProjection() }
             val readouts by monitorFlow.collectAsStateWithLifecycle(initialMonitor)
-            ExposureMonitor(readouts)
+            // Rawr 17U fork: Original (Ed's screen) takes his monitor; Classic, Studio and Minimal this fork's.
+            if (DockLayout.edUi) ExposureMonitor(readouts) else com.rawr.camera.ui.ExposureMonitor(readouts)
         }
     }
     var deviceRotationDegrees by androidx.compose.runtime.remember {
@@ -82,7 +97,7 @@ fun CaptureRoute(
                 }
                 val initialFaces = androidx.compose.runtime.remember(controller) { controller.state.value.faceDetections }
                 val faces by faceFlow.collectAsStateWithLifecycle(initialFaces)
-                FaceBoxes(faces)
+                if (DockLayout.edUi) FaceBoxes(faces) else com.rawr.camera.ui.FaceBoxes(faces)
             },
             onScopePresentation = { scopes ->
                 val types = IntArray(3)
@@ -115,7 +130,10 @@ fun CaptureRoute(
             DeviceLandscapeSide.rotationDegrees = it
         }
     )
-    androidx.compose.runtime.CompositionLocalProvider(LocalAuxSensors provides auxSensors) {
+    androidx.compose.runtime.CompositionLocalProvider(
+        LocalAuxSensors provides auxSensors,
+        LocalLiveReadouts provides live
+    ) {
         CaptureScreen(
             state = state,
             dispatch = controller::dispatch,

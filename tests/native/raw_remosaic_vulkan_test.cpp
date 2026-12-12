@@ -362,8 +362,9 @@ bool runStripped(vktest::Ctx& c, rawr::raw_ingress::RawRemosaicker& remosaicker,
     }
     // A file: CPU numbers are informational. The GPU's float rounding can land a field-corrected sample one
     // code off the CPU's, which Detail may stretch at an edge: allow a stray pixel per 20k, never more than 12 DN.
-    // The thin-feature stage has hard gates (orientation coherence, structure) that flip on a one-code float
-    // difference in flat synthetic areas: up to 1 pixel per 4k, 64 DN (a real 50 MP frame: 95 of 50M pixels).
+    // The thin-feature stage has hard gates (structure, clipping) that flip on a one-code float difference: up to
+    // 1 pixel per 4k, 64 DN (a real 50 MP frame after the gain field and disparity correction: ~540 of 50M pixels
+    // more than 2 DN off beyond what the correction alone leaves).
     // (A few pixels along the synthetic frame's 150 DN step edges can sit 5-9 DN apart: the disparity gate is a hard
     // threshold, so a one-code float difference flips one block. A logic error differs in thousands of pixels.)
     const bool ok = differsFromWhole == 0 && (input || (cpuWorse * (convert ? 4000 : 40000) <= frame.size() / 2 && cpuMax <= (convert ? 64 : 12)));
@@ -506,6 +507,12 @@ int main(int argc, char** argv) {
                 for (unsigned order : {0u, 3u})
                     ok = runStripped(c, *remosaicker, cmd, fence, 1024, 1000, 2, order,
                                      rawrcam::imaging::CfaRemosaicQuality::Detail, 4, nullptr, nullptr, true, true, true) &&
+                         ok;
+                // ... and on Detail alone (quad lenses without the per-position response correction).
+                for (unsigned order : {1u, 2u})
+                    ok = runStripped(c, *remosaicker, cmd, fence, 1024, 1000, 2, order,
+                                     rawrcam::imaging::CfaRemosaicQuality::Detail, 4, nullptr, nullptr, false, false,
+                                     true) &&
                          ok;
                 // Identical geometry and slot, but new source/destination lifetimes.
                 // Driver-recycled handles must not skip descriptor refresh.

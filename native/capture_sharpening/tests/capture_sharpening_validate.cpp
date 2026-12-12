@@ -125,12 +125,23 @@ int main(int argc, char** argv) {
         info.params.contrast = contrast;
         info.params.iterations = iterations;
         info.params.iterationCheck = iterCheck != 0;
+        // CS_RL=0 selects the tiled deconvolution for radii up to 0.84 (Params::banded, on by default).
+        if (const char* banded = std::getenv("CS_RL")) info.params.banded = std::atoi(banded) != 0;
         // CS_BAND_ROWS=n: deconvolution in bands of n tile rows, submitting
         // between them as the app does (results must not change).
         if (const char* band = std::getenv("CS_BAND_ROWS")) info.deconvBandRows = uint32_t(std::atoi(band));
         // CS_STRIP_PIXELS=n: scratch budget, forcing strip mode on smaller images.
         if (const char* strip = std::getenv("CS_STRIP_PIXELS")) info.maxStripPixels = uint64_t(std::atoll(strip));
         uint32_t boundaries = 0;
+        // CS_CLIP_STATE=1: bind an all-unclipped sensor clip state (R16_UINT per 2x2 cell) as the app
+        // does, instead of the per-pixel 0.95 fallback. =2: about 1 cell in 61 has all four channel bits
+        // set (a sparse hash pattern), to exercise the clip mask.
+        vktest::Img clipImg{};
+        if (std::getenv("CS_CLIP_STATE")) {
+            clipImg = vktest::mkImg(c.pd, c.dev, (W + 1) / 2, (H + 1) / 2, VK_FORMAT_R16_UINT,
+                                    VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT);
+            info.clipState = clipImg.v;
+        }
 
         auto submit = [&] {
             vktest::ck(vkEndCommandBuffer(cmd), "end");
@@ -147,6 +158,37 @@ int main(int argc, char** argv) {
             bi.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
             vktest::ck(vkBeginCommandBuffer(cmd, &bi), "begin");
         };
+        if (clipImg.i) {
+            begin();
+            barrier(cmd, clipImg.i, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 0,
+                    VK_ACCESS_TRANSFER_WRITE_BIT, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT);
+            VkClearColorValue zero{};
+            VkImageSubresourceRange range{VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+            if (std::atoi(std::getenv("CS_CLIP_STATE")) == 2) {
+                const size_t cw = (W + 1) / 2, ch = (H + 1) / 2;
+                uint16_t* p;
+                vktest::ck(vkMapMemory(c.dev, staging.m, 0, bytes, 0, reinterpret_cast<void**>(&p)), "map clip");
+                for (size_t y = 0; y < ch; ++y)
+                    for (size_t x = 0; x < cw; ++x) {
+                        uint32_t h = uint32_t(x) * 2654435761u ^ uint32_t(y) * 40503u * 2246822519u;
+                        h ^= h >> 15;
+                        h *= 2246822519u;
+                        h ^= h >> 13;
+                        p[y * cw + x] = (h % 61u) == 0u ? 0xFu : 0u;
+                    }
+                vkUnmapMemory(c.dev, staging.m);
+                VkBufferImageCopy region{};
+                region.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+                region.imageExtent = {uint32_t(cw), uint32_t(ch), 1};
+                vkCmdCopyBufferToImage(cmd, staging.b, clipImg.i, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &region);
+            } else {
+                vkCmdClearColorImage(cmd, clipImg.i, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &zero, 1, &range);
+            }
+            barrier(cmd, clipImg.i, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_GENERAL,
+                    VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                    VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
+            submit();
+        }
         auto upload = [&] {
             uint16_t* p;
             vktest::ck(vkMapMemory(c.dev, staging.m, 0, bytes, 0, reinterpret_cast<void**>(&p)), "map");
@@ -196,6 +238,7 @@ int main(int argc, char** argv) {
         std::vector<double> gpuMs;
         for (uint32_t r = 0; r < std::max(1u, repeats); ++r) {
             upload();
+            const auto wallBegin = std::chrono::steady_clock::now();
             begin();
             vkCmdResetQueryPool(cmd, queries, 0, 2 + rawr::capsharp::kTimestamps);
             info.commandBuffer = cmd;
@@ -208,6 +251,9 @@ int main(int argc, char** argv) {
             }
             vkCmdWriteTimestamp(cmd, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, queries, 1);
             submit();
+            std::cerr << "  wall ms: "
+                      << std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - wallBegin).count()
+                      << "\n";
             uint64_t ts[2 + rawr::capsharp::kTimestamps];
             vktest::ck(vkGetQueryPoolResults(c.dev, queries, 0, 2 + rawr::capsharp::kTimestamps, sizeof ts, ts,
                                              sizeof(uint64_t), VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WAIT_BIT),

@@ -23,7 +23,15 @@ internal fun calculateScopeGeometry(
     /** Rawr 17U fork: room left at the top in portrait (the viewfinder top sheet, when it is open). */
     topInset: androidx.compose.ui.unit.Dp = 0.dp,
     /** Rawr 17U fork: landscape, room taken at the bottom of the screen (the bottom controls and an open sheet). */
-    bottomInset: androidx.compose.ui.unit.Dp = 0.dp
+    bottomInset: androidx.compose.ui.unit.Dp = 0.dp,
+    /** Rawr 17U fork: the least room kept at that end in landscape (80 dp: controls over the picture). */
+    bottomReserve: androidx.compose.ui.unit.Dp = 80.dp,
+    /**
+     * Rawr 17U fork, U6: held sideways with the controls beside the picture, the compact scopes go into the corner at
+     * the top of the picture as the phone is held, on the side away from the controls (the phone's top end): top
+     * left turned one way, top right the other. More scopes stack down from it.
+     */
+    topCorner: Boolean = false
 ): ScopeGeometry {
     val availablePhysicalWidth = maxWidth - 32.dp
     val availablePhysicalHeight = maxHeight - 80.dp
@@ -54,6 +62,10 @@ internal fun calculateScopeGeometry(
     val x =
         if (expanded) {
             (maxWidth - physicalWidth) / 2
+        } else if (landscape && topCorner) {
+            val step = (physicalWidth + compactGap) * index.coerceAtMost(2)
+            if (deviceRotationDegrees == 270) compactOuterMargin + step
+            else maxWidth - compactOuterMargin - physicalWidth - step
         } else if (landscape) {
             when (index) {
                 1 -> compactOuterMargin
@@ -79,11 +91,13 @@ internal fun calculateScopeGeometry(
     val y =
         if (expanded) {
             (maxHeight - physicalHeight) / 2
+        } else if (landscape && topCorner) {
+            compactSideInset
         } else if (landscape) {
             // Rawr 17U fork: the top-right corner as the phone is held (screen right edge, low end, above the
             // bottom controls), like portrait; the top sheet runs along the same edge from the other end.
             // It slides along that edge to stay clear of an open FILM / LOOK sheet (bottomInset).
-            (maxHeight - maxOf(80.dp, bottomInset) - physicalHeight -
+            (maxHeight - maxOf(bottomReserve, bottomInset) - physicalHeight -
                 if (index == 2) physicalHeight + compactGap else 0.dp).coerceAtLeast(compactSideInset)
         } else {
             topInset + compactSideInset + if (index == 2) physicalHeight + compactGap else 0.dp
@@ -120,11 +134,12 @@ internal fun rightScopeBottom(
     maxHeight: androidx.compose.ui.unit.Dp,
     landscape: Boolean,
     scopeCount: Int,
-    deviceRotationDegrees: Int
+    deviceRotationDegrees: Int,
+    topCorner: Boolean = false
 ): androidx.compose.ui.unit.Dp {
     var bottom = 0.dp
     repeat(scopeCount.coerceAtMost(3)) { index ->
-        val g = calculateScopeGeometry(maxWidth, maxHeight, landscape, scopeCount, index, false, deviceRotationDegrees)
+        val g = calculateScopeGeometry(maxWidth, maxHeight, landscape, scopeCount, index, false, deviceRotationDegrees, topCorner = topCorner)
         if (g.x + g.physicalWidth / 2 > maxWidth / 2) bottom = maxOf(bottom, g.y + g.physicalHeight)
     }
     return bottom

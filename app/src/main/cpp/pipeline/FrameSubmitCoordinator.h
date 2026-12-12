@@ -176,6 +176,9 @@ class FrameSubmitCoordinator final {
     bool submitMetadata(const rawrcam::metadata::FrameMetadataSnapshot& metadata);
     // The generation of the newest image+metadata pair accepted since the last call, or 0. A buffer that
     // arrives without usable results never counts, so it cannot mark a session as started.
+    // A multiframe frame needed the bridge images that were skipped at configure; read once by the session, which
+    // then allocates them (RealtimePipeline::ensureMultiframeBridge) outside the frame's recording.
+    [[nodiscard]] bool takeBridgeRequest() noexcept { return bridgeRequested_.exchange(false, std::memory_order_acq_rel); }
     [[nodiscard]] uint64_t takePairedGeneration() noexcept {
         return pairedGeneration_.exchange(0, std::memory_order_acq_rel);
     }
@@ -202,6 +205,8 @@ class FrameSubmitCoordinator final {
         cpuUpload_.setPacked14(packed);
     }
     [[nodiscard]] bool packed14() const noexcept { return packed14_.load(std::memory_order_relaxed); }
+    // Rawr 17U fork: viewfinder results arrive late (CameraContextMetadata::lateViewfinderResults), see trimPairer.
+    void setLateResults(bool late) noexcept { lateResults_.store(late, std::memory_order_relaxed); }
     // True once this configuration delivered a frame through CPU upload
     // (latched fallback, forced, or a RAW10 stream). Surfaced to the UI.
     // RAW16 readers then need GPU buffer access instead of image usage. A
@@ -279,6 +284,15 @@ class FrameSubmitCoordinator final {
     std::optional<AcquiredSubmit> acquireSubmitSlot(const SubmitParams& params, pipeline::FrameSlot* slot,
                                                     uint32_t slotIndex);
     RecordedSubmit recordSubmitCommands(const SubmitParams& params, const AcquiredSubmit& acquired);
+    // Rawr 17U fork, LOFIC viewfinder (phase 2): the levels a frame is read with. A frame merged with its Short
+    // (imaging/LoficViewfinderMerge.h) has its own black and white and is lifted back by `headroom`; any other
+    // frame keeps the camera's levels (headroom 1).
+    struct LoficView {
+        std::array<float, 4> black{};
+        float white = 0.0f;
+        float headroom = 1.0f;
+    };
+    static LoficView loficView(const SubmitParams& params, const rawrcam::vulkan::ImportedRaw& raw);
     // Live post gain; tagged one-shot frames (HDR+ bracket dark frames) are
     // lifted to the last repeating frame's exposure so the viewfinder does
     // not flash dark while they pass through.
@@ -319,6 +333,7 @@ class FrameSubmitCoordinator final {
     std::unique_ptr<rawrcam::imaging::FramePairer> framePairer_;
     // Generation of the latest accepted image+metadata pair; read once by takePairedGeneration().
     std::atomic<uint64_t> pairedGeneration_{0};
+    std::atomic<bool> bridgeRequested_{false};
     FrameSubmitConfiguration config_{};
     bool configured_ = false;
     bool presentationPaused_ = true;
@@ -330,6 +345,9 @@ class FrameSubmitCoordinator final {
     uint64_t lastRawContentStatsNs_ = 0;
     double lastRepeatingExposure_ = 0.0;  // exposure time x sensitivity of the last untagged frame
     float lastRepeatingGain_ = 1.0f;      // its preview post-gain
+    uint32_t loficHoldFrames_ = 0;        // Rawr 17U fork: frames left to hold the pre-shot brightness (LOFIC photo)
+    double loficPreviousExposure_ = 0.0;  // the previous frame's exposure x ISO while held
+    double loficShownProduct_ = 0.0;  // LOFIC viewfinder: exposure x gain shown, smoothed (Rawr 17U fork)
     std::string lastSubmitFailure_;
     uint64_t repeatedSubmitFailures_ = 0;
     RawCpuUploadPool cpuUpload_;
@@ -362,6 +380,7 @@ class FrameSubmitCoordinator final {
     // cpuIngressLatched_ so a 14 mm geometry cannot strand the RAW10 lenses on the CPU upload.
     std::atomic<bool> raw16CpuCompatLatched_{false};
     std::atomic<bool> packed14_{false};
+    std::atomic<bool> lateResults_{false};
     std::atomic<bool> forceCpuIngress_{false};
     std::atomic<bool> cpuIngressActive_{false};
     bool cpuIngressLogged_ = false;

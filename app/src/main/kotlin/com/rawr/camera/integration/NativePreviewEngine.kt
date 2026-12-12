@@ -35,6 +35,10 @@ class NativePreviewEngine {
     external fun setPhotoAspect(num: Int, den: Int)
     /** Rawr 17U fork: how long a tap's focus holds in continuous AF (ms; 0 = until the next tap). Thread-safe. */
     external fun setTapFocusHold(holdMs: Int)
+    /** Rawr 17U fork: digital zoom for the viewfinder and the next shutters (1 = none). Thread-safe. */
+    external fun setDigitalZoom(zoom: Float)
+    /** Rawr 17U fork: HEVC / APV recordings follow the digital zoom live (the grip's zoom while recording). */
+    external fun setVideoLiveZoom(on: Boolean)
     external fun setVideoPreviewCrop(handle: Long, width: Int, height: Int, aspectNum: Int, aspectDen: Int, halve: Boolean)
     external fun prewarmVideo(handle: Long, width: Int, height: Int, bitDepth: Int)
     external fun releaseVideoProcessing(handle: Long)
@@ -75,6 +79,8 @@ class NativePreviewEngine {
     external fun setSensedFlickerPeriodNs(handle: Long, periodNs: Long)
 
     external fun selectLens(handle: Long, lensId: String)
+    /** Rawr 17U fork: whether the lens's RAW fills the running recording's frame (true when not recording). */
+    external fun videoLensFits(handle: Long, lensId: String): Boolean
 
     /** Lens profile JSON (native CameraProfileJson); false when malformed or pinned by a debug setprop. */
     external fun setCameraProfile(handle: Long, json: String): Boolean
@@ -151,7 +157,13 @@ class NativePreviewEngine {
 
 
 
-    external fun prepareExperimentalMultiframe(handle: Long, maxFrames: Int, longFrames: Int): Int
+    external fun prepareExperimentalMultiframe(handle: Long, maxFrames: Int, longFrames: Int, rextureLongFrame: Boolean): Int
+
+    /** Flash (from apos-fandango's rawr-xiaomi14u) (Dec 5): 0 off, 1 auto, 2 on, 3 torch. */
+    external fun setFlashMode(handle: Long, mode: Int)
+
+    /** From apos-fandango's rawr-xiaomi14u (Night): ends a long-exposure burst now (the frames in are merged). */
+    external fun stopLongExposureBurst(handle: Long): Boolean
 
     external fun startPreparedMultiframeCapture(
         handle: Long,
@@ -206,7 +218,9 @@ class NativePreviewEngine {
         // {pitch, roll} degrees, NaN roll = absent; null = no reading. See CaptureLevel.toNative.
         level: FloatArray? = null,
         // {lux, cctK, flickerHz, flickerRawHz}, NaN = unknown; null = no light sensor. See AuxSensorReading.toNative.
-        ambient: FloatArray? = null
+        ambient: FloatArray? = null,
+        // Shutter press, SystemClock.elapsedRealtimeNanos (CLOCK_BOOTTIME); 0 = unknown.
+        pressedAtNs: Long = 0L
     ): Long
 
     external fun cancelPreparedMultiframeCapture(handle: Long)

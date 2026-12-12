@@ -1,4 +1,5 @@
 #include "pipeline/FrameSubmitCoordinator.h"
+#include "pipeline/RingFillPolicy.h"
 
 #include <chrono>
 
@@ -33,6 +34,8 @@
 #include "pipeline/RawDevelopRecorder.h"
 #include "presentation/SwapchainRenderer.h"
 #include "raw_preview/RawPreview.hpp"
+#include "imaging/LoficGrab.h"
+#include "imaging/LoficViewfinderMerge.h"
 #include "tonemap/TonemapMath.h"
 #include "geometry/Stabilizer.h"
 #include "geometry/StabilizerTuning.h"
@@ -303,10 +306,12 @@ void FrameSubmitCoordinator::trimPairer() {
     // Rawr 17U fork: the LOFIC lens (Camera2 Java session) delivers each frame's result about a frame after its
     // RAW, so with one waiting image the next RAW evicted it before its result came: PAIRER_PRESSURE ~28 drops/s,
     // a 3-9 fps viewfinder from a 30 fps camera. It keeps up to kMaxPairerImagesLofic waiting (the reader's ingress
-    // queue gives them up, SessionSurfaces createRawReader).
+    // queue gives them up, SessionSurfaces createRawReader). The 15U's 95mm 50MP HR (a photo output plus a fixed
+    // companion) does the same: PAIRER_PRESSURE logged every 4 s, ~30 drops/s, a stuttering viewfinder.
+    const bool late = packed14_.load(std::memory_order_relaxed) || lateResults_.load(std::memory_order_relaxed);
     const size_t maxImages = capturePort_.fullSizeStillPending() ? kMaxPairerImagesFullSize
-                             : packed14_.load(std::memory_order_relaxed) ? kMaxPairerImagesLofic
-                                                                         : kMaxPairerImages;
+                             : late ? kMaxPairerImagesLofic
+                                    : kMaxPairerImages;
     const uint64_t dropped = framePairer_->trim(maxImages, kMaxPairerMetadata);
     performanceTracker_.recordDropped(dropped);
     if (videoActive()) videoDropReasons_.pairer += dropped;
@@ -438,7 +443,8 @@ bool FrameSubmitCoordinator::submitMatchedFrame(rawrcam::imaging::MatchedFrame& 
                           submitAhb(timestampNs, image, meta.snapshot.blackLevelPhysicalRggb,
                                     meta.snapshot.effectiveWhiteLevel, meta.colorState.baselineWbRggb,
                                     meta.colorState.cameraToLinearSrgbRowMajor, meta.snapshot, meta.colorState);
-    if (capturePort_.isStillCaptureRequested()) {
+    if (capturePort_.isStillCaptureRequested() &&
+        !metadata::isMultiframeBracketRequest(meta.snapshot.optimizedStillRequestId.value_or(0))) {
         const bool claimed =
             capturePort_.deferSubmittedFrame(meta.snapshot, meta.colorState, tonemapParams_,
                                              lifecyclePort_.postGainFor(meta.snapshot), filmSimEnabled_, filmLook_);
@@ -477,7 +483,11 @@ std::optional<FrameSubmitCoordinator::AcquiredSubmit> FrameSubmitCoordinator::ac
     const bool preRoll = videoOutput_ && videoOutput_->ready() && videoOutput_->stampsPresentTime() &&
                          encoderTimestampNs(metadata, params.timestampNs) < videoOutput_->startedAtNs();
     if (videoOutput_ && videoOutput_->ready() && config_.diagnosticMode == 0u && !preRoll) {
-        if (videoOutput_->extent().width <= config_.rawWidth && videoOutput_->extent().height <= config_.rawHeight) {
+        const auto videoExtent = videoOutput_->extent();
+        // Rawr 17U fork: a lens switched in while recording may be a little short of the frame (resampled up).
+        if ((videoExtent.width <= config_.rawWidth && videoExtent.height <= config_.rawHeight) ||
+            rawrcam::video::videoRawUnderfits(config_.rawWidth, config_.rawHeight, videoExtent.width,
+                                              videoExtent.height)) {
             uint32_t index = 0;
             if (videoOutput_->acquire(slotIndex, &index, metadata.frameOrdinal, params.timestampNs))
                 videoIndex = index;
@@ -742,7 +752,20 @@ rawrcam::vulkan::ImportedRaw& FrameSubmitCoordinator::ingestRaw(const SubmitPara
             const uint32_t rowStride = config_.rawWidth / 4u * 7u;
             const auto& camera =
                 resources_.importer()->importRaw10Buffer(params.ahb, config_.rawWidth, config_.rawHeight, rowStride);
-            rawrcam::vulkan::ImportedRaw& raw = cpuUpload_.gpuUnpack(slotIndex, camera, 14u);
+            // debug.rawr.raw10_parity 1: the RAW14 unpack against the CPU's, and the columns' means (RAW14_PARITY).
+            if (raw10ParityEnabled_) {
+                const std::string report = cpuUpload_.takeRaw10ParityReport(slotIndex);
+                if (!report.empty()) {
+                    LOGI("%s", report.c_str());
+                    lifecyclePort_.postDiagnostic(report);
+                }
+                if (cpuUpload_.raw10ParityIdle() && (++raw10ParityFrame_ % 30u) == 0u)
+                    cpuUpload_.armRaw10Parity(slotIndex, params.lease->image(), params.ahb, params.acquireFenceFd, 14u,
+                                              rowStride);
+            }
+            // The gain of the last viewfinder frame sizes the merged range (LoficViewfinderMerge.h).
+            rawrcam::vulkan::ImportedRaw& raw =
+                cpuUpload_.gpuUnpack(slotIndex, camera, 14u, int64_t(params.timestampNs), lastRepeatingGain_);
             if (!packed14GpuUnpackLogged_) {
                 packed14GpuUnpackLogged_ = true;
                 const std::string line = "RAW_INGRESS_GPU_UNPACK format=RAW14_PACKED rowStrideBytes=" + std::to_string(rowStride);
@@ -810,9 +833,10 @@ void FrameSubmitCoordinator::submitSplitVideoAndMonitor(const SubmitParams& para
     frame.rawView = bridgeCopy ? slot->rawCopy.view : acquired.raw->view;
     frame.rawBuffer = directBuffer ? acquired.raw->importBuffer : VK_NULL_HANDLE;
     frame.rawStridePixels = directBuffer ? acquired.raw->importBufferStridePixels : 0u;
-    frame.black = params.black;
+    const LoficView lofic = loficView(params, *acquired.raw);
+    frame.black = lofic.black;
     frame.wb = params.wb;
-    frame.white = params.white;
+    frame.white = lofic.white;
     frame.cfa = config_.cfa;
     frame.cameraToLinearSrgb = params.sensorToSrgb;
     if (config_.lensShadingCorrectionEnabled && !metadata.lensShadingMap.empty()) {
@@ -825,6 +849,7 @@ void FrameSubmitCoordinator::submitSplitVideoAndMonitor(const SubmitParams& para
     auto tone = tonemapParams_;
     tone.aePostGain = previewPostGain(metadata);
     lifecyclePort_.applyAutoKey(tone, metadata);
+    tone.aePostGain = std::min(tonemap::kMaxAePostGain, tone.aePostGain * lofic.headroom);
     const auto cameraToAp1 = RawDevelopRecorder::composeCameraToAp1(params.sensorToSrgb);
 
     // The first submission waits for the camera buffer and the encoder image
@@ -1012,7 +1037,8 @@ void FrameSubmitCoordinator::submitSplitVideoAndMonitor(const SubmitParams& para
                     cmd, slotIndex, view, width, height, delayed ? delayed->sensorToSrgb : params.sensorToSrgb,
                     delayed ? delayed->wb : params.wb,
                     toCrop(diagnosticsPort_.sceneMeteringSpot()), diagnosticsPort_.sceneMeteringWeighting(),
-                    toCrop(diagnosticsPort_.sceneMeteringFocus()), toCrop(diagnosticsPort_.sceneWbSample()));
+                    toCrop(diagnosticsPort_.sceneMeteringFocus()), toCrop(diagnosticsPort_.sceneWbSample()),
+                    lofic.headroom);
             };
         }
         videoOutput_->record(current, slotIndex, *acquired.videoIndex, config_.rawWidth, config_.rawHeight,
@@ -1097,6 +1123,8 @@ void FrameSubmitCoordinator::submitSplitVideoAndMonitor(const SubmitParams& para
         vkCheck(vkBeginCommandBuffer(slot->command, &begin), "video monitor begin command");
         videoOutput_->beginMonitorTiming(slot->command, slotIndex);
         const auto extent = videoOutput_->monitorExtent();
+        // Rawr 17U fork: the recording's frames stand as its first lens did, also after a lens switch.
+        const int monitorOrientation = videoOutput_->monitorOrientation(config_.sensorOrientationDegrees);
         // Scopes while recording: each slot recomputes at most every 300 ms (~10
         // scope updates/s over the rotating slots); other frames reuse the slot's
         // last scope image. Saves ~2 ms GPU per shown frame at 342 MHz.
@@ -1107,10 +1135,10 @@ void FrameSubmitCoordinator::submitSplitVideoAndMonitor(const SubmitParams& para
         if (scopeCompute) scopeLast = scopeNow;
         resources_.recorder()->recordVideoScopes(slot->command, slotIndex, videoOutput_->monitorView(slotIndex),
                                                  videoOutput_->monitorImage(slotIndex), extent.width, extent.height,
-                                                 config_.sensorOrientationDegrees, scopeDeviceRotationDegrees_,
+                                                 monitorOrientation, scopeDeviceRotationDegrees_,
                                                  scopeCompute);
         swapchainRenderer_.record(slot->command, slotIndex, *acquired.swapIndex, extent.width, extent.height,
-                                  config_.sensorOrientationDegrees, displayRotationDegrees_, 0u, false, 0u, true);
+                                  monitorOrientation, displayRotationDegrees_, 0u, false, 0u, true);
         resources_.recorder()->restoreVideoScopes(slot->command, slotIndex);
         videoOutput_->endMonitorTiming(slot->command, slotIndex);
         vkCheck(vkEndCommandBuffer(slot->command), "video monitor end command");
@@ -1176,6 +1204,10 @@ FrameSubmitCoordinator::RecordedSubmit FrameSubmitCoordinator::recordSubmitComma
     auto frameTonemapParams = tonemapParams_;
     frameTonemapParams.aePostGain = previewPostGain(metadata);
     lifecyclePort_.applyAutoKey(frameTonemapParams, metadata);
+    // Rawr 17U fork, LOFIC viewfinder: a merged frame is normalised to its own (higher) white, so it is lifted back
+    // by the same factor after the noise-limited key has seen the real gain. Stills keep previewPostGain's value.
+    const LoficView lofic = loficView(params, *acquired.raw);
+    frameTonemapParams.aePostGain = std::min(tonemap::kMaxAePostGain, frameTonemapParams.aePostGain * lofic.headroom);
     trace.record(rawrcam::diagnostics::RuntimeTraceStage::PostGain, params.timestampNs, metadata.frameOrdinal,
                  static_cast<int32_t>(slotIndex), metadata.exposureTimeNs, metadata.sensitivity, 0,
                  static_cast<int64_t>(std::llround(frameTonemapParams.aePostGain * 1000000.0f)));
@@ -1201,8 +1233,8 @@ FrameSubmitCoordinator::RecordedSubmit FrameSubmitCoordinator::recordSubmitComma
                                                          config_.sensorOrientationDegrees,
                                                          displayRotationDegrees_,
                                                          scopeDeviceRotationDegrees_,
-                                                         params.black,
-                                                         params.white,
+                                                         lofic.black,
+                                                         lofic.white,
                                                          params.wb,
                                                          params.sensorToSrgb,
                                                          metadata,
@@ -1214,7 +1246,31 @@ FrameSubmitCoordinator::RecordedSubmit FrameSubmitCoordinator::recordSubmitComma
                                                          2u,
                                                          true,
                                                          {}};
+    recordInput.meterScale = lofic.headroom;
     recordInput.multiframeEnabled = capturePort_.multiframeEnabled();
+    const bool ringDirect = recordInput.multiframeEnabled && config_.diagnosticMode == 0u &&
+                            acquired.raw->importBufferAvailable && ringFromImportBuffer();
+    // A frame the ring can only take through the bridge, while the bridge images are not allocated (skipped at
+    // configure because frames normally fill the ring from their import buffer): this frame records as without
+    // multiframe and skips the ring; the session allocates the bridge before the next frame.
+    bool ringStarved = false;
+    if (recordInput.multiframeEnabled && !ringDirect && slot->rawCopy.image == VK_NULL_HANDLE) {
+        recordInput.multiframeEnabled = false;
+        ringStarved = true;
+        bridgeRequested_.store(true, std::memory_order_release);
+        if (multiframeStarveLoggedGeneration_ != config_.generation) {
+            multiframeStarveLoggedGeneration_ = config_.generation;
+            lifecyclePort_.postDiagnostic(
+                "MULTIFRAME_RING_STARVED reason=bridge_not_allocated importBuffer=" +
+                std::string(acquired.raw->importBufferAvailable ? "yes" : "no") + " remedy=allocate_bridge");
+        }
+    }
+    if (ringDirect) {
+        recordInput.pushMultiframeFromBuffer = [&, command = slot->command](VkBuffer buffer, uint32_t rowLengthPixels) {
+            capturePort_.recordMultiframeFrameFromBuffer(command, buffer, rowLengthPixels, params.timestampNs, metadata,
+                                                         colorState);
+        };
+    }
     recordInput.distortionCorrectionEnabled = distortionCorrectionEnabled_.load(std::memory_order_relaxed);
     recordInput.videoCropOutWidth = videoCropOutWidth_.load(std::memory_order_relaxed);
     recordInput.videoCropOutHeight = videoCropOutHeight_.load(std::memory_order_relaxed);
@@ -1242,9 +1298,9 @@ FrameSubmitCoordinator::RecordedSubmit FrameSubmitCoordinator::recordSubmitComma
             videoFrame.rawBuffer = acquired.raw->importBuffer;
             videoFrame.rawStridePixels = acquired.raw->importBufferStridePixels;
         }
-        videoFrame.black = params.black;
+        videoFrame.black = lofic.black;
         videoFrame.wb = params.wb;
-        videoFrame.white = params.white;
+        videoFrame.white = lofic.white;
         videoFrame.cfa = config_.cfa;
         videoFrame.cameraToLinearSrgb = params.sensorToSrgb;
         if (config_.lensShadingCorrectionEnabled && !metadata.lensShadingMap.empty()) {
@@ -1267,13 +1323,7 @@ FrameSubmitCoordinator::RecordedSubmit FrameSubmitCoordinator::recordSubmitComma
         };
     }
     const auto recordResult = resources_.recorder()->record(recordInput, pipelineAuditSubmitCount_);
-    if (capturePort_.multiframeEnabled()) {
-        if (!slot->rawCopy.image && multiframeStarveLoggedGeneration_ != config_.generation) {
-            multiframeStarveLoggedGeneration_ = config_.generation;
-            lifecyclePort_.postDiagnostic(
-                "MULTIFRAME_RING_STARVED reason=bridge_image_released "
-                "remedy=reconfigure_session_with_multiframe_enabled");
-        }
+    if (capturePort_.multiframeEnabled() && !recordResult.multiframePushed && !ringStarved) {
         capturePort_.recordMultiframeFrame(slot->command, slot->rawCopy.image, params.timestampNs, metadata,
                                            colorState);
     }
@@ -1462,16 +1512,74 @@ void FrameSubmitCoordinator::recoverFailedSubmit(uint32_t slotIndex, bool slotSe
     performanceTracker_.recordDropped();
 }
 
+FrameSubmitCoordinator::LoficView FrameSubmitCoordinator::loficView(const SubmitParams& params,
+                                                                    const rawrcam::vulkan::ImportedRaw& raw) {
+    if (!(raw.loficHeadroom > 1.0f) || !raw.loficShortBuffer) return {params.black, params.white, 1.0f};
+    const rawrcam::imaging::LoficViewfinderRange range{raw.loficHeadroom, raw.loficOutScale};
+    return {rawrcam::imaging::loficViewfinderBlack(params.black, range),
+            rawrcam::imaging::loficViewfinderWhite(params.white, range), raw.loficHeadroom};
+}
+
 float FrameSubmitCoordinator::previewPostGain(const rawrcam::metadata::FrameMetadataSnapshot& metadata) {
     const float gain = lifecyclePort_.postGainFor(metadata);
     const double exposure = double(metadata.exposureTimeNs) * double(metadata.sensitivity);
     if (!(exposure > 0.0)) return gain;
+    // Rawr 17U fork, LOFIC photo (Paulo, Dec 8): the shutter takes its own exposure on the repeating frames (AE off,
+    // ISO 469 0.8 ms -> ISO 50 23 ms here), and once it is given back the camera's AE re-converges for about a second
+    // through a cycle of exposures (ISO 350 0.22 ms, 50 2.9 ms, 681 0.22 ms, 397 0.39 ms...) whose preview gain does
+    // not follow them: the viewfinder flashed bright, dipped, then flickered every other frame. From the shot's first
+    // frame until the exposure settles back near the viewfinder's own, every frame is shown at the brightness the
+    // viewfinder had just before the shutter (its exposure x gain held), and none of them reseeds that.
+    if (rawrcam::imaging::LoficGrab::instance().shotViewfinderExposure(metadata.sensitivity, metadata.exposureTimeNs) > 0.0)
+        loficHoldFrames_ = 60;  // 2 s at the most
+    if (loficHoldFrames_ > 0 && lastRepeatingExposure_ > 0.0) {
+        const double ratio = exposure / lastRepeatingExposure_;
+        const bool settled = !rawrcam::imaging::LoficGrab::instance().shotViewfinderExposure(metadata.sensitivity,
+                                                                                            metadata.exposureTimeNs) &&
+                             ratio > 0.75 && ratio < 1.33 && exposure == loficPreviousExposure_;
+        loficPreviousExposure_ = exposure;
+        if (settled) {
+            LOGI("LOFIC_HOLD_END frames_left=%u iso=%d exposureNs=%lld gain=%.3f", loficHoldFrames_,
+                 (int)metadata.sensitivity, (long long)metadata.exposureTimeNs, double(gain));
+            loficHoldFrames_ = 0;
+        } else {
+            --loficHoldFrames_;
+            const float held = std::clamp(lastRepeatingGain_ * float(lastRepeatingExposure_ / exposure), 1.0f / 32.0f,
+                                          tonemap::kMaxAePostGain);
+            LOGI("LOFIC_HOLD iso=%d exposureNs=%lld gain=%.3f -> %.3f", (int)metadata.sensitivity,
+                 (long long)metadata.exposureTimeNs, double(gain), double(held));
+            return held;
+        }
+    }
     if (!metadata.optimizedStillRequestId || *metadata.optimizedStillRequestId == 0) {
         lastRepeatingExposure_ = exposure;
         lastRepeatingGain_ = gain;
+        // Rawr 17U fork, LOFIC viewfinder (Paulo, Dec 9, loficvf6/7): with no shot at all the camera's AE keeps
+        // cycling on the LOFIC lens (ISO 50 <-> ~141 every ~1.7 s, with or without the adaptive +EV), and the preview
+        // gain does not follow it: the viewfinder dipped ~1 EV and back. On this lens the brightness shown (exposure x
+        // gain) is smoothed over about a second, so a step in exposure alone no longer shows while the scene still
+        // moves the viewfinder within a second.
+        if (rawrcam::imaging::LoficGrab::instance().active()) {
+            const double product = double(gain) * exposure;
+            if (!(loficShownProduct_ > 0.0)) loficShownProduct_ = product;
+            else loficShownProduct_ = std::exp(std::log(loficShownProduct_) + 0.06 * (std::log(product) - std::log(loficShownProduct_)));
+            const float shown = std::clamp(float(loficShownProduct_ / exposure), 1.0f / 32.0f, tonemap::kMaxAePostGain);
+            lastRepeatingGain_ = shown;
+            return shown;
+        }
+        loficShownProduct_ = 0.0;
         return gain;
     }
     if (lastRepeatingExposure_ <= 0.0) return gain;
+    // From apos-fandango's rawr-xiaomi14u: a flash-lit still is darker in exposure only because the flash
+    // supplies the light. Scaling it back up to the ambient preview's
+    // brightness double-exposes the subject (blown close-ups on 1x/5x).
+    if (metadata.flashState == 3 /* ACAMERA_FLASH_STATE_FIRED */ && metadata.flashMode != 2 /* ACAMERA_FLASH_MODE_TORCH */) {
+        LOGI("FLASH_STILL_GAIN stillExposureNs=%lld stillIso=%d previewExposureIso=%.0f previewGain=%.3f ambientMatch=%.3f used=1.0",
+             (long long)metadata.exposureTimeNs, (int)metadata.sensitivity, lastRepeatingExposure_ / 1000.0,
+             double(lastRepeatingGain_), double(lastRepeatingGain_ * float(lastRepeatingExposure_ / exposure)));
+        return 1.0f;
+    }
     // Interior-ISO calibration probes and HDR+ long frames can also be
     // brighter than preview. Match the repeating frames' rendered brightness
     // (their gain includes any HDR+ headroom lift) without changing the

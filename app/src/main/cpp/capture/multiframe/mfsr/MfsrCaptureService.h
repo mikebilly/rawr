@@ -111,6 +111,7 @@ class MfsrCaptureService {
         bool selected = false;
         bool live = false;
         std::atomic<bool> durable{false};
+        JournalTimings journal;  // guarded by mutex; set with ready
     };
     void spoolLoop();
     std::deque<std::shared_ptr<SpoolingWork>> queuedWork_, spoolQueue_;
@@ -126,7 +127,20 @@ class MfsrCaptureService {
     std::thread workerThread_;
     std::thread warmThread_;
     std::atomic<std::uint64_t> warmGeneration_{0};
+    std::mutex warmMutex_;  // with warmCv_: a cancelled warm thread wakes at once instead of at its next poll
+    std::condition_variable warmCv_;
+    // Arena size of the configured geometry when it is small enough to be held while the camera is open, else 0.
+    std::uint64_t warmArenaBytes_ = 0;
+    // Worker thread, after a burst: put back the arena the burst released for its render, so the next shot starts warm.
+    void rewarmArena() noexcept;
     std::atomic<bool> workerActive_{false};
+    // Rawr 17U fork: a lens switch no longer waits for a merge that reads only its journal (the full-size bursts of
+    // the 50 MP lenses): the worker keeps the engines and resets them itself before its next burst or when it goes
+    // idle. currentKind_: 0 deciding / none, 1 live (reads the camera ring), 2 journal only.
+    std::atomic<int> currentKind_{0};
+    std::atomic<bool> deferredReset_{false};
+    bool workerDetachable() noexcept;
+    void applyDeferredReset() noexcept;
     std::uint64_t nextRequestId_ = (std::uint64_t{1} << 62u);
 };
 

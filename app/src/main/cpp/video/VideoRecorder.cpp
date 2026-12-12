@@ -1,4 +1,5 @@
 #include "video/VideoRecorder.h"
+#include "video/VideoPathState.h"
 
 #include <android/log.h>
 #include <android/native_window_jni.h>
@@ -8,6 +9,8 @@
 #include <array>
 #include <chrono>
 #include <cmath>
+#include <cstring>
+#include <ctime>
 #include <optional>
 #include <stdexcept>
 #include <string>
@@ -18,12 +21,13 @@
 #include "tonemap_video_rgba8.h"
 #include "geometry/Stabilizer.h"
 #include "geometry/StabilizerTuning.h"
+#include "camera/DigitalZoom.h"
 #include "video/VideoOutput.h"
 #include "vulkan/VulkanContext.h"
 namespace rawrcam::video {
 bool VideoRecorder::stabilizerWarpPossible() const noexcept {
     const auto* demosaic = resources_.demosaic_.get();
-    return demosaic && !demosaic->resampled() && (demosaic->sensorScale() == 1u || demosaic->sensorScale() == 2u);
+    return demosaic && !(demosaic->resampled() && !demosaic->liveAtBase()) && (demosaic->sensorScale() == 1u || demosaic->sensorScale() == 2u);
 }
 
 std::optional<VideoFastPath::Warp> VideoRecorder::computeStabilizerWarp(bool fastPathActive) {
@@ -31,7 +35,9 @@ std::optional<VideoFastPath::Warp> VideoRecorder::computeStabilizerWarp(bool fas
     auto& engine = stabilizerEngine();
     const auto& demosaic = *resources_.demosaic_;
     const auto timing = stabilizerLiveFrame().load();
-    if (!engine.enabled() || !(timing.focalPx > 0.0f) || demosaic.resampled() ||
+    // A recording that follows the zoom is built resampled but at 1x records its base area 1:1, so it is stabilised
+    // there; zoomed in it is not, and the OIS takes over again (StabilizerState.applied).
+    if (!engine.enabled() || !(timing.focalPx > 0.0f) || (demosaic.resampled() && !demosaic.liveAtBase()) ||
         (demosaic.sensorScale() != 1u && demosaic.sensorScale() != 2u)) {
         smoothedLambda_ = 1.0f;
         smoothedRoomX_ = smoothedRoomY_ = smoothedRoomRoll_ = 0.0f;
@@ -58,24 +64,21 @@ std::optional<VideoFastPath::Warp> VideoRecorder::computeStabilizerWarp(bool fas
     geom.outputWidth = demosaic.outputWidth();
     geom.outputHeight = demosaic.outputHeight();
     geom.sensorScale = demosaic.sensorScale();
-    geom.resampled = demosaic.resampled();
+    geom.resampled = demosaic.resampled() && !demosaic.liveAtBase();
     geom.warpShaderAvailable = fastPathActive && resources_.fast_ && resources_.fast_->warpAvailable();
     geom.turnShaderAvailable = fastPathActive && resources_.fast_ && resources_.fast_->turnAvailable();
     geom.levelHorizon = engine.levelHorizon();
     engine.setHorizonRenderable(geom.turnShaderAvailable);
     geom.focalPx = timing.focalPx;
     geom.stabZoom = engine.stabZoom();
-    // Fixed per recording (a switch mid-clip resets or snaps the stabiliser). The hybrid needs the lens to really
-    // stabilise: not on a lens without OIS, or while the camera still reports OIS off.
+    // Fixed per recording (a switch mid-clip resets or snaps the stabiliser).
     const int64_t recording = output_.startedAtNs();
     if (recording != tuningRecording_) {
         tuningRecording_ = recording;
         lastValidMotion_ = {};  // never carry a correction over from the previous clip
         tuning_ = stabilizerTuning();
-        tuning_.oisHybrid = tuning_.oisHybrid && stabilizerOisReported().load(std::memory_order_relaxed) != 0;
     }
     geom.wideRoll = tuning_.wideRoll;
-    engine.setOisHybrid(tuning_.oisHybrid);
 
     constexpr int32_t kApron = 8;
     const int32_t left = int32_t(geom.cropX) - int32_t(kept.x) - kApron;
@@ -202,6 +205,19 @@ rawr::post::StillDistortionCorrection VideoRecorder::distortionFor(const rawrcam
                         rawHeight, cropX, cropY, cropW, cropH, scale, outputScale);
     return c.correction;
 }
+namespace {
+// Rawr 17U fork: the encoding the frame is written in (tonemap::color gamut/transfer ids), for the front camera box.
+std::array<uint32_t, 2> pipEncoding(const tonemap::TonemapParams& p) {
+    using tonemap::RenderTransform;
+    if (p.renderTransform == RenderTransform::Log)
+        return {uint32_t(p.outputSpace.gamut), uint32_t(p.outputSpace.transfer)};
+    if (p.renderTransform == RenderTransform::Rec709 ||
+        (p.renderTransform == RenderTransform::AgX && p.outputSpace.transfer == tonemap::color::TransferFunction::Rec709))
+        return {uint32_t(tonemap::color::Gamut::SRgbRec709), uint32_t(tonemap::color::TransferFunction::Rec709)};
+    return {uint32_t(tonemap::color::Gamut::SRgbRec709), uint32_t(tonemap::color::TransferFunction::SRgb)};
+}
+}  // namespace
+
 void VideoRecorder::record(VkCommandBuffer command, uint32_t frameSlot, uint32_t imageIndex, uint32_t rawWidth,
                            uint32_t rawHeight, const VideoDemosaic::Frame& rawFrame,
                            const std::array<float, 9>& cameraToAp1, const tonemap::TonemapParams& params,
@@ -211,8 +227,11 @@ void VideoRecorder::record(VkCommandBuffer command, uint32_t frameSlot, uint32_t
                            const rawrcam::geometry::LensDistortionModel* lensDistortion,
                            const color::DcpProfilePtr& dcp, float dcpWeight1, uint32_t lensMirror) {
     if (!resources_.tonemap_ || imageIndex >= output_.images_.size() || frameSlot >= resources_.monitor_.size() ||
-        rawWidth < output_.extent_.width || rawHeight < output_.extent_.height)
+        ((rawWidth < output_.extent_.width || rawHeight < output_.extent_.height) &&
+         !videoRawUnderfits(rawWidth, rawHeight, output_.extent_.width, output_.extent_.height)))
         throw std::runtime_error("video output unavailable or RAW geometry invalid");
+    // Rawr 17U fork: a recording built to follow the zoom takes this frame's (before anything reads its geometry).
+    resources_.demosaic_->setLiveZoom(rawrcam::camera::currentDigitalZoom());
     std::array<VkImageMemoryBarrier, 4> begins{};
     uint32_t beginCount = 0;
     auto addBegin = [&](VkImage image, VkImageLayout oldLayout, VkAccessFlags access) {
@@ -282,6 +301,8 @@ void VideoRecorder::record(VkCommandBuffer command, uint32_t frameSlot, uint32_t
     const char* fastReason = nullptr;
     if (!resources_.fast_ || !resources_.fastBake_)
         fastReason = "unavailable";
+    else if (!resources_.demosaic_->fastGeometry())
+        fastReason = "raw_geometry";  // Rawr 17U fork: a lens switched while recording to a RAW without the 1:1 crop
     else if (!output_.yuv() || imageIndex >= VideoOutput::kYuvImages || !output_.yuvFrames_[imageIndex].buffer)
         fastReason = "no_yuv";
     else if (activeConfig.highlightEnabled)
@@ -294,10 +315,22 @@ void VideoRecorder::record(VkCommandBuffer command, uint32_t frameSlot, uint32_t
         fastReason = "dcp";
     else if (lensDistortion || lensMirror != 0u)
         fastReason = "geometry";
+    else if (resources_.demosaic_->liveZoom() && !resources_.demosaic_->liveAtBase())
+        fastReason = "zoom";  // Rawr 17U fork: zoomed in a recording that follows the zoom; back at 1x it returns.
+    videoPathState().store(fastReason ? fastReason : "fast", std::memory_order_relaxed);
     if (!resources_.fastLogged_) {
         resources_.fastLogged_ = true;
-        __android_log_print(ANDROID_LOG_INFO, "RawrNativeVideo", "VIDEO_FAST_PATH active=%d reason=%s",
-                            fastReason ? 0 : 1, fastReason ? fastReason : "none");
+        __android_log_print(ANDROID_LOG_INFO, "RawrNativeVideo", "VIDEO_FAST_PATH active=%d reason=%s live=%d",
+                            fastReason ? 0 : 1, fastReason ? fastReason : "none",
+                            resources_.demosaic_->liveZoom() ? 1 : 0);
+        resources_.fastZoomed_ = fastReason && std::strcmp(fastReason, "zoom") == 0;
+    } else if (resources_.fast_ && resources_.demosaic_->liveZoom()) {
+        const bool zoomed = fastReason && std::strcmp(fastReason, "zoom") == 0;
+        if (zoomed != resources_.fastZoomed_) {
+            resources_.fastZoomed_ = zoomed;
+            __android_log_print(ANDROID_LOG_INFO, "RawrNativeVideo", "VIDEO_FAST_PATH switch active=%d reason=%s",
+                                fastReason ? 0 : 1, fastReason ? fastReason : "none");
+        }
     }
     const auto warp = computeStabilizerWarp(fastReason == nullptr);
     if (!fastReason) {
@@ -305,13 +338,23 @@ void VideoRecorder::record(VkCommandBuffer command, uint32_t frameSlot, uint32_t
         bakeTone.cameraToWorkingColumnMajor3x3 = cameraToAp1.data();
         bakeTone.params = params;
         const auto& buffer = *output_.yuvFrames_[imageIndex].buffer;
+        if (warp && warp->active) {
+            // The lens OIS is turned off only while frames are really being warped (NativeStabilizer.applied).
+            timespec now{};
+            clock_gettime(CLOCK_MONOTONIC, &now);
+            rawrcam::geometry::stabilizerAppliedNs().store(int64_t(now.tv_sec) * 1'000'000'000 + now.tv_nsec,
+                                                           std::memory_order_relaxed);
+        }
         const VideoFastPath::EncoderTarget target{buffer.buffer,       buffer.yOffsetWords, buffer.yStrideWords,
                                                   buffer.cOffsetWords, buffer.cStrideWords, buffer.swapUV};
         const bool meterEnabled = static_cast<bool>(sceneMeter);
         resources_.fast_->record(command, frameSlot, developedFrame, *resources_.demosaic_, *resources_.fastBake_,
                                  bakeTone, target, output_.context_.queueFamily(),
                                  monitorEnabled ? resources_.monitor_[frameSlot].view : resources_.dummyMonitor_.view,
-                                 monitorEnabled, meterEnabled, stagePool, warp ? &*warp : nullptr);
+                                 monitorEnabled, meterEnabled, stagePool, warp ? &*warp : nullptr, [&] {
+                                     const auto pipSpace = pipEncoding(params);
+                                     output_.recordPip(command, imageIndex, pipSpace[0], pipSpace[1]);
+                                 });
         if (sceneMeter)
             sceneMeter(command, resources_.fast_->meterView(frameSlot), resources_.fast_->meterWidth(),
                        resources_.fast_->meterHeight());
@@ -416,7 +459,8 @@ void VideoRecorder::record(VkCommandBuffer command, uint32_t frameSlot, uint32_t
     resources_.stagePending_[frameSlot] = true;
     if (output_.yuv()) {
         // YUV encoder input: pack the tonemapped frame into the encoder buffer.
-        output_.recordYuvPack(command, imageIndex);
+        const auto pipSpace = pipEncoding(params);
+        output_.recordYuvPack(command, imageIndex, pipSpace[0], pipSpace[1]);
     } else {
         VkImageMemoryBarrier end{};
         end.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;

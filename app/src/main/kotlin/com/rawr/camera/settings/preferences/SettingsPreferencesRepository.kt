@@ -11,6 +11,7 @@ import com.rawr.camera.settings.model.LocalToneLimits
 import com.rawr.camera.settings.model.MAX_BURST_FRAMES
 import com.rawr.camera.settings.model.ProfileTone
 import com.rawr.camera.settings.model.RawrAeSettings
+import com.rawr.camera.settings.model.RawrShutterLimit
 import com.rawr.camera.settings.model.VideoLogProfile
 
 import android.content.Context
@@ -18,6 +19,7 @@ import androidx.datastore.preferences.core.MutablePreferences
 import androidx.datastore.preferences.core.Preferences
 import androidx.datastore.preferences.core.booleanPreferencesKey
 import androidx.datastore.preferences.core.edit
+import androidx.datastore.preferences.core.longPreferencesKey
 import androidx.datastore.preferences.core.emptyPreferences
 import androidx.datastore.preferences.core.floatPreferencesKey
 import androidx.datastore.preferences.core.intPreferencesKey
@@ -25,6 +27,7 @@ import androidx.datastore.preferences.core.longPreferencesKey
 import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
 import com.rawr.camera.model.CaptureControlLayout
+import org.json.JSONObject
 import com.rawr.camera.model.ControlSurfaceStyle
 import com.rawr.camera.model.ImageToneState
 import com.rawr.camera.model.OverlayMode
@@ -505,7 +508,6 @@ class SettingsPreferencesRepository(context: Context, private val defaults: Sett
             maxPostGainId = p[Keys.maxPostGainId] ?: d.maxPostGainId,
             autoMinFpsId = p[Keys.autoMinFpsId] ?: d.autoMinFpsId,
             controlSurfaceStyle = enumOrDefault(p[Keys.controlSurfaceStyle], d.controlSurfaceStyle),
-            captureControlLayout = enumOrDefault(p[Keys.captureControlLayout], d.captureControlLayout),
             jpegEnabled = p[Keys.jpegEnabled] ?: d.jpegEnabled,
             dngEnabled = (p[Keys.dngEnabled] ?: true) || p[Keys.jpegEnabled] == false,
             dngCompressionId =
@@ -586,6 +588,9 @@ class SettingsPreferencesRepository(context: Context, private val defaults: Sett
             userLutProfiles = LutProfileCodec.decode(p[Keys.userLutProfiles]),
             lensProfiles = LensProfileCodec.decode(p[Keys.lensProfiles])?.takeIf { it.isNotEmpty() },
             lastLensId = p[Keys.lastLensId]?.takeIf { it.isNotBlank() },
+            captureControlLayout = enumOrDefault(p[Keys.captureControlLayout], d.captureControlLayout),
+            lensVariants = decodeLensVariants(p[Keys.lensVariants]),
+            controlArrangement = com.rawr.camera.model.ControlArrangement.decode(p[Keys.controlArrangement]),
             rawrBaseTone = rawrBaseTone,
             pipelineDiagnosticsEnabled = p[Keys.pipelineDiagnosticsEnabled] ?: d.pipelineDiagnosticsEnabled,
             experimentalZeroCopyEnabled = p[Keys.experimentalZeroCopyEnabled] ?: d.experimentalZeroCopyEnabled,
@@ -598,9 +603,12 @@ class SettingsPreferencesRepository(context: Context, private val defaults: Sett
             selectedFilmPresetId = p[Keys.selectedFilmPresetId],
             filmPresets = FilmSimCodec.decodePresets(p[Keys.filmPresets]),
             multiframeBaseFrameMode = enumOrDefault(p[Keys.multiframeBaseFrameMode], d.multiframeBaseFrameMode),
+            multiframeCpuAlign = enumOrDefault(p[Keys.multiframeCpuAlign], d.multiframeCpuAlign),
             multiframeChromaDenoise = p[Keys.multiframeChromaDenoise] ?: d.multiframeChromaDenoise,
             multiframeRextureNativeRgb = p[Keys.multiframeRextureNativeRgb] ?: d.multiframeRextureNativeRgb,
             multiframeRextureDetailRestore = p[Keys.multiframeRextureDetailRestore] ?: d.multiframeRextureDetailRestore,
+            multiframeRextureGrain = enumOrDefault(p[Keys.multiframeRextureGrain], d.multiframeRextureGrain),
+            multiframeRextureLongFrame = p[Keys.multiframeRextureLongFrame] ?: d.multiframeRextureLongFrame,
             multiframeTuning =
                 MultiframeTuning(
                     mergeAlgorithm = enumOrDefault(p[Keys.multiframeMergeAlgorithm], d.multiframeTuning.mergeAlgorithm)
@@ -693,8 +701,8 @@ class SettingsPreferencesRepository(context: Context, private val defaults: Sett
             rawrAe = RawrAeSettings(
                 enabled = p[Keys.rawrAeEnabled] ?: d.rawrAe.enabled,
                 nightLook = enumOrDefault(p[Keys.rawrAeNightLook], d.rawrAe.nightLook),
-                // 1/4 became 1/5 (the viewfinder's shutter cap); keep that choice.
-                maxShutter = enumOrDefault(p[Keys.rawrAeMaxShutter]?.let { if (it == "S4") "S5" else it }, d.rawrAe.maxShutter),
+                // Older builds stored the slowest shutter as a named choice.
+                maxShutterNs = p[Keys.rawrAeMaxShutterNs] ?: RawrShutterLimit.fromLegacyName(p[Keys.rawrAeMaxShutter]) ?: d.rawrAe.maxShutterNs,
                 balance = enumOrDefault(p[Keys.rawrAeBalance], d.rawrAe.balance),
                 digitalGain = enumOrDefault(p[Keys.rawrAeDigitalGain], d.rawrAe.digitalGain),
                 speed = enumOrDefault(p[Keys.rawrAeSpeed], d.rawrAe.speed),
@@ -744,6 +752,7 @@ class SettingsPreferencesRepository(context: Context, private val defaults: Sett
         p[Keys.maxPostGainId] = v.maxPostGainId
         p[Keys.autoMinFpsId] = v.autoMinFpsId
         p[Keys.controlSurfaceStyle] = v.controlSurfaceStyle.name
+        // Classic keeps Ed's Classic/Compact choice (his own app dropped it in #188).
         p[Keys.captureControlLayout] = v.captureControlLayout.name
         p[Keys.jpegEnabled] = v.jpegEnabled
         p[Keys.dngEnabled] = v.dngEnabled || !v.jpegEnabled
@@ -826,6 +835,10 @@ class SettingsPreferencesRepository(context: Context, private val defaults: Sett
         if (lensProfiles == null) p.remove(Keys.lensProfiles) else p[Keys.lensProfiles] = LensProfileCodec.encode(lensProfiles)
         val lastLensId = v.lastLensId
         if (lastLensId == null) p.remove(Keys.lastLensId) else p[Keys.lastLensId] = lastLensId
+        if (v.lensVariants.isEmpty()) p.remove(Keys.lensVariants)
+        else p[Keys.lensVariants] = JSONObject(v.lensVariants).toString()
+        if (v.controlArrangement == com.rawr.camera.model.ControlArrangement.Default) p.remove(Keys.controlArrangement)
+        else p[Keys.controlArrangement] = v.controlArrangement.encode()
         p[Keys.rawrToneRenderExposure] = v.rawrBaseTone.renderExposure
         p[Keys.rawrToneBlacks] = v.rawrBaseTone.blacks
         p[Keys.rawrToneShadows] = v.rawrBaseTone.shadows
@@ -850,9 +863,12 @@ class SettingsPreferencesRepository(context: Context, private val defaults: Sett
         }
         p[Keys.filmPresets] = FilmSimCodec.encodePresets(v.filmPresets)
         p[Keys.multiframeBaseFrameMode] = v.multiframeBaseFrameMode.name
+        p[Keys.multiframeCpuAlign] = v.multiframeCpuAlign.name
         p[Keys.multiframeChromaDenoise] = v.multiframeChromaDenoise
         p[Keys.multiframeRextureNativeRgb] = v.multiframeRextureNativeRgb
         p[Keys.multiframeRextureDetailRestore] = v.multiframeRextureDetailRestore
+        p[Keys.multiframeRextureGrain] = v.multiframeRextureGrain.name
+        p[Keys.multiframeRextureLongFrame] = v.multiframeRextureLongFrame
         // Noise-profile selection was removed (always burst-fitted).
         p.remove(Keys.multiframeNoiseProfile)
         p.remove(Keys.camera2NoiseModelEnabled)
@@ -947,7 +963,7 @@ class SettingsPreferencesRepository(context: Context, private val defaults: Sett
         p[Keys.aePriorityDisabled] = v.aePriorityDisabled
         p[Keys.rawrAeEnabled] = v.rawrAe.enabled
         p[Keys.rawrAeNightLook] = v.rawrAe.nightLook.name
-        p[Keys.rawrAeMaxShutter] = v.rawrAe.maxShutter.name
+        p[Keys.rawrAeMaxShutterNs] = v.rawrAe.maxShutterNs
         p[Keys.rawrAeBalance] = v.rawrAe.balance.name
         p[Keys.rawrAeDigitalGain] = v.rawrAe.digitalGain.name
         p[Keys.rawrAeSpeed] = v.rawrAe.speed.name
@@ -971,6 +987,16 @@ class SettingsPreferencesRepository(context: Context, private val defaults: Sett
 
     private inline fun <reified T : Enum<T>> enumOrDefault(raw: String?, default: T): T =
         raw?.let { value -> enumValues<T>().firstOrNull { it.name == value } } ?: default
+
+    private fun decodeLensVariants(raw: String?): Map<String, String> {
+        val variants = raw?.let { runCatching { JSONObject(it) }.getOrNull() } ?: return emptyMap()
+        return buildMap {
+            for (key in variants.keys()) {
+                val id = variants.opt(key) as? String ?: continue
+                if (key.isNotBlank() && id.isNotBlank()) put(key, id)
+            }
+        }
+    }
 
     private fun decodeArmedOverlays(p: Preferences, default: Set<OverlayMode>): Set<OverlayMode> {
         val raw = p[Keys.armedOverlays]
@@ -1219,6 +1245,9 @@ class SettingsPreferencesRepository(context: Context, private val defaults: Sett
         val bundledDcpVersion = intPreferencesKey("bundled_dcp_version")
         val lensProfiles = stringPreferencesKey("lens_profiles")
         val lastLensId = stringPreferencesKey("last_lens_id")
+        // Named for the layout it came from; kept so saved choices survive.
+        val lensVariants = stringPreferencesKey("prototype_lens_variants")
+        val controlArrangement = stringPreferencesKey("capture_control_arrangement")
         val rawrToneRenderExposure = floatPreferencesKey("profile_tone_rawr_render_exposure")
         val rawrToneBlacks = floatPreferencesKey("profile_tone_rawr_blacks")
         val rawrToneShadows = floatPreferencesKey("profile_tone_rawr_shadows")
@@ -1240,9 +1269,12 @@ class SettingsPreferencesRepository(context: Context, private val defaults: Sett
         val filmPresets = stringPreferencesKey("film_presets")
         val agxLooks = stringPreferencesKey("agx_looks")
         val multiframeBaseFrameMode = stringPreferencesKey("multiframe_base_frame_mode")
+        val multiframeCpuAlign = stringPreferencesKey("multiframe_cpu_align")
         val multiframeChromaDenoise = booleanPreferencesKey("multiframe_chroma_denoise")
         val multiframeRextureNativeRgb = booleanPreferencesKey("multiframe_rexture_native_rgb")
         val multiframeRextureDetailRestore = booleanPreferencesKey("multiframe_rexture_detail_restore")
+        val multiframeRextureGrain = stringPreferencesKey("multiframe_rexture_grain")
+        val multiframeRextureLongFrame = booleanPreferencesKey("multiframe_rexture_long_frame")
         val camera2NoiseModelEnabled = booleanPreferencesKey("camera2_noise_model_enabled")
         val multiframeNoiseProfile = stringPreferencesKey("multiframe_noise_profile")
         val multiframeMergeAlgorithm = stringPreferencesKey("multiframe_merge_algorithm")
@@ -1340,6 +1372,7 @@ class SettingsPreferencesRepository(context: Context, private val defaults: Sett
         val rawrAeEnabled = booleanPreferencesKey("capture_rawr_ae_enabled")
         val rawrAeNightLook = stringPreferencesKey("capture_rawr_ae_night_look")
         val rawrAeMaxShutter = stringPreferencesKey("capture_rawr_ae_max_shutter")
+        val rawrAeMaxShutterNs = longPreferencesKey("capture_rawr_ae_max_shutter_ns")
         val rawrAeBalance = stringPreferencesKey("capture_rawr_ae_balance")
         val rawrAeDigitalGain = stringPreferencesKey("capture_rawr_ae_digital_gain")
         val rawrAeSpeed = stringPreferencesKey("capture_rawr_ae_speed")

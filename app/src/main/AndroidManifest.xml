@@ -99,6 +99,14 @@
             android:screenOrientation="portrait"
             android:theme="@android:style/Theme.DeviceDefault.NoActionBar"
             tools:ignore="LockedOrientationActivity,DiscouragedApi" />
+        <!-- Rawr 17U fork: multi-lens camera (test), the 17U's three rear lenses at once (idea: Tadi Channel). -->
+        <activity
+            android:name=".multi.MultiLensActivity"
+            android:exported="true"
+            android:label="Rawr Multi"
+            android:screenOrientation="portrait"
+            android:theme="@android:style/Theme.DeviceDefault.NoActionBar"
+            tools:ignore="LockedOrientationActivity,DiscouragedApi" />
         <activity
             android:name=".MainActivity"
             android:screenOrientation="portrait"

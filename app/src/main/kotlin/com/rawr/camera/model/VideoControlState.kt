@@ -8,7 +8,9 @@ data class VideoControlState(
     val busy: Boolean = false,
     val status: String = "REC",
     val timing: VideoTimingState? = null,
-    val audio: com.rawr.camera.video.VideoAudioInput = com.rawr.camera.video.VideoAudioInput()
+    val audio: com.rawr.camera.video.VideoAudioInput = com.rawr.camera.video.VideoAudioInput(),
+    /** Rawr 17U fork: the recording's data rate (video + sound) for the time left on storage; 0 = not known (RAW). */
+    val dataMbps: Float = 0f
 )
 
 data class VideoTimingState(

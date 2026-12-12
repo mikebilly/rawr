@@ -110,7 +110,13 @@ CameraControlState readInitialCameraControlState(const ACameraMetadata* characte
     // Lens profile opt-in: request past the advertised bounds.
     if (route.exposure.extended && caps.sensitivityMax > 0 && caps.exposureTimeMaxNs > 0) {
         caps.extendedExposure = true;
-        caps.sensitivityMax = std::max(caps.sensitivityMax, std::min(route.exposure.isoMax, kExtendedIsoMax));
+        // Rawr 17U fork: a "Highest ISO" below the advertised one still caps it (NIGHT turns the extended shutter on
+        // for every lens; a dual-gain mode's lower ISO ceiling must stay).
+        if (route.exposure.isoMax > 0 && route.exposure.isoMax < caps.sensitivityMax &&
+            route.exposure.isoMax >= caps.sensitivityMin)
+            caps.sensitivityMax = route.exposure.isoMax;
+        else
+            caps.sensitivityMax = std::max(caps.sensitivityMax, std::min(route.exposure.isoMax, kExtendedIsoMax));
         caps.exposureTimeMaxNs =
             std::max(caps.exposureTimeMaxNs, std::min(route.exposure.shutterMaxNs, kExtendedShutterMaxNs));
         caps.maxFrameDurationNs = std::max(caps.maxFrameDurationNs, caps.exposureTimeMaxNs);

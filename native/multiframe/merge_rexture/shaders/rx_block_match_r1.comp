@@ -1,11 +1,9 @@
 #version 450
+#extension GL_EXT_control_flow_attributes : require
 #extension GL_GOOGLE_include_directive : enable
-// Rexture alignment, finest level: rx_block_match specialised to tile 16, radius 1, metric 0 (L1, zero outside the image) and
-// the production tie rule (plain fp32 sums, first minimum in (sy, sx) scan order). The general shader runs 128 threads per tile
-// of which only the 9 candidates compute; this one packs TPW tiles into a workgroup (3, see kBmR1TilesPerGroup in the recorder), one
-// thread per (tile, candidate). Every
-// candidate is still summed sequentially in the same (py, px) order from the same shared copies, so the results are bit-identical.
-// Tiles of mode != 2 are skipped as before. Verification builds (exactTies) keep using rx_block_match.
+// Finest-level block matching: nine L1 candidates per 16x16 reference tile.
+// A 32-lane group scores three tiles. The nine lanes for a tile read the same
+// reference pixels and share an 18x18 moving window, padded to whole vec4s.
 #include "rx_common.glsl"
 
 layout(local_size_x = 32) in;
@@ -17,10 +15,10 @@ layout(set = 0, binding = 4, r32f) writeonly uniform image2D costI;
 layout(push_constant) uniform P { int ts, radius, metric, exactTies; } p;
 
 const int TS = 16, R = 1, W = TS + 2 * R, N = 2 * R + 1, CAND = N * N, TPW = 3;
-const int REF_N = TS * TS, MOV_N = W * W;
+const int MOV_GROUPS_PER_ROW = (W + 3) / 4;
+const int MOV_GROUPS_PER_TILE = W * MOV_GROUPS_PER_ROW;
 
-shared float sRef[TPW * REF_N];
-shared float sMov[TPW * MOV_N];
+shared vec4 sMov[TPW * MOV_GROUPS_PER_TILE];
 shared float sCost[TPW * CAND];
 shared ivec2 sTile[TPW];
 shared ivec2 sW0[TPW];
@@ -30,6 +28,13 @@ shared bool sValid[TPW];
 float sampleMov(ivec2 q, ivec2 n) {
     if (any(lessThan(q, ivec2(0))) || any(greaterThanEqual(q, n))) return 0.0;
     return imageLoad(movI, q).x;
+}
+
+vec4 loadRef4(ivec2 q) {
+    return vec4(imageLoad(refI, q).x,
+                imageLoad(refI, q + ivec2(1, 0)).x,
+                imageLoad(refI, q + ivec2(2, 0)).x,
+                imageLoad(refI, q + ivec2(3, 0)).x);
 }
 
 void main() {
@@ -61,24 +66,37 @@ void main() {
     for (int k = 0; k < TPW; ++k) any0 = any0 || sValid[k];
     if (!any0) return;                                      // uniform per workgroup
     const ivec2 movSize = imageSize(movI);
-    for (int i = tid; i < TPW * REF_N; i += 32) {
-        const int k = i / REF_N, j = i % REF_N;
-        if (sValid[k]) sRef[i] = imageLoad(refI, sTile[k] * TS + ivec2(j % TS, j / TS)).x;
-    }
-    for (int i = tid; i < TPW * MOV_N; i += 32) {
-        const int k = i / MOV_N, j = i % MOV_N;
-        if (sValid[k]) sMov[i] = sampleMov(sW0[k] + ivec2(j % W, j / W), movSize);
+    for (int i = tid; i < TPW * MOV_GROUPS_PER_TILE; i += 32) {
+        const int k = i / MOV_GROUPS_PER_TILE, j = i % MOV_GROUPS_PER_TILE;
+        if (sValid[k]) {
+            const ivec2 q = sW0[k] + ivec2(4 * (j % MOV_GROUPS_PER_ROW), j / MOV_GROUPS_PER_ROW);
+            sMov[i] = vec4(sampleMov(q, movSize),
+                           sampleMov(q + ivec2(1, 0), movSize),
+                           sampleMov(q + ivec2(2, 0), movSize),
+                           sampleMov(q + ivec2(3, 0), movSize));
+        }
     }
     barrier();
     const int k = tid / CAND, c = tid % CAND;
     if (k < TPW && sValid[k]) {
         const int sy = c / N, sx = c % N;
         float acc = 0.0;
-        for (int py = 0; py < TS; ++py)
-            for (int px = 0; px < TS; ++px) {
-                float e = sRef[k * REF_N + py * TS + px] - sMov[k * MOV_N + (py + sy) * W + px + sx];
-                acc += abs(e);
+        const ivec2 origin = sTile[k] * TS;
+        for (int py = 0; py < TS; ++py) {
+            const int row = (k * W + sy + py) * MOV_GROUPS_PER_ROW;
+            vec4 left = sMov[row];
+            [[unroll]] for (int g = 0; g < TS / 4; ++g) {
+                const vec4 right = sMov[row + g + 1];
+                const vec4 moving = sx == 0 ? left : (sx == 1 ? vec4(left.yzw, right.x) : vec4(left.zw, right.xy));
+                const vec4 error = abs(loadRef4(origin + ivec2(4 * g, py)) - moving);
+                // Preserve the scalar matcher's row-major FP32 sum and tie ordering.
+                acc += error.x;
+                acc += error.y;
+                acc += error.z;
+                acc += error.w;
+                left = right;
             }
+        }
         sCost[k * CAND + c] = acc;
     }
     barrier();

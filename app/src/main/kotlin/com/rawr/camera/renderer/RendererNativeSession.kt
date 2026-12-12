@@ -33,6 +33,8 @@ internal class RendererNativeSession(private val context: Context, private val s
         return try { RendererNative.render(current, recipe, width, height, fd, crop, fullWidth, fullHeight) }
         finally { synchronized(cancellationLock) { refinementRunning = false } }
     }
+    fun linearDng(job: RenderJob, recipe: String, fd: Int, wallClockMillis: Long, utcOffsetMinutes: Int): String =
+        RendererNative.linearDng(open(job), recipe, fd, wallClockMillis, utcOffsetMinutes)
     fun cancelRefinement() = synchronized(cancellationLock) {
         if (refinementRunning && handle != 0L) RendererNative.cancel(handle)
     }

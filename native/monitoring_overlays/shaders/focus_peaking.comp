@@ -5,7 +5,7 @@ layout(set = 0, binding = 0, rgba8) uniform readonly image2D inputImage;
 layout(set = 0, binding = 1, rgba8) uniform image2D overlayImage;
 layout(std140, set = 0, binding = 2) uniform FocusParams {
     vec4 color;
-    vec4 controls;  // sensitivity, absoluteNoiseFloor, normalizationFloor, unused
+    vec4 controls;  // sensitivity, absoluteNoiseFloor, normalizationFloor, detailScale (from apos-fandango's rawr-xiaomi14u)
     uvec4 meta;     // width, height, compose, enabled
 }
 pc;
@@ -40,7 +40,7 @@ float scoreAt(int x, int y) {
     float localMean = (abs(n00) + abs(n01) + abs(n02) + abs(n10) + abs(c) + abs(n12) + abs(n20) + abs(n21) + abs(n22));
     localMean *= 1.0 / 9.0;
     float floorv = max(pc.controls.y, 0.0) * (1.0 + 0.5 * sqrt(max(localMean, 0.0)));
-    return max(0.0, hf - floorv) / (localMean + max(pc.controls.z, 1e-6));
+    return max(0.0, hf - floorv) / (localMean + max(pc.controls.z, 1e-6)) * max(pc.controls.w, 1.0);
 }
 
 float alphaFromScore(float score) {

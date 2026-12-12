@@ -194,6 +194,7 @@ std::vector<unsigned char> buildExif(const JpegCaptureContext& c, std::uint32_t 
     if (c.maxApertureValue) exif.push_back({0x9205, 5, 1, rationalData(*c.maxApertureValue)});
     if (c.sensitivity > 0 && c.sensitivity <= 65535)
         exif.push_back({0x8827, 3, 1, shortData(static_cast<std::uint16_t>(c.sensitivity))});
+    if (c.exifFlash) exif.push_back({0x9209, 3, 1, shortData(*c.exifFlash)});
     const auto version = std::max(c.sourceExifVersion.value_or(
         (c.gps || c.level) ? std::array<uint8_t, 4>{'0', '3', '0', '0'} : std::array<uint8_t, 4>{'0', '2', '3', '2'}),
         std::array<uint8_t, 4>{'0', '2', '3', '1'});

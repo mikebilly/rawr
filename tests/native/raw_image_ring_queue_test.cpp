@@ -10,6 +10,8 @@ namespace {
 uintptr_t nextHandle = 1;
 int images = 0, memories = 0, views = 0, allocations = 0;
 int failAllocation = -1;
+int imageCopies = 0, bufferCopies = 0;
+uint32_t lastBufferRowLength = 0, lastBufferExtentW = 0;
 template <class T>
 T handle() {
     return reinterpret_cast<T>(nextHandle++);
@@ -53,7 +55,13 @@ VKAPI_ATTR void VKAPI_CALL vkCmdPipelineBarrier(VkCommandBuffer, VkPipelineStage
                                                 VkDependencyFlags, uint32_t, const VkMemoryBarrier*, uint32_t,
                                                 const VkBufferMemoryBarrier*, uint32_t, const VkImageMemoryBarrier*) {}
 VKAPI_ATTR void VKAPI_CALL vkCmdCopyImage(VkCommandBuffer, VkImage, VkImageLayout, VkImage, VkImageLayout, uint32_t,
-                                          const VkImageCopy*) {}
+                                          const VkImageCopy*) { ++imageCopies; }
+VKAPI_ATTR void VKAPI_CALL vkCmdCopyBufferToImage(VkCommandBuffer, VkBuffer, VkImage, VkImageLayout, uint32_t,
+                                                  const VkBufferImageCopy* regions) {
+    ++bufferCopies;
+    lastBufferRowLength = regions->bufferRowLength;
+    lastBufferExtentW = regions->imageExtent.width;
+}
 }
 int main() {
     using rawr::zsl_ring::RawImageRing;
@@ -117,6 +125,23 @@ int main() {
         auto accepted = ring.snapshot();
         ring.discardUnsubmitted(2);  // A retired/pinned capture cannot be discarded.
         assert(accepted->gpuImage(2) && ring.frameCount() == 1);
+    }
+    assert(images == 0 && memories == 0 && views == 0);
+    {
+        // A buffer-direct frame fills the ring straight from the import buffer: one buffer copy, no image copy,
+        // honouring the camera's row stride; slot choice and pin rules are the image push's.
+        RawImageRing ring(physical, device, 4, 4, 1);
+        auto buffer = handle<VkBuffer>();
+        const int imageBefore = imageCopies;
+        assert(ring.recordPushFromBuffer(command, 1, 1000, buffer, 8));
+        assert(bufferCopies == 1 && imageCopies == imageBefore);
+        assert(lastBufferRowLength == 8 && lastBufferExtentW == 4);
+        assert(!ring.recordPushFromBuffer(command, 2, 2000, buffer, 8));  // only slot still in flight: dropped
+        assert(!ring.recordPushFromBuffer(command, 3, 3000, VK_NULL_HANDLE, 8));
+        ring.markReady(1);
+        assert(ring.recordPushFromBuffer(command, 2, 2000, buffer, 8));  // ready, unpinned: reused
+        ring.markReady(2);
+        assert(ring.frameCount() == 1 && ring.snapshot()->gpuImage(2));
     }
     assert(images == 0 && memories == 0 && views == 0);
     failAllocation = allocations + 2;

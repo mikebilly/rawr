@@ -99,6 +99,8 @@ extern "C" JNIEXPORT jlong JNICALL Java_com_rawr_camera_video_NativeAvEngine_nat
         settings.apv = rawrcam::video::apvSelected();
         if (settings.apv)
             settings.apvBitrate = rawrcam::video::resolvedApvBitrate(settings.width, settings.height, settings.fps);
+        // Rawr 17U fork: Dolby Vision 8.4 (Settings > Video > Codec: DV); the recorder applies it to HDR HLG only.
+        settings.dolbyVision = !settings.apv && rawrcam::video::dolbyVisionSelected();
         auto instance = std::make_unique<NativeAvRecorder>(fd, settings);
         ownsFd = true;
         instance->start();
@@ -113,6 +115,11 @@ extern "C" JNIEXPORT jlong JNICALL Java_com_rawr_camera_video_NativeAvEngine_nat
 extern "C" JNIEXPORT void JNICALL Java_com_rawr_camera_video_NativeAvEngine_nativeSetCodec(JNIEnv*, jobject,
                                                                                           jboolean apv, jint apvBppHundredths) {
     rawrcam::video::setApvChoice(apv, apvBppHundredths);
+}
+
+extern "C" JNIEXPORT void JNICALL Java_com_rawr_camera_video_NativeAvEngine_nativeSetDolbyVision(JNIEnv*, jobject,
+                                                                                                jboolean dolbyVision) {
+    rawrcam::video::setDolbyVisionChoice(dolbyVision);
 }
 
 extern "C" JNIEXPORT jintArray JNICALL

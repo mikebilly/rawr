@@ -52,6 +52,10 @@ class SessionEngine {
     // Camera-domain surface used by the C-API forwards. All locking and
     // cross-domain sequencing stay inside the called methods.
     [[nodiscard]] rawrcam::camera::CameraControlSurface& cameraControls() noexcept { return cameraControls_; }
+    // Rawr 17U fork, lens switch while recording: whether the lens's RAW fills the recording's frame (always when
+    // not recording, or when its size is not known), and the start of a switch (its pause is not counted as drops).
+    bool videoLensFits(const std::string& lensId);
+    void noteLensSwitch(const std::string& lensId);
     // Demotes a RAW reader that never delivered a frame to CPU-only usage and
     // restarts the session. Call on the serial lane before tickSession().
     void tickRawReaderUsage();
@@ -151,7 +155,12 @@ class SessionEngine {
     void setPersistentEngineEnabled(bool enabled);
     // longFrames: HDR+ Bracketed post-shutter frames planned after these
     // maxFrames burst frames; frozen as burst frames when they would be skipped.
-    uint32_t prepareExperimentalMultiframe(uint32_t maxFrames, uint32_t longFrames = 0u);
+    // rextureLongFrame: Rexture's post-shutter long frames (Ed's #180).
+    uint32_t prepareExperimentalMultiframe(uint32_t maxFrames, uint32_t longFrames = 0u, bool rextureLongFrame = false);
+    // From apos-fandango's rawr-xiaomi14u (flash, Dec 5): 0 off, 1 auto, 2 on, 3 torch.
+    void setFlashMode(int mode);
+    // From apos-fandango's rawr-xiaomi14u (Night): ends a long-exposure burst now; the frames already in are merged.
+    bool stopLongExposureBurst();
     uint64_t startPreparedMultiframeCapture(rawrcam::encoding::dng::DngCaptureContext baseDng,
                                             rawrcam::encoding::dng::DngCaptureContext mergedDng,
                                             rawrcam::capture::JpegCaptureRequest mergedJpeg, bool dumpRzslRequested,
@@ -279,6 +288,15 @@ class SessionEngine {
             consumeIngress(std::move(event), drops);
         }};
     std::atomic<uint64_t> videoIngressDrops_{0};
+    // Rawr 17U fork, lens switch while recording: frames lost while the camera reopens are the switch's pause, not
+    // drops. From the old lens's reader going away until shortly after the new lens is configured they are set
+    // aside (mu_).
+    uint64_t lensSwitchDrops_ = 0;
+    uint32_t lensSwitches_ = 0;
+    std::optional<uint64_t> lensSwitchDropBase_;
+    int64_t lensSwitchUntilMs_ = 0;
+    uint64_t videoDropTotalLocked();
+    void settleLensSwitchDropsLocked();
     uint64_t ingressSlowReports_ = 0;
     std::string filesDir_;
 
@@ -396,9 +414,18 @@ class SessionEngine {
     // Merged mode on a capture-stream lens: requests a burst of full-size
     // stills, waits for them, uploads them and prepares the merge. Frames, or 0.
     uint32_t prepareFullSizeBurst(uint32_t maxFrames);
+    // Rawr 17U fork: the same for a lens whose photo stream returns its frame in the buffer's top-left corner
+    // (photoKeepsCorner): each frame keeps that corner. Kept apart from Ed's burst (session/SessionCornerBurst.cpp).
+    uint32_t prepareCornerBurst(uint32_t maxFrames);
     // Long shutter on a viewfinder-stream lens: a burst of post-shutter
     // frames at that shutter, adopted as the prepared merge (0: none).
+    std::mutex longBurstMu_;
+    std::weak_ptr<rawrcam::capture::multiframe::BracketCollector> longBurstCollector_;
     uint32_t prepareLongExposureBurst(uint32_t maxFrames, int64_t exposureTimeNs);
+    uint32_t prepareFlashBurst(uint32_t maxFrames);
+    uint32_t adoptCollectedBurst(const std::shared_ptr<rawrcam::capture::multiframe::BracketCollector>& collector,
+                                 std::chrono::steady_clock::time_point deadline, const char* label,
+                                 std::chrono::milliseconds idle = std::chrono::milliseconds(0));
     uint64_t nextFullSizeBurstTag_ = 1ull << 62;  // apart from photo request ids
     // A capture-stream lens: photos come only from its full-size stills, never a binned viewfinder frame.
     bool fullSizeStillsOnly();

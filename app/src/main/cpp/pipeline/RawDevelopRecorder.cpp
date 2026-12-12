@@ -1,6 +1,7 @@
 #include "pipeline/RawDevelopRecorder.h"
 
 #include "video/ContextKeptArea.h"
+#include "camera/DigitalZoom.h"
 #include "video/VideoResamplePolicy.h"
 
 #include <vulkan/vulkan.h>
@@ -186,6 +187,7 @@ RawDevelopRecordResult RawDevelopRecorder::record(const RawDevelopRecordInput& i
         separateTransferReference ? VK_ACCESS_SHADER_READ_BIT
                                   : (rawTransferCopy ? VK_ACCESS_TRANSFER_READ_BIT : VK_ACCESS_SHADER_READ_BIT);
 
+    bool multiframePushed = false;
     acquireRawInputImage(slot.command, in.raw, in.queueFamily, rawReadStage, rawReadAccess);
     if (separateTransferReference) {
         rawrcam::vulkan::acquireForeignImage(slot.command, in.raw.referenceTransferImage, in.queueFamily,
@@ -225,7 +227,7 @@ RawDevelopRecordResult RawDevelopRecorder::record(const RawDevelopRecordInput& i
         performance_.markOverlayDone(slot.command, in.slotIndex);
         performance_.markPresentationDone(slot.command, in.slotIndex);
         performance_.markFrameDone(slot.command, in.slotIndex);
-        return {rawReadStage};
+        return {rawReadStage, multiframePushed};
     }
 
     VkImageView rawPreviewInputView = in.raw.view;
@@ -249,6 +251,8 @@ RawDevelopRecordResult RawDevelopRecorder::record(const RawDevelopRecordInput& i
     // AHB row stride: the R16 image import can bind yet sample with the
     // driver's own pitch (e.g. 4096 for 4080-px rows), striping the ring.
     const bool bridgeFromBuffer = in.diagnosticMode == 0u && useBufferDirect;
+    // The ring can read the import buffer itself: no bridge copy at all (the bridge exists only to feed the ring here).
+    const bool ringFromBuffer = bridgeFromBuffer && in.multiframeEnabled && static_cast<bool>(in.pushMultiframeFromBuffer);
     if (useBufferDirect) {
         // Imported camera memory was written externally; make it visible to
         // the bridge copy and the compute stages that read it below. Covers
@@ -283,7 +287,15 @@ RawDevelopRecordResult RawDevelopRecorder::record(const RawDevelopRecordInput& i
         }
         if (in.diagnosticMode == 15u && in.raw.copyBufferAvailable)
             integrityProbe_.beginProductionRawBenchmark(slot.command, in.slotIndex);
-        if (skipBridgeCopy || bridgeMissingPreviewOnly) {
+        if (ringFromBuffer) {
+            in.pushMultiframeFromBuffer(in.raw.importBuffer, in.raw.importBufferStridePixels);
+            multiframePushed = true;
+            if (auditSubmitCount < 3u && audit_) {
+                audit_("MULTIFRAME_RING_FROM_BUFFER generation=" + std::to_string(in.generation) +
+                       " timestampNs=" + std::to_string(in.timestampNs) +
+                       " stridePixels=" + std::to_string(in.raw.importBufferStridePixels) + " bridgeSkipped=true");
+            }
+        } else if (skipBridgeCopy || bridgeMissingPreviewOnly) {
             if (auditSubmitCount < 3u && audit_) {
                 if (bridgeMissingPreviewOnly) {
                     audit_("MULTIFRAME_BRIDGE_MISSING generation=" + std::to_string(in.generation) +
@@ -338,7 +350,8 @@ RawDevelopRecordResult RawDevelopRecorder::record(const RawDevelopRecordInput& i
         }
         // Without the bridge the owned copy is stale; point image consumers
         // at the fresh import (compute stages read the buffer instead).
-        rawPreviewInputView = (skipBridgeCopy || bridgeMissingPreviewOnly) ? in.raw.view : slot.rawCopy.view;
+        rawPreviewInputView =
+            (skipBridgeCopy || bridgeMissingPreviewOnly || ringFromBuffer) ? in.raw.view : slot.rawCopy.view;
     }
     if (bufferImportParity && in.raw.importBufferAvailable) {
         integrityProbe_.recordBufferImportParity(slot.command, slot.rawCopy.view, in.raw.importBuffer,
@@ -367,7 +380,7 @@ RawDevelopRecordResult RawDevelopRecorder::record(const RawDevelopRecordInput& i
         performance_.markOverlayDone(slot.command, in.slotIndex);
         performance_.markPresentationDone(slot.command, in.slotIndex);
         performance_.markFrameDone(slot.command, in.slotIndex);
-        return {rawReadStage};
+        return {rawReadStage, multiframePushed};
     }
 
     raw_preview::RawFrameParameters params{};
@@ -478,7 +491,7 @@ RawDevelopRecordResult RawDevelopRecorder::record(const RawDevelopRecordInput& i
     if (in.sceneExposureEnabled && in.diagnosticMode == 0u) {
         recordSceneExposure(slot.command, in.slotIndex, slot.linear.view, in.previewWidth, in.previewHeight,
                             in.sensorToLinearSrgb, in.whiteBalance, in.sceneSpot, in.sceneWeighting, in.sceneFocus,
-                            in.sceneSample);
+                            in.sceneSample, in.meterScale);
     }
 
     if (in.diagnosticMode == 0u && in.metadata.cameraContext && in.metadata.cameraContext->dcpProfile) {
@@ -546,6 +559,10 @@ RawDevelopRecordResult RawDevelopRecorder::record(const RawDevelopRecordInput& i
         filmRecord.frameSlot = in.slotIndex;
         filmRecord.look = in.filmLook;
         filmRecord.timeSec = static_cast<double>(in.timestampNs) / 1e9;
+        // Realtime only: diffusion components move to the reduced-resolution
+        // blur 4x sooner (-27% frame time on the heavy look, <=2/255 change).
+        // Stills keep the exact path (bias 1).
+        filmRecord.diffusionDownsampleBias = 4.0f;
         filmRecord.look.filmExposureEv = rawrcam::color::filmExposureEv(in.filmLook, in.tonemapParams.aePostGain,
                                                                 in.tonemapParams.exposureEV);
         filmRecord.adaptiveTone = {in.tonemapParams.adaptiveTone.liftEv, in.tonemapParams.adaptiveTone.keyEv,
@@ -681,6 +698,9 @@ RawDevelopRecordResult RawDevelopRecorder::record(const RawDevelopRecordInput& i
                 }
             }
         }
+        // Peaking reads the look image, which ran at 1/lookDivisor and was upscaled: tell it how much
+        // (from apos-fandango's rawr-xiaomi14u 13ca6b92).
+        scopeFrame.focusDetailScale = static_cast<float>(lookDivisor);
         monitor_.recordOverlays(scopeFrame);
     }
 
@@ -771,6 +791,26 @@ RawDevelopRecordResult RawDevelopRecorder::record(const RawDevelopRecordInput& i
                                                                in.previewHeight);
         }
     }
+    // Rawr 17U fork: digital zoom (camera/DigitalZoom.h): the centre 1/zoom of whatever the screen would show.
+    if (in.diagnosticMode == 0u && in.previewWidth >= 2 && in.previewHeight >= 2) {
+        const float zoom = rawrcam::camera::currentDigitalZoom();
+        if (zoom > 1.0f) {
+            auto base = previewCrop;
+            if (base.width == 0) {
+                base.x = 0;
+                base.y = 0;
+                base.width = uint32_t(in.previewWidth);
+                base.height = uint32_t(in.previewHeight);
+            }
+            const uint32_t w = std::max(2u, uint32_t(float(base.width) / zoom) & ~1u);
+            const uint32_t h = std::max(2u, uint32_t(float(base.height) / zoom) & ~1u);
+            base.x += ((base.width - w) / 2u) & ~1u;
+            base.y += ((base.height - h) / 2u) & ~1u;
+            base.width = w;
+            base.height = h;
+            previewCrop = base;
+        }
+    }
     // Framing matches the undistorted photo or recording (Kotlin sends the
     // current mode's setting); diagnostics show the sensor image as is. The
     // idle video crop zooms like the recorder, which only demosaics the crop.
@@ -801,7 +841,7 @@ RawDevelopRecordResult RawDevelopRecorder::record(const RawDevelopRecordInput& i
     monitor_.present(presented, previewCrop.x, previewCrop.y, previewCrop.width, previewCrop.height);
     performance_.markPresentationDone(slot.command, in.slotIndex);
     performance_.markFrameDone(slot.command, in.slotIndex);
-    return {rawReadStage};
+    return {rawReadStage, multiframePushed};
 }
 
 std::array<float, 9> RawDevelopRecorder::composeCameraToAp1(const std::array<float, 9>& matrix) {
@@ -814,7 +854,7 @@ void RawDevelopRecorder::recordSceneExposure(VkCommandBuffer command, uint32_t f
                                              const std::array<float, 4>& wb,
                                              const std::array<float, 4>& spot, uint32_t weighting,
                                              const std::array<float, 4>& focus,
-                                             const std::array<float, 4>& sample) const {
+                                             const std::array<float, 4>& sample, float inputScale) const {
     // Luma row = AP1 luma . camera->AP1 (column-major), the same working
     // space the render applies its gain in. White is the WB ceiling.
     constexpr std::array<float, 3> ap1Luma{0.2722287168f, 0.6740817658f, 0.0536895174f};
@@ -826,7 +866,7 @@ void RawDevelopRecorder::recordSceneExposure(VkCommandBuffer command, uint32_t f
     float whiteLuma = 0.0f;
     for (size_t c = 0; c < 3; ++c) whiteLuma += lumaRow[c] * ceilings[c];
     monitor_.recordSceneExposure(command, frameSlot, view, width, height, lumaRow, 0.9f * whiteLuma, spot, weighting,
-                                 ceilings, focus, sample);
+                                 ceilings, focus, sample, inputScale);
 }
 
 void RawDevelopRecorder::recordVideoScopes(VkCommandBuffer command, uint32_t slot, VkImageView view, VkImage image,

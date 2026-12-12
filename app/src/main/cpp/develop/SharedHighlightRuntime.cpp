@@ -55,6 +55,7 @@ void SharedHighlightRuntime::configure(const rawrcam::vulkan::VulkanContext& con
         return;
     }
     physicalDevice_ = context.physicalDevice();
+    float16Compute_ = context.float16ComputeEnabled();
     device_ = context.device();
     queue_ = queueOverride ? queueOverride : context.queue();
     queueFamily_ = context.queueFamily();
@@ -774,6 +775,7 @@ void SharedHighlightRuntime::releaseOutput() noexcept {
 void SharedHighlightRuntime::reset() noexcept {
     destroyWorkspaceResources(false);
     physicalDevice_ = VK_NULL_HANDLE;
+    float16Compute_ = false;
     device_ = VK_NULL_HANDLE;
     queue_ = VK_NULL_HANDLE;
     queueFamily_ = 0;

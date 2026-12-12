@@ -102,6 +102,8 @@ static void layout(VkCommandBuffer cmd, VkImage image, VkImageLayout from, VkIma
 int main(int argc, char** argv) {
     try {
         std::string in, out, spvDir;
+        bool halfScratch = false, fast = false;
+        uint32_t fastTile = 1024;
         uint32_t W = 0, H = 0, pattern = 0, slots = 8;
         bool profile = false;
         bool floatInput = false;
@@ -123,6 +125,9 @@ int main(int argc, char** argv) {
             else if (a == "--slots") slots = uint32_t(std::stoul(next()));
             else if (a == "--profile") profile = std::stoi(next()) != 0;
             else if (a == "--spv-dir") spvDir = next();
+            else if (a == "--half-scratch") halfScratch = true;
+            else if (a == "--fast") fast = true;
+            else if (a == "--fast-tile") fastTile = uint32_t(std::stoul(next()));
             else if (a == "--float-input") floatInput = true;
             else if (a == "--wb") {
                 for (auto& g : wb) g = std::stof(next());
@@ -131,7 +136,7 @@ int main(int argc, char** argv) {
         if (in.empty() || out.empty() || !W || !H || !(white > black))
             throw std::runtime_error(
                 "usage: amaze_validate --cfa raw.u16 --out rgb.f32 --width W --height H --black B --white W "
-                "[--pattern 0..3] [--wb r g b] [--slots N] [--profile 0|1] [--spv-dir DIR] [--float-input]");
+                "[--pattern 0..3] [--wb r g b] [--slots N] [--profile 0|1] [--spv-dir DIR] [--float-input] [--half-scratch] [--fast] [--fast-tile N]");
 
         // Packed {R,G1,G2,B}: same component mapping as amaze_tile.glsl.
         auto raw = readBytes(in);
@@ -205,6 +210,9 @@ int main(int argc, char** argv) {
         cfg.height = H;
         cfg.pattern = amaze::BayerPattern(pattern);
         cfg.tileSlots = slots;
+        cfg.halfScratch = halfScratch;
+        cfg.fast = fast;
+        cfg.fastTile = fastTile;
         cfg.inputMode = floatInput ? amaze::InputMode::NormalizedFloatBuffer : amaze::InputMode::PackedCfaRgba16fImage;
         amaze::VulkanContext vc{};
         vc.physicalDevice = c.pd;
@@ -263,18 +271,18 @@ int main(int argc, char** argv) {
                 ck(vkGetQueryPoolResults(c.dev, queries, 0, uint32_t(t.size()), t.size() * 8, t.data(), 8,
                                          VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WAIT_BIT),
                    "query results");
-                std::vector<double> perPass(19, 0.0);
+                std::vector<double> perPass(17, 0.0);
                 double total = 0;
                 for (size_t i = 0; i < hookPass.size(); ++i) {
                     const double ms = double(t[i + 1] - t[i]) * double(props.limits.timestampPeriod) / 1e6;
                     perPass[hookPass[i]] += ms;
                     total += ms;
                 }
-                static const char* names[19] = {"import", "gradients", "candidates", "choose", "cddiff", "weights",
+                static const char* names[17] = {"import", "gradients", "candidates", "choose", "weights",
                                                 "nyquist", "nyquist_vote", "area", "hvwt_seq", "green", "refine",
-                                                "diagonal", "pmwt_seq", "rbint", "correct", "chroma", "finish", "export"};
-                for (int i = 0; i < 19; ++i) std::cout << "PASS " << names[i] << " " << perPass[i] << "\n";
-                std::cout << "PASS_TOTAL " << total << " batches=" << hookPass.size() / 19 << "\n";
+                                                "diagonal", "pmwt_seq", "rbint", "correct", "chroma", "finish"};
+                for (int i = 0; i < 17; ++i) std::cout << "PASS " << names[i] << " " << perPass[i] << "\n";
+                std::cout << "PASS_TOTAL " << total << " batches=" << hookPass.size() / 17 << "\n";
             }
             std::cout << "run" << run << "_ms="
                       << std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count()

@@ -15,11 +15,12 @@
 #include <stdexcept>
 #include <string>
 #include <utility>
+#if defined(__ANDROID__)
+#include <sys/system_properties.h>
+#endif
 namespace rawr::raw_gpu_pipeline {
 namespace {
 constexpr std::uint32_t kTimestampQueryCapacity = 64u;
-// Rexture frames at or above this many pixels prefetch the next companion during the merge of the current one.
-constexpr std::uint64_t kPrefetchMinPixels = 16'000'000;
 void check(VkResult r, const char* what) {
     if (r != VK_SUCCESS) throw std::runtime_error(what);
 }
@@ -46,7 +47,7 @@ void AndroidBurstCoordinator::ensureHostBuffer(HostBuffer& hb, VkDeviceSize byte
     VkBufferCreateInfo bi{};
     bi.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
     bi.size = bytes;
-    bi.usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT;
+    bi.usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT;
     bi.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
     check(vkCreateBuffer(device_, &bi, nullptr, &hb.buffer), "multiframe host buffer");
     VkMemoryRequirements mr{};
@@ -83,7 +84,9 @@ void AndroidBurstCoordinator::destroyHostBuffer(HostBuffer& hb) noexcept {
 void AndroidBurstCoordinator::destroyHostBuffers() noexcept {
     destroyHostBuffer(noiseStats_);
     destroyHostBuffer(hotPixels_);
+    destroyHostBuffer(hotList_);
     destroyHostBuffer(effectiveFrames_);
+    destroyHostBuffer(externalFlow_);
 }
 void AndroidBurstCoordinator::warmPipelines(VkPhysicalDevice physical, VkDevice device, std::uint32_t qf) {
     if (!physical || !device) throw std::invalid_argument("multiframe burst: invalid warmup handles");
@@ -120,9 +123,15 @@ void AndroidBurstCoordinator::resetInfraLocked() noexcept {
     destroyHostBuffers();
     executor_.reset();
     if (device_ && timestampPool_) vkDestroyQueryPool(device_, timestampPool_, nullptr);
-    if (device_ && fence_) vkDestroyFence(device_, fence_, nullptr);
-    if (device_ && commandPool_) vkDestroyCommandPool(device_, commandPool_, nullptr);
+    for (auto& f : fences_) {
+        if (device_ && f) vkDestroyFence(device_, f, nullptr);
+        f = VK_NULL_HANDLE;
+    }
+    if (device_ && commandPool_) vkDestroyCommandPool(device_, commandPool_, nullptr);   // frees commands_
     commandPool_ = VK_NULL_HANDLE;
+    for (auto& c : commands_) c = VK_NULL_HANDLE;
+    for (auto& q : queued_) q = {};
+    slot_ = queryBase_ = 0;
     command_ = VK_NULL_HANDLE;
     fence_ = VK_NULL_HANDLE;
     initialWait_ = VK_NULL_HANDLE;
@@ -151,12 +160,15 @@ void AndroidBurstCoordinator::ensureExecutionInfra(VkPhysicalDevice physical, Vk
     ai.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO;
     ai.commandPool = commandPool_;
     ai.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
-    ai.commandBufferCount = 1;
-    check(vkAllocateCommandBuffers(device, &ai, &command_), "multiframe command buffer");
+    ai.commandBufferCount = 2;
+    check(vkAllocateCommandBuffers(device, &ai, commands_), "multiframe command buffer");
     VkFenceCreateInfo fi{};
     fi.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO;
     fi.flags = VK_FENCE_CREATE_SIGNALED_BIT;
-    check(vkCreateFence(device, &fi, nullptr, &fence_), "multiframe fence");
+    for (auto& f : fences_) check(vkCreateFence(device, &fi, nullptr, &f), "multiframe fence");
+    slot_ = 0;
+    command_ = commands_[0];
+    fence_ = fences_[0];
     VkPhysicalDeviceProperties properties{};
     vkGetPhysicalDeviceProperties(physical, &properties);
     std::uint32_t familyCount = 0;
@@ -244,10 +256,7 @@ void AndroidBurstCoordinator::initialize(VkPhysicalDevice physical, VkDevice dev
     // Full path: geometry (arena) always rebuilt. Warmed pipelines/pools on the
     // same device are preserved; everything else is torn down. Stale semaphore
     // arms are always cleared (a previous failed run must not inject a wait).
-    if (device_ && fence_ && submissionInFlight_) {
-        (void)vkWaitForFences(device_, 1, &fence_, VK_TRUE, UINT64_MAX);
-        submissionInFlight_ = false;
-    }
+    waitAllSubmissions();
     const bool warmedInfra = executionReady_ && device_ == device && physical_ == physical && queueFamily_ == qf;
     if (!warmedInfra) resetInfraLocked();
     initialWait_ = VK_NULL_HANDLE;
@@ -288,6 +297,8 @@ AndroidBurstCoordinator::ChunkTiming AndroidBurstCoordinator::executeChunk(std::
     Clock::time_point submitBegin = begin, waitBegin = begin;
     if (stageSink_) stageSink_(Stage::ChunkBegin, chunkCode, frameIndex);
     try {
+        finishQueuedChunks(true);   // a synchronous chunk follows everything queued before it
+        queryBase_ = 0;
         if (submissionInFlight_) {
             const VkResult prior = vkWaitForFences(device_, 1, &fence_, VK_TRUE, UINT64_MAX);
             submissionInFlight_ = false;
@@ -362,7 +373,108 @@ AndroidBurstCoordinator::ChunkTiming AndroidBurstCoordinator::executeChunk(std::
 }
 void AndroidBurstCoordinator::recordTimestamp(std::uint32_t query) {
     if (timestampsSupported_)
-        vkCmdWriteTimestamp(command_, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, timestampPool_, query);
+        vkCmdWriteTimestamp(command_, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, timestampPool_, queryBase_ + query);
+}
+void AndroidBurstCoordinator::queueChunk(std::uint32_t chunkCode, std::uint32_t frameIndex, const std::function<void()>& record,
+                                         std::function<void(double)> done) {
+    using Clock = std::chrono::steady_clock;
+    const auto ms = [](Clock::duration d) { return std::chrono::duration<double, std::milli>(d).count(); };
+    const auto begin = Clock::now();
+    Clock::time_point submitBegin = begin, recordBegin = begin;
+    if (stageSink_) stageSink_(Stage::ChunkBegin, chunkCode, frameIndex);
+    try {
+        if (submissionInFlight_) {   // a synchronous chunk always waits for itself; kept for safety
+            const VkResult prior = vkWaitForFences(device_, 1, &fence_, VK_TRUE, UINT64_MAX);
+            submissionInFlight_ = false;
+            check(prior, "multiframe prior fence");
+        }
+        const std::uint32_t s = slot_ ^ 1u;
+        finishQueuedSlot(s, true);   // the chunk two back: its command buffer, descriptor sets and queries are reused
+        recordBegin = Clock::now();  // that wait is counted as chunk wait time
+        slot_ = s;
+        command_ = commands_[s];
+        fence_ = fences_[s];
+        queryBase_ = 2u * s;
+        check(vkResetCommandBuffer(command_, 0), "multiframe reset command buffer");
+        executor_.beginBatch(s);
+        if (stageSink_) stageSink_(Stage::RecordBegin, arena_.physicalImageBytes(), arena_.physicalBufferBytes());
+        VkCommandBufferBeginInfo bi{};
+        bi.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
+        bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+        check(vkBeginCommandBuffer(command_, &bi), "multiframe begin");
+        if (timestampsSupported_) vkCmdResetQueryPool(command_, timestampPool_, queryBase_, 2u);
+        record();
+        check(vkEndCommandBuffer(command_), "multiframe end");
+        if (stageSink_) stageSink_(Stage::RecordEnd, arena_.physicalImageBytes(), arena_.physicalBufferBytes());
+        VkSubmitInfo si{};
+        si.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
+        si.commandBufferCount = 1;
+        si.pCommandBuffers = &command_;
+        VkSemaphore initialWait = initialWait_;
+        VkPipelineStageFlags waitStage = VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT;
+        initialWait_ = VK_NULL_HANDLE;
+        if (initialWait != VK_NULL_HANDLE) {
+            si.waitSemaphoreCount = 1;
+            si.pWaitSemaphores = &initialWait;
+            si.pWaitDstStageMask = &waitStage;
+        }
+        check(vkResetFences(device_, 1, &fence_), "multiframe reset fence");
+        if (stageSink_) stageSink_(Stage::SubmitBegin, arena_.physicalImageBytes(), arena_.physicalBufferBytes());
+        submitBegin = Clock::now();
+        submit_(si, fence_);
+        queued_[s].busy = true;
+        queued_[s].done = std::move(done);
+        queued_[s].submitted = Clock::now();
+        if (stageSink_) stageSink_(Stage::SubmitEnd, arena_.physicalImageBytes(), arena_.physicalBufferBytes());
+    } catch (const std::exception& e) {
+        queryBase_ = 0;
+        throw std::runtime_error("multiframe chunk=" + std::to_string(chunkCode) + " frame=" + std::to_string(frameIndex) +
+                                 ": " + e.what());
+    }
+    queryBase_ = 0;
+    if (stageSink_) stageSink_(Stage::ChunkEnd, chunkCode, frameIndex);
+    const auto end = Clock::now();
+    ++chunkStats_.chunkCount;
+    chunkStats_.chunkWallMs += ms(end - begin);
+    chunkStats_.chunkRecordMs += ms(submitBegin - recordBegin);
+    chunkStats_.chunkSubmitMs += ms(end - submitBegin);
+}
+void AndroidBurstCoordinator::finishQueuedSlot(std::uint32_t s, bool runCompletion) {
+    auto& q = queued_[s];
+    if (!q.busy) return;
+    using Clock = std::chrono::steady_clock;
+    const auto waitBegin = Clock::now();
+    const VkResult executed = vkWaitForFences(device_, 1, &fences_[s], VK_TRUE, UINT64_MAX);
+    q.busy = false;
+    auto done = std::move(q.done);
+    q.done = {};
+    chunkStats_.chunkWaitMs += std::chrono::duration<double, std::milli>(Clock::now() - waitBegin).count();
+    check(executed, "multiframe queued chunk");
+    double gpu = std::chrono::duration<double, std::milli>(Clock::now() - q.submitted).count();
+    if (timestampsSupported_) {
+        std::uint64_t values[2]{};
+        check(vkGetQueryPoolResults(device_, timestampPool_, 2u * s, 2u, sizeof(values), values, sizeof(values[0]),
+                                    VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WAIT_BIT),
+              "multiframe timestamp results");
+        gpu = double(values[1] - values[0]) * double(timestampPeriodNs_) / 1.0e6;
+        chunkStats_.chunkGpuMs += gpu;
+    }
+    if (runCompletion && done) done(gpu);
+}
+void AndroidBurstCoordinator::finishQueuedChunks(bool runCompletions) {
+    finishQueuedSlot(slot_ ^ 1u, runCompletions);   // submission order: the other slot was queued first
+    finishQueuedSlot(slot_, runCompletions);
+}
+void AndroidBurstCoordinator::waitAllSubmissions() noexcept {
+    if (!device_) return;
+    for (std::uint32_t s = 0; s < 2u; ++s)
+        if (queued_[s].busy && fences_[s]) {
+            (void)vkWaitForFences(device_, 1, &fences_[s], VK_TRUE, UINT64_MAX);
+            queued_[s].busy = false;
+            queued_[s].done = {};
+        }
+    if (fence_ && submissionInFlight_) (void)vkWaitForFences(device_, 1, &fence_, VK_TRUE, UINT64_MAX);
+    submissionInFlight_ = false;
 }
 // Burst noise estimation: fits the noise profile from the reference and a neighbouring frame (flat static blocks). Sets
 // merge_.sensorNoiseProfile on success; the caller restores merge_ afterwards. Returns whether a fit was used.
@@ -370,12 +482,19 @@ bool AndroidBurstCoordinator::estimateNoiseFromBurst(const std::vector<BurstFram
                                                      const FrameLoad& frameLoad, BurstStageTimings& timings) {
     const auto timestamp = [&](std::uint32_t query) { recordTimestamp(query); };
     bool noiseEstimated = false;
-    if (merge_.estimateNoiseFromBurst && frames.size() >= 2) {
-        std::uint32_t neighbour = ref + 1u < frames.size() ? ref + 1u : ref - 1u;
+    const auto normalCount = algorithm_ == MergeAlgorithm::Rexture && rextureShadowWeighting_ && rextureFirstLongFrame_
+                                 ? std::min<std::size_t>(*rextureFirstLongFrame_, frames.size()) : frames.size();
+    if (merge_.estimateNoiseFromBurst && normalCount >= 2u && ref < normalCount) {
+        std::uint32_t neighbour = ref + 1u < normalCount ? ref + 1u : ref - 1u;
 #ifdef RAWR_HDRB  // Rawr 17U fork: HDR+ Bracketed (Steve's v26)
         if (hdrplus_.bracketed) neighbour = bracketNoiseNeighbour(frames, ref, neighbour);
 #endif
-        if (frameLoad) frameLoad(neighbour);
+        if (frameLoad) {
+            const auto loadBegin = std::chrono::steady_clock::now();
+            frameLoad(neighbour);
+            timings.frameLoadWaitMs +=
+                std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - loadBegin).count();
+        }
         const std::uint32_t blocksX = (width_ + kNoiseBlockSize - 1u) / kNoiseBlockSize;
         const std::uint32_t blocksY = (height_ + kNoiseBlockSize - 1u) / kNoiseBlockSize;
         ensureHostBuffer(noiseStats_, VkDeviceSize(blocksX) * blocksY * kNoiseBlockFloats * sizeof(float));
@@ -415,7 +534,7 @@ bool AndroidBurstCoordinator::estimateNoiseFromBurst(const std::vector<BurstFram
     return noiseEstimated;
 }
 BurstRunResult AndroidBurstCoordinator::run(const std::vector<BurstFrame>& frames, std::uint32_t ref,
-                                            FrameConsumed frameConsumed, FrameLoad frameLoad) {
+                                            FrameConsumed frameConsumed, FrameLoad frameLoad, bool livePreview) {
     std::lock_guard<std::mutex> runLock(runMutex_);
     if (!device_ || !arenaReady_ || frames.size() < 2 || ref >= frames.size())
         throw std::invalid_argument("multiframe burst: invalid run");
@@ -430,14 +549,115 @@ BurstRunResult AndroidBurstCoordinator::run(const std::vector<BurstFrame>& frame
     // 1=reference, 11=prepare/alignment, 12=kernel/stats,
     // 13=robustness, 14=accumulate, 20=finalize.
     chunkStats_ = {};
-    if (algorithm_ == MergeAlgorithm::Rexture) return runRexture(frames, ref, frameConsumed, frameLoad);
+    if (algorithm_ == MergeAlgorithm::Rexture) return runRexture(frames, ref, frameConsumed, frameLoad, livePreview);
 #ifdef RAWR_HDRB  // Rawr 17U fork: HDR+ Bracketed, its own run (AndroidBurstCoordinatorBracket.cpp, Steve's v26)
     if (hdrplus_.bracketed) return runHdrPlusBracketed(frames, ref, frameConsumed, frameLoad);
 #endif
     return runHdrPlusFrequency(frames, ref, frameConsumed, frameLoad);
 }
+// Rawr 17U fork: hot pixels of a long-exposure burst, repaired in place in every RAW frame before anything reads them
+// (Rexture since Dec 6, HDR+ and HDR+ Bracketed since Dec 10). Resident frames only.
+void AndroidBurstCoordinator::concealHotPixels(const std::vector<BurstFrame>& frames, std::uint32_t ref) {
+    constexpr std::uint32_t kMaxHot = 65536u;
+    ensureHostBuffer(hotList_, 16u + VkDeviceSize(kMaxHot) * 2u * sizeof(std::int32_t));
+    std::memset(hotList_.mapped, 0, 16);
+    struct DetectPc {
+        float black[4];
+        float white;
+        std::int32_t w, h, maxCount;
+        float alpha, beta, ratio, sigmas;
+        std::int32_t leak;
+        std::int32_t single;
+    } dpc{};
+    const auto& n0 = frames.front().parameters.normalization;
+    for (int i = 0; i < 4; ++i) dpc.black[i] = n0.blackByPhase[std::size_t(i)];
+    dpc.white = n0.whiteLevel;
+    dpc.w = std::int32_t(width_);
+    dpc.h = std::int32_t(height_);
+    dpc.maxCount = std::int32_t(kMaxHot);
+    dpc.alpha = merge_.noiseAlpha;
+    dpc.beta = merge_.noiseBeta;
+    if (merge_.sensorNoiseProfile) {
+        const auto& n = *merge_.sensorNoiseProfile;
+        dpc.alpha = .25f * (n.slopeBySite[0] + n.slopeBySite[1] + n.slopeBySite[2] + n.slopeBySite[3]);
+        dpc.beta = .25f * (n.offsetBySite[0] + n.offsetBySite[1] + n.offsetBySite[2] + n.offsetBySite[3]);
+    }
+    dpc.ratio = 1.5f;
+    dpc.sigmas = 10.0f;
+    // Rawr 17U fork (Dec 7): against the second brightest same-colour neighbour, so pairs of defects are found too
+    // (hot1: groups of neighbouring dots were left). debug.rawr.hot.leak 0 = the brightest, as before (A/B).
+    dpc.leak = 1;
+#if defined(__ANDROID__)
+    {
+        char value[PROP_VALUE_MAX] = {0};
+        if (__system_property_get("debug.rawr.hot.leak", value) > 0) dpc.leak = std::atoi(value) != 0 ? 1 : 0;
+    }
+#endif
+    struct ConcealPc {
+        std::int32_t w, h, maxCount;
+    } cpc{std::int32_t(width_), std::int32_t(height_), std::int32_t(kMaxHot)};
+    const auto groups = [](std::uint32_t n, std::uint32_t g) { return (n + g - 1u) / g; };
+    const auto computeBarrier = [&](VkAccessFlags dst, VkPipelineStageFlags dstStage) {
+        VkMemoryBarrier b{};
+        b.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER;
+        b.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
+        b.dstAccessMask = dst;
+        vkCmdPipelineBarrier(command_, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, dstStage, 0, 1, &b, 0, nullptr, 0,
+                             nullptr);
+    };
+    executeChunk(9u, ref, 1u, [&] {
+        // Rawr 17U fork (Dec 10): first and last frame, and with three frames or more also the middle one against each:
+        // a site that stands out in any two of the three is hot, so defects that flicker are found too (hot10).
+        // A site found by two pairs is listed twice; repairing it twice changes nothing.
+        const auto detect = [&](const BurstFrame& a, const BurstFrame& b) {
+            executor_.record(command_, ShaderId::RxHotDetect,
+                             {{{0u, a.raw.view, VK_IMAGE_LAYOUT_GENERAL}, {1u, b.raw.view, VK_IMAGE_LAYOUT_GENERAL}},
+                              {BufferBinding{2u, hotList_.buffer}}},
+                             &dpc, sizeof(dpc), groups(width_, 16u), groups(height_, 16u));
+        };
+        detect(frames.front(), frames.back());
+        if (frames.size() >= 3u) {
+            const auto& middle = frames[frames.size() / 2u];
+            detect(frames.front(), middle);
+            detect(middle, frames.back());
+        }
+        // Rawr 17U fork (hot12): and the reference alone with the single-frame rule, for defects lit only in it (they
+        // pass straight into the merged picture: HDR+ B left 44 visible dots at 1x, 1/4 s, ISO 800).
+        dpc.single = 1;
+        detect(frames[ref], frames[ref]);
+        dpc.single = 0;
+        computeBarrier(VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
+        for (const auto& f : frames)
+            executor_.record(command_, ShaderId::RxHotConceal,
+                             {{{0u, f.raw.view, VK_IMAGE_LAYOUT_GENERAL}}, {BufferBinding{1u, hotList_.buffer}}},
+                             &cpc, sizeof(cpc), kMaxHot / 64u, 1u);
+        computeBarrier(VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_HOST_READ_BIT,
+                       VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_HOST_BIT);
+    });
+    const std::uint32_t listed = std::min(*static_cast<const std::uint32_t*>(hotList_.mapped), kMaxHot);
+    // The sites, once each (two pairs can list the same one), for the single frames (HotPixelMemory, MergeProcessor).
+    const auto* sites = reinterpret_cast<const std::int32_t*>(static_cast<const char*>(hotList_.mapped) + 16);
+    std::vector<std::uint64_t> unique;
+    unique.reserve(listed);
+    for (std::uint32_t i = 0; i < listed; ++i)
+        unique.push_back((std::uint64_t(std::uint32_t(sites[2u * i + 1u])) << 32) | std::uint32_t(sites[2u * i]));
+    std::sort(unique.begin(), unique.end());
+    unique.erase(std::unique(unique.begin(), unique.end()), unique.end());
+    lastHotPixels_ = std::uint32_t(unique.size());
+    lastHotSites_.clear();
+    lastHotSites_.reserve(unique.size() * 2u);
+    for (const auto site : unique) {
+        lastHotSites_.push_back(std::int32_t(site & 0xffffffffu));
+        lastHotSites_.push_back(std::int32_t(site >> 32));
+    }
+}
 BurstRunResult AndroidBurstCoordinator::runRexture(const std::vector<BurstFrame>& frames, std::uint32_t ref,
-                                                   const FrameConsumed& frameConsumed, const FrameLoad& frameLoad) {
+                                                   const FrameConsumed& frameConsumed, const FrameLoad& frameLoad, bool livePreview) {
+    // The journal loader replaces the entire RAW view, including its geometry, on the prefetch thread.
+    for (const auto& frame : frames) {
+        if (frame.raw.ref.width != width_ || frame.raw.ref.height != height_)
+            throw std::invalid_argument("multiframe burst: RAW geometry mismatch");
+    }
     if (frameLoad) frameLoad(ref);
     using Clock = std::chrono::steady_clock;
     const auto runBegin = Clock::now();
@@ -450,12 +670,17 @@ BurstRunResult AndroidBurstCoordinator::runRexture(const std::vector<BurstFrame>
         rawr::raw_merge_common::Config saved;
         ~RestoreMerge() { target = saved; }
     } restoreMerge{merge_, merge_};
+    // Rawr 17U fork: hot pixels of a long-exposure burst (NIGHT, long exposures), repaired before anything reads the
+    // frames (concealHotPixels). Resident frames only (a journal-backed burst loads one frame at a time).
+    lastHotPixels_ = 0;
+    lastHotSites_.clear();
+    if (hotPixelConceal_ && !frameLoad && frames.size() >= 2u) concealHotPixels(frames, ref);
     const bool noiseFitted = estimateNoiseFromBurst(frames, ref, frameLoad, timings);
     // Large frames: the next companion (journal read, staging copy, upload and its fence wait, ~100 ms at 50 MP) loads on a
     // worker while the GPU merges the current one, instead of between the chunks. One frame more is resident. The loader
     // is only ever called by one thread at a time: this one up to here (the base and the noise neighbour), then the worker,
     // which starts with the first companion while the base frame is prepared.
-    const bool prefetchEnabled = frameLoad && std::uint64_t(width_) * height_ >= kPrefetchMinPixels;
+    const bool prefetchEnabled = frameLoad && rexturePrefetchEnabled(width_, height_);
     std::future<void> prefetch;
     std::uint32_t prefetchIndex = UINT32_MAX;
     if (prefetchEnabled) {
@@ -478,8 +703,35 @@ BurstRunResult AndroidBurstCoordinator::runRexture(const std::vector<BurstFrame>
     config.whiteBalance = frames[ref].parameters.whiteBalance;
     config.burstFrames = float(frames.size());
     config.detailRestore = rextureDetailRestore_;
+    config.fullDetailStep = rextureFullDetailStep_;
     config.movingRestore = rextureMovingRestore_;
+    config.shadowWeighting = rextureShadowWeighting_;
     RextureRecorder recorder(arena_, executor_, config);
+    // Alignment from outside (setExternalFlow): a frame whose flow is supplied skips the GPU alignment levels; the flow is
+    // uploaded into the finest-level flow image where level 3 would have written it. A pair uses one half of the buffer per slot.
+    const bool externalFlow = static_cast<bool>(externalFlowFetch_) && !rextureObserver_;
+    if (externalFlow && externalFlowBegin_) externalFlowBegin_(config.noiseAlpha, config.noiseBeta);
+    const auto uploadFlow = [&](const float* flow, std::uint32_t slot) {
+        const auto& image = arena_.image(slot == 1u ? std::string("rx_flow_l3_b") : std::string("rx_flow_l3"));
+        const VkDeviceSize bytes = VkDeviceSize(image.extent.width) * image.extent.height * 2u * sizeof(float);
+        ensureHostBuffer(externalFlow_, 2u * bytes);
+        std::memcpy(static_cast<char*>(externalFlow_.mapped) + slot * bytes, flow, static_cast<std::size_t>(bytes));
+        VkMemoryBarrier barrier{};
+        barrier.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER;
+        barrier.srcAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
+        barrier.dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+        vkCmdPipelineBarrier(command_, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 1, &barrier,
+                             0, nullptr, 0, nullptr);
+        VkBufferImageCopy copy{};
+        copy.bufferOffset = slot * bytes;
+        copy.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+        copy.imageExtent = {image.extent.width, image.extent.height, 1};
+        vkCmdCopyBufferToImage(command_, externalFlow_.buffer, image.image, VK_IMAGE_LAYOUT_GENERAL, 1, &copy);
+        barrier.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+        barrier.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
+        vkCmdPipelineBarrier(command_, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 1, &barrier,
+                             0, nullptr, 0, nullptr);
+    };
     // RAWR_REXTURE_PROFILE: GPU time per dispatch group (timestamps after each group), per-chunk wall time and the host time
     // between chunks, printed at the end. Never set in production.
     const bool profile = std::getenv("RAWR_REXTURE_PROFILE") != nullptr;
@@ -541,12 +793,30 @@ BurstRunResult AndroidBurstCoordinator::runRexture(const std::vector<BurstFrame>
                          fr.parameters.normalization.blackByPhase == frames[ref].parameters.normalization.blackByPhase;
     // AE may still be settling while the ZSL ring fills: every companion is scaled to the base's exposure, as in the HDR+ path.
     const auto gainOf = [&](std::uint32_t i) { return exposureGain(frames, ref, i); };
+    const auto allowShadow = [&](std::uint32_t i) { return !rextureFirstLongFrame_ || i >= *rextureFirstLongFrame_; };
+    // Production companions: queued one ahead (setPipelinedChunks) or one synchronous submission per chunk.
+    const bool pipelined = pipelinedChunks_ && !profile;
+    struct QueuedChunksGuard {   // an error leaves nothing in flight; completions (frame releases) are dropped
+        AndroidBurstCoordinator& c;
+        ~QueuedChunksGuard() { c.waitAllSubmissions(); }
+    } queuedChunksGuard{*this};
+    const auto companionChunk = [&](std::uint32_t code, std::uint32_t frame, std::uint32_t marks,
+                                    const std::function<void()>& rec, std::function<void(double)> done) {
+        if (!pipelined) {
+            done(profiled(code, frame, marks, rec));
+            return;
+        }
+        ++chunkCount;
+        queueChunk(code, frame, [&] {
+            recordTimestamp(0u);
+            rec();
+            recordTimestamp(1u);
+        }, std::move(done));
+    };
     int pending = -1;  // first frame of a pair waiting for its partner (production path)
     std::uint32_t companions = 0;
     for (std::uint32_t i = 0; i < frames.size(); ++i) {
         if (i == ref) continue;
-        if (frames[i].raw.ref.width != width_ || frames[i].raw.ref.height != height_)
-            throw std::invalid_argument("multiframe burst: RAW geometry mismatch");
         const auto loadBegin = Clock::now();
         if (prefetch.valid() && prefetchIndex == i) {
             prefetch.get();  // rethrows a load failure here, as the synchronous load would
@@ -563,6 +833,11 @@ BurstRunResult AndroidBurstCoordinator::runRexture(const std::vector<BurstFrame>
                 prefetch = std::async(std::launch::async, [&frameLoad, next] { frameLoad(next); });
             }
         }
+        const float* suppliedFlow = nullptr;
+        if (externalFlow) {
+            const auto& grid = arena_.image("rx_flow_l3").extent;
+            suppliedFlow = externalFlowFetch_(i, grid.width, grid.height);
+        }
         if (rextureObserver_) {
             // Verification build: one submission per stage group so every stage can be dumped.
             timings.companionPrepareMs += profiled(11u, i, 3u, [&] {
@@ -575,25 +850,33 @@ BurstRunResult AndroidBurstCoordinator::runRexture(const std::vector<BurstFrame>
                 });
             rextureObserver_("companion_align", i, arena_);
             timings.robustnessMs += profiled(13u, i, 1u + fitMark, [&] {
-                recorder.recordRobustness(command_, rextureDebug_);
+                recorder.recordRobustness(command_, rextureDebug_, 0, gainOf(i), allowShadow(i));
                 recorder.recordFitMotion(command_, frames[i].raw.view, frames[i].parameters, gainOf(i));
             });
             rextureObserver_("companion_robust", i, arena_);
             timings.accumulationMs += profiled(14u, i, 1u, [&] {
-                recorder.recordAccumulate(command_, frames[i].raw.view, frames[i].parameters, rextureDebug_, gainOf(i));
+                recorder.recordAccumulate(command_, frames[i].raw.view, frames[i].parameters, rextureDebug_, gainOf(i), allowShadow(i));
             });
         } else if (!samePairLevels) {
-            timings.companionPrepareMs += profiled(11u, i, 3u + recorder.levelMarks(0) + recorder.levelMarks(1) + recorder.levelMarks(2), [&] {
+            const double prepareChunkMs = profiled(11u, i, suppliedFlow ? 3u : 3u + recorder.levelMarks(0) + recorder.levelMarks(1) + recorder.levelMarks(2), [&] {
                 recorder.recordPrepare(command_, false, frames[i].raw.view, frames[i].parameters, gainOf(i));
+                if (suppliedFlow) return;
                 for (std::uint32_t level = 0; level < 3u; ++level) recorder.recordAlignmentLevel(command_, level, false);
             });
-            timings.alignmentMs += profiled(11u, i, 3u + 1u + fitMark, [&] {
-                recorder.recordAlignmentLevel(command_, 3u, false);
-                recorder.recordRobustness(command_, false);
+            const double alignChunkMs = profiled(11u, i, (suppliedFlow ? 0u : 3u) + 1u + fitMark, [&] {
+                if (suppliedFlow) uploadFlow(suppliedFlow, 0u);
+                else recorder.recordAlignmentLevel(command_, 3u, false);
+                recorder.recordRobustness(command_, false, 0, gainOf(i), allowShadow(i));
                 recorder.recordFitMotion(command_, frames[i].raw.view, frames[i].parameters, gainOf(i));
             });
+            timings.companionPrepareMs += prepareChunkMs;
+            timings.alignmentMs += alignChunkMs;
+            if (!suppliedFlow) {
+                timings.gpuAlignedMs += prepareChunkMs + alignChunkMs;
+                ++timings.gpuAlignedCompanions;
+            }
             timings.accumulationMs += profiled(14u, i, 1u, [&] {
-                recorder.recordAccumulate(command_, frames[i].raw.view, frames[i].parameters, false, gainOf(i));
+                recorder.recordAccumulate(command_, frames[i].raw.view, frames[i].parameters, false, gainOf(i), allowShadow(i));
             });
         } else {
             // Three submissions per companion (a submission costs ~1.4 ms of GPU idle on Adreno, and the preview needs a gap
@@ -603,26 +886,45 @@ BurstRunResult AndroidBurstCoordinator::runRexture(const std::vector<BurstFrame>
             // of a pair waits (its raw stays pinned) while the second is prepared and aligned.
             const std::uint32_t slot = pending < 0 ? 0u : 1u;  // pairing is only used when every frame shares the levels
             const std::uint32_t kMarks1 = 3u + recorder.levelMarks(0) + recorder.levelMarks(1) + recorder.levelMarks(2);
-            timings.companionPrepareMs += profiled(11u, i, kMarks1, [&] {
+            const bool gpuAligned = suppliedFlow == nullptr;
+            companionChunk(11u, i, suppliedFlow ? 3u : kMarks1, [&] {
                 recorder.recordPrepare(command_, false, frames[i].raw.view, frames[i].parameters, gainOf(i));
+                if (suppliedFlow) return;
                 for (std::uint32_t level = 0; level < 3u; ++level) recorder.recordAlignmentLevel(command_, level, false);
+            }, [&timings, gpuAligned](double ms) {
+                timings.companionPrepareMs += ms;
+                if (gpuAligned) timings.gpuAlignedMs += ms;
             });
-            timings.alignmentMs += profiled(11u, i, 3u + 1u + fitMark, [&] {
-                recorder.recordAlignmentLevel(command_, 3u, false, slot);
-                recorder.recordRobustness(command_, false, slot);
+            companionChunk(11u, i, (suppliedFlow ? 0u : 3u) + 1u + fitMark, [&] {
+                if (suppliedFlow) uploadFlow(suppliedFlow, slot);
+                else recorder.recordAlignmentLevel(command_, 3u, false, slot);
+                recorder.recordRobustness(command_, false, slot, gainOf(i), allowShadow(i));
                 recorder.recordFitMotion(command_, frames[i].raw.view, frames[i].parameters, gainOf(i), slot);
+            }, [&timings, gpuAligned](double ms) {
+                timings.alignmentMs += ms;
+                if (gpuAligned) timings.gpuAlignedMs += ms;
             });
+            if (gpuAligned) ++timings.gpuAlignedCompanions;
             if (pending < 0) {
                 pending = static_cast<int>(i);
                 continue;
             }
-            timings.accumulationMs += profiled(14u, i, 1u, [&] {
-                recorder.recordAccumulatePair(command_, frames[pending].raw.view, frames[i].raw.view, frames[i].parameters,
-                                              gainOf(static_cast<std::uint32_t>(pending)), gainOf(i));
+            const auto first = static_cast<std::uint32_t>(pending);
+            // Both frames are released only once the pass that reads them has finished on the GPU.
+            companionChunk(14u, i, 1u, [&] {
+                const int shadowMask = (allowShadow(first) ? 1 : 0) | (allowShadow(i) ? 2 : 0);
+                recorder.recordAccumulatePair(command_, frames[first].raw.view, frames[i].raw.view, frames[i].parameters,
+                                              gainOf(first), gainOf(i), shadowMask);
+            }, [&timings, &frameConsumed, first, i](double ms) {
+                timings.accumulationMs += ms;
+                if (frameConsumed) {
+                    frameConsumed(first);
+                    frameConsumed(i);
+                }
             });
-            ++companions;
-            if (frameConsumed) frameConsumed(static_cast<std::uint32_t>(pending));
+            companions += 2u;
             pending = -1;
+            continue;
         }
         ++companions;
         if (frameConsumed) frameConsumed(i);
@@ -630,15 +932,32 @@ BurstRunResult AndroidBurstCoordinator::runRexture(const std::vector<BurstFrame>
     if (pending >= 0) {  // odd companion count: the last frame alone
         const auto i = static_cast<std::uint32_t>(pending);
         timings.accumulationMs += profiled(14u, i, 1u, [&] {
-            recorder.recordAccumulate(command_, frames[i].raw.view, frames[i].parameters, false, gainOf(i));
+            recorder.recordAccumulate(command_, frames[i].raw.view, frames[i].parameters, false, gainOf(i), allowShadow(i));
         });
         ++companions;
         if (frameConsumed) frameConsumed(i);
     }
     if (rextureObserver_) rextureObserver_("companions_done", ref, arena_);
-    timings.finalizeMs = profiled(20u, ref, RextureRecorder::finalizeMarks(height_, rextureDebug_, rextureDetailRestore_), [&] {
-        recorder.recordFinalize(command_, frames[ref].raw.view, frames[ref].parameters, rextureDebug_);
-    });
+    const auto& base = frames[ref];
+    if (!livePreview || rextureDebug_) {
+        const auto marks = RextureRecorder::finalizeMarks(height_, rextureDebug_, config.detailRestore, config.movingRestore);
+        timings.finalizeMs = profiled(20u, ref, marks, [&] {
+            recorder.recordFinalize(command_, base.raw.view, base.parameters, rextureDebug_);
+        });
+    } else {
+        // A single full-image finalization can hold the GPU for several preview frames.
+        // Fence each dependent group so pending preview work can run between them.
+        timings.finalizeMs = profiled(20u, ref, RextureRecorder::finalImageMarks(height_, false), [&] {
+            recorder.recordFinalImage(command_, base.raw.view, base.parameters, false);
+        });
+        timings.finalizeMs += profiled(20u, ref, 1u, [&] { recorder.recordGrainPass(command_); });
+        const std::uint32_t restoreMarks = (config.detailRestore ? 2u : 0u) + (config.movingRestore ? 1u : 0u);
+        if (restoreMarks > 0u) {
+            timings.finalizeMs += profiled(20u, ref, restoreMarks, [&] {
+                recorder.recordRestoration(command_, base.raw.view, base.parameters);
+            });
+        }
+    }
     if (profile) {
         std::fprintf(stderr, "rexture_profile companions=%u chunks=%u gpu_ms=%.2f chunk_wall_ms=%.2f frame_load_ms=%.2f stages:",
                      companions, chunkCount, gpuInChunks, wallInChunks, hostLoad);
@@ -651,6 +970,7 @@ BurstRunResult AndroidBurstCoordinator::runRexture(const std::vector<BurstFrame>
     timings.chunkWallMs = chunkStats_.chunkWallMs;
     timings.chunkRecordMs = chunkStats_.chunkRecordMs;
     timings.chunkSubmitMs = chunkStats_.chunkSubmitMs;
+    timings.frameLoadWaitMs += hostLoad;
     timings.chunkWaitMs = chunkStats_.chunkWaitMs;
     timings.chunkGpuMs = chunkStats_.chunkGpuMs;
     const auto& out = arena_.image("linear_output");
@@ -674,8 +994,15 @@ BurstRunResult AndroidBurstCoordinator::runHdrPlusFrequency(const std::vector<Bu
                                                             const FrameConsumed& frameConsumed,
                                                             const FrameLoad& frameLoad) {
     // Four passes revisit every companion: all frames stay resident.
+    const auto loadsBegin = std::chrono::steady_clock::now();
     if (frameLoad)
         for (std::uint32_t i = 0; i < frames.size(); ++i) frameLoad(i);
+    const double loadsMs =
+        frameLoad ? std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - loadsBegin).count() : 0.0;
+    // Rawr 17U fork (Dec 10): hot pixels repaired as for Rexture, now that every frame is resident.
+    lastHotPixels_ = 0;
+    lastHotSites_.clear();
+    if (hotPixelConceal_ && frames.size() >= 2u) concealHotPixels(frames, ref);
     // Four half-tile-shifted passes. Companions are aligned in pass 0 only
     // (align-once, default) or re-aligned on each pass's padding (upstream).
     // Chunk codes: 1=pass reference, 11=companion prepare/alignment,
@@ -684,6 +1011,7 @@ BurstRunResult AndroidBurstCoordinator::runHdrPlusFrequency(const std::vector<Bu
     using Clock = std::chrono::steady_clock;
     const auto runBegin = Clock::now();
     BurstStageTimings timings{};
+    timings.frameLoadWaitMs = loadsMs;  // before the run's clock: all frames load first
     timings.initializeMs = pendingInitializeMs_;
     const auto gpuOrWall = [](const ChunkTiming& t) { return t.second.empty() ? t.first : t.second.front(); };
     const auto geometry = rawr::raw_merge_hdrplus_gpu::makeFrequencyGeometry(width_, height_, hdrplus_);
@@ -854,10 +1182,7 @@ BurstRunResult AndroidBurstCoordinator::runHdrPlusFrequency(const std::vector<Bu
     return result;
 }
 void AndroidBurstCoordinator::releaseScratch() noexcept {
-    if (device_ && fence_ && submissionInFlight_) {
-        (void)vkWaitForFences(device_, 1, &fence_, VK_TRUE, UINT64_MAX);
-        submissionInFlight_ = false;
-    }
+    waitAllSubmissions();
     destroyHostBuffers();
     arena_.reset();
     arenaReady_ = false;
@@ -870,10 +1195,7 @@ void AndroidBurstCoordinator::reset() noexcept {
     resetLocked();
 }
 void AndroidBurstCoordinator::resetLocked() noexcept {
-    if (device_ && fence_ && submissionInFlight_) {
-        (void)vkWaitForFences(device_, 1, &fence_, VK_TRUE, UINT64_MAX);
-        submissionInFlight_ = false;
-    }
+    waitAllSubmissions();
     resetInfraLocked();
     arena_.reset();
     queueFamily_ = width_ = height_ = 0;

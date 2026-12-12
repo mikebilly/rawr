@@ -15,7 +15,14 @@
 #ifndef RAWR_PREVIEW_ROW_CLIP_FLAG
 #define RAWR_PREVIEW_ROW_CLIP_FLAG 1
 #endif
-layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+// Output pixels per workgroup side. 16: 256 outputs share an 18x18 cell tile (centre + 1-cell edge halo, 1.25 cell
+// loads per output); 8 was 1.5. RawPreview::record dispatches with the same size (kCfaStateTile).
+#ifndef RAWR_PREVIEW_TILE
+#define RAWR_PREVIEW_TILE 16
+#endif
+#define TILE RAWR_PREVIEW_TILE
+#define TS (RAWR_PREVIEW_TILE + 2)
+layout(local_size_x = TILE, local_size_y = TILE, local_size_z = 1) in;
 layout(set = 0, binding = 0, r16ui) uniform readonly uimage2D rawImage;
 layout(set = 0, binding = 1, rgba16f) uniform writeonly image2D outImage;
 layout(set = 0, binding = 2, r16ui) uniform writeonly uimage2D cfaStateImage;
@@ -55,7 +62,7 @@ struct BayerCell {
     vec3 rgb;
     uint validMask;
 };
-shared vec4 sCell[100];  // rgb + mask encoded in a
+shared vec4 sCell[TS * TS];  // rgb + mask encoded in a
 bool isChannelValid(BayerCell c, int ch) { return (c.validMask & (1u << uint(ch))) != 0u; }
 
 float normalizeSensorValue(float rawValue, int c) { return clamp((rawValue - pc.black[c]) * pc.invRange[c], 0.0, 1.0); }
@@ -131,7 +138,7 @@ BayerCell loadBayerCell(ivec2 cell, bool classifyState) {
 
 BayerCell loadTileCell(ivec2 d) {
     ivec2 p = ivec2(gl_LocalInvocationID.xy) + ivec2(1) + d;
-    vec4 q = sCell[p.y * 10 + p.x];
+    vec4 q = sCell[p.y * TS + p.x];
     uint packed = uint(q.a + 0.5);
     return BayerCell(q.rgb, packed);
 }
@@ -158,10 +165,10 @@ void main() {
     return;
 #else
     uint lid = gl_LocalInvocationIndex;
-    ivec2 groupOrigin = ivec2(gl_WorkGroupID.xy) * 8 - ivec2(1);
+    ivec2 groupOrigin = ivec2(gl_WorkGroupID.xy) * TILE - ivec2(1);
 #if RAWR_PREVIEW_CLASSIFY_HALO
-    for (uint i = lid; i < 100u; i += 64u) {
-        ivec2 t = ivec2(int(i % 10u), int(i / 10u));
+    for (uint i = lid; i < uint(TS * TS); i += uint(TILE * TILE)) {
+        ivec2 t = ivec2(int(i % uint(TS)), int(i / uint(TS)));
         BayerCell c = loadBayerCell(groupOrigin + t, true);
         sCell[i] = vec4(c.rgb, float(c.validMask));
     }
@@ -171,14 +178,14 @@ void main() {
     // Separate calls keep warning classification out of the entire halo path.
     ivec2 centerPos = ivec2(gl_LocalInvocationID.xy) + ivec2(1);
     BayerCell center = loadBayerCell(groupOrigin + centerPos, true);
-    sCell[centerPos.y * 10 + centerPos.x] = vec4(center.rgb, float(center.validMask));
-    if (lid < 32u) {
-        int edge = int(lid / 8u);
-        int along = int(lid % 8u) + 1;
-        ivec2 t = edge == 0 ? ivec2(along, 0) : edge == 1 ? ivec2(along, 9) :
-                  edge == 2 ? ivec2(0, along) : ivec2(9, along);
+    sCell[centerPos.y * TS + centerPos.x] = vec4(center.rgb, float(center.validMask));
+    if (lid < uint(4 * TILE)) {
+        int edge = int(lid / uint(TILE));
+        int along = int(lid % uint(TILE)) + 1;
+        ivec2 t = edge == 0 ? ivec2(along, 0) : edge == 1 ? ivec2(along, TILE + 1) :
+                  edge == 2 ? ivec2(0, along) : ivec2(TILE + 1, along);
         BayerCell halo = loadBayerCell(groupOrigin + t, false);
-        sCell[t.y * 10 + t.x] = vec4(halo.rgb, float(halo.validMask));
+        sCell[t.y * TS + t.x] = vec4(halo.rgb, float(halo.validMask));
     }
 #endif
     barrier();
@@ -187,15 +194,15 @@ void main() {
     // Partial tiles repeat clamped boundary cells, so their OR is unchanged.
     if (gl_LocalInvocationID.x == 0u) {
         uint clipped = 0u;
-        uint row = (gl_LocalInvocationID.y + 1u) * 10u;
-        for (uint x = 1u; x <= 8u; ++x)
+        uint row = (gl_LocalInvocationID.y + 1u) * uint(TS);
+        for (uint x = 1u; x <= uint(TILE); ++x)
             clipped |= (uint(sCell[row + x].a + 0.5) >> 3u) & 15u;
         if (clipped != 0u) atomicOr(clipFlag.anyClipped, 1u);
     }
 #endif
     if (any(greaterThanEqual(o, os))) return;
 
-    uint centerIndex = (gl_LocalInvocationID.y + 1u) * 10u + (gl_LocalInvocationID.x + 1u);
+    uint centerIndex = (gl_LocalInvocationID.y + 1u) * uint(TS) + (gl_LocalInvocationID.x + 1u);
     uint centerPacked = uint(sCell[centerIndex].a + 0.5);
     uint centerCfaState = centerPacked >> 3;
     BayerCell rawCenter = loadTileCell(ivec2(0));

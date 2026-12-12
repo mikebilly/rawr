@@ -41,7 +41,9 @@ struct Source {
         if (ctx) tinydng_context_destroy(ctx);
     }
 
-    bool open(const std::string& path, std::string* error) {
+    // metadataOnly (Rawr 17U fork, Linear DNG): the pixels come from elsewhere, so any CFA DNG the renderer reads
+    // (16-bit float LOFIC included) is accepted.
+    bool open(const std::string& path, std::string* error, bool metadataOnly = false) {
         tinydng_error err{};
         tinydng_config config{};
         config.memory_cap_bytes = size_t(512) << 20;
@@ -62,11 +64,11 @@ struct Source {
             }
         }
         if (!info) return fail(error, "No Bayer RAW image in this DNG");
-        if (info->samples_per_pixel != 1 || (info->sample_format != 0 && info->sample_format != 1) ||
+        if (!metadataOnly && (info->samples_per_pixel != 1 || (info->sample_format != 0 && info->sample_format != 1) ||
             info->cfa.pattern_dim[0] != 2 || info->cfa.pattern_dim[1] != 2 || info->bits_per_sample < 8 ||
-            info->bits_per_sample > 16 || (info->compression != 1 && info->compression != 7))
+            info->bits_per_sample > 16 || (info->compression != 1 && info->compression != 7)))
             return fail(error, "Only 8-16 bit Bayer DNGs, uncompressed or lossless JPEG, can be converted");
-        if (info->width < 16 || info->height < 16 || (info->width & 1u) || (info->height & 1u))
+        if (!metadataOnly && (info->width < 16 || info->height < 16 || (info->width & 1u) || (info->height & 1u)))
             return fail(error, "DNG dimensions must be even and at least 16");
         gps = metadata::readSourceGps(*info, tinydng_image_get(doc, 0));
         return true;
@@ -716,6 +718,190 @@ ConvertResult downscaleDng(const std::string& sourcePath, const std::string& des
     result.width = ow;
     result.height = oh;
     return result;
+}
+
+namespace {
+// IEEE half <-> float, round to nearest even (no compiler half type: this library builds with -Wpedantic).
+float halfToFloat(uint16_t h) {
+    const uint32_t sign = uint32_t(h & 0x8000u) << 16, exponent = (h >> 10) & 0x1fu, mantissa = h & 0x3ffu;
+    if (exponent == 0) {
+        const float v = std::ldexp(float(mantissa), -24);
+        return sign ? -v : v;
+    }
+    const uint32_t bits = exponent == 31 ? sign | 0x7f800000u | (mantissa << 13)
+                                         : sign | ((exponent + 112u) << 23) | (mantissa << 13);
+    float f;
+    std::memcpy(&f, &bits, 4);
+    return f;
+}
+
+uint16_t floatToHalf(float f) {
+    uint32_t bits;
+    std::memcpy(&bits, &f, 4);
+    const uint32_t sign = (bits >> 16) & 0x8000u, biased = (bits >> 23) & 0xffu;
+    uint32_t mantissa = bits & 0x7fffffu;
+    if (biased == 0xffu) return uint16_t(sign | 0x7c00u | (mantissa ? 0x200u : 0u));
+    const int32_t exponent = int32_t(biased) - 127 + 15;
+    if (exponent >= 31) return uint16_t(sign | 0x7c00u);
+    if (exponent <= 0) {
+        if (exponent < -10) return uint16_t(sign);
+        mantissa |= 0x800000u;
+        const uint32_t shift = uint32_t(14 - exponent);
+        uint32_t h = mantissa >> shift;
+        const uint32_t rest = mantissa & ((1u << shift) - 1u), half = 1u << (shift - 1u);
+        if (rest > half || (rest == half && (h & 1u))) ++h;
+        return uint16_t(sign | h);
+    }
+    uint32_t h = (uint32_t(exponent) << 10) | (mantissa >> 13);
+    const uint32_t rest = mantissa & 0x1fffu;
+    if (rest > 0x1000u || (rest == 0x1000u && (h & 1u))) ++h;
+    return uint16_t(sign | h);
+}
+}  // namespace
+
+ConvertResult writeLinearDng(const std::string& sourcePath, const LinearImage& image, const std::string& destination,
+                             const ConvertProgress& progress, const ConvertCancelled& cancelled,
+                             const ConvertOptions& options) {
+    ConvertResult result;
+    const uint32_t cx = image.crop[0], cy = image.crop[1], cw = image.crop[2], ch = image.crop[3];
+    if (!image.rgbaHalf || cw == 0 || ch == 0 || uint64_t(cx) + cw > image.width || uint64_t(cy) + ch > image.height) {
+        result.error = "Invalid Linear DNG area";
+        return result;
+    }
+    Source source;
+    if (!source.open(sourcePath, &result.error, true)) return result;
+    auto sample = [&](uint32_t x, uint32_t y, uint32_t c) {
+        return halfToFloat(image.rgbaHalf[(size_t(cy + y) * image.width + cx + x) * 4 + c]);
+    };
+    // White stays the sensor's white (1.0): values past it (clipped areas the lens shading lifts, LOFIC corners) are
+    // cut there, as the LOFIC DNG itself does. Scaled into the white instead (first try, linear1), clipped areas sat
+    // under 1.0 and Lightroom's white balance turned their edges pink (lamp, 03/12). The peak is kept for the log.
+    float peak = 0.0f;
+    for (uint32_t y = 0; y < ch; ++y) {
+        if (cancelled && (y & 255u) == 0 && cancelled()) {
+            result.cancelled = true;
+            result.error = "Cancelled";
+            return result;
+        }
+        for (uint32_t x = 0; x < cw; ++x)
+            for (uint32_t c = 0; c < 3; ++c) {
+                const float v = sample(x, y, c);
+                if (std::isfinite(v) && v > peak) peak = v;
+            }
+    }
+    result.linearPeak = peak;
+
+    tinydng_raw_info raw = source.info->raw;
+    source.preserveLensInfo(raw);
+    // Demosaiced, black subtracted, lens shading applied: none of the CFA-stage tags apply.
+    for (int i = 0; i < 4; ++i) {
+        raw.black_level[i] = 0;
+        raw.black_level_exact[i] = 0.0;
+        raw.white_level[i] = 1;
+    }
+    raw.black_level_present = 0;
+    raw.has_black_level_exact = 0;
+    raw.has_black_level_repeat = 0;
+    raw.white_level_present = 1;
+    raw.has_active_area = 0;
+    raw.has_crop = 0;
+    raw.has_cfa_layout = 0;
+    raw.linearization_table = nullptr;
+    raw.linearization_table_count = 0;
+    raw.noise_profile_count = 0;  // the demosaic correlates the noise; Lightroom measures its own
+    raw.rawr_private_data = nullptr;
+    raw.rawr_private_size = 0;
+    raw.has_raw_data_unique_id = 0;
+    const uint8_t version[4] = {1, 4, 0, 0};
+    if (!raw.has_dng_version || std::memcmp(raw.dng_version, version, 4) < 0) std::memcpy(raw.dng_version, version, 4);
+    raw.has_dng_version = 1;
+    std::memcpy(raw.dng_backward_version, version, 4);
+    raw.has_dng_backward_version = 1;
+    // Only the lens distortion (WarpRectilinear in list 3) still applies to a linear image; the GainMaps are in the
+    // values. Its centre is relative to the image, so it is kept only when the whole sensor area is written.
+    std::vector<tinydng_opcode> opcodes;
+    const bool whole = cx == 0 && cy == 0 && cw == image.width && ch == image.height;
+    for (size_t i = 0; i < raw.opcode_count && raw.opcodes; ++i)
+        if (image.keepWarp && whole && raw.opcodes[i].list == 3 && raw.opcodes[i].id == 1)
+            opcodes.push_back(raw.opcodes[i]);
+    raw.opcodes = opcodes.empty() ? nullptr : opcodes.data();
+    raw.opcode_count = opcodes.size();
+    raw.gainmaps = nullptr;
+    raw.gainmap_count = 0;
+    raw.warps = nullptr;
+    raw.warp_count = 0;
+    raw.vignettes = nullptr;
+    raw.vignette_count = 0;
+
+    tinydng_exif exif = source.exif(options);
+    tinydng_write_image meta{};
+    meta.width = cw;
+    meta.height = ch;
+    meta.samples_per_pixel = 3;
+    meta.bits_per_sample = 16;
+    meta.sample_format = TINYDNG_SAMPLEFORMAT_IEEEFP;
+    meta.photometric = 34892;  // LinearRaw
+    meta.cfa = nullptr;
+    meta.raw = &raw;
+    meta.exif = &exif;
+    meta.gps = source.gps.gps ? &*source.gps.gps : nullptr;
+
+    constexpr uint32_t kTile = 256;
+    tinydng_error err{};
+    tinydng_write_io sink{};
+    if (tinydng_write_io_open_file(source.ctx, destination.c_str(), &sink, &err) != TINYDNG_OK) {
+        result.error = err.message[0] ? err.message : "Cannot write the Linear DNG";
+        return result;
+    }
+    tinydng_write_options writeOptions{};
+    writeOptions.as_dng = 1;
+    writeOptions.compression = TINYDNG_COMPRESSION_NONE;
+    tinydng_tiling tiling{};
+    tiling.tile_width = tiling.tile_length = kTile;
+    tinydng_writer* writer = nullptr;
+    auto done = [&](bool ok) {
+        sink.close(&sink);
+        if (!ok) std::remove(destination.c_str());
+        return result;
+    };
+    if (tinydng_writer_create(source.ctx, sink, &meta, &writeOptions, &tiling, &writer, &err) != TINYDNG_OK) {
+        result.error = err.message[0] ? err.message : "Cannot start the Linear DNG";
+        return done(false);
+    }
+    const uint32_t across = (cw + kTile - 1) / kTile, down = (ch + kTile - 1) / kTile;
+    std::vector<uint16_t> tile(size_t(kTile) * kTile * 3);
+    for (uint32_t ty = 0; ty < down; ++ty) {
+        if (cancelled && cancelled()) {
+            tinydng_writer_finish(writer, &err);
+            result.cancelled = true;
+            result.error = "Cancelled";
+            return done(false);
+        }
+        for (uint32_t tx = 0; tx < across; ++tx) {
+            const uint32_t x0 = tx * kTile, y0 = ty * kTile;
+            const uint32_t tw = std::min(kTile, cw - x0), th = std::min(kTile, ch - y0);
+            for (uint32_t y = 0; y < th; ++y)
+                for (uint32_t x = 0; x < tw; ++x)
+                    for (uint32_t c = 0; c < 3; ++c) {
+                        const float v = sample(x0 + x, y0 + y, c);
+                        tile[(size_t(y) * tw + x) * 3 + c] = floatToHalf(std::isfinite(v) ? std::min(v, 1.0f) : 0.0f);
+                    }
+            if (tinydng_writer_write_tile(writer, ty * across + tx, tile.data(), &err) != TINYDNG_OK) {
+                tinydng_writer_finish(writer, &err);
+                result.error = err.message[0] ? err.message : "Cannot write the Linear DNG";
+                return done(false);
+            }
+        }
+        if (progress) progress(ty + 1, down);
+    }
+    if (tinydng_writer_finish(writer, &err) != TINYDNG_OK) {
+        result.error = err.message[0] ? err.message : "Cannot finish the Linear DNG";
+        return done(false);
+    }
+    result.ok = true;
+    result.width = cw;
+    result.height = ch;
+    return done(true);
 }
 
 }  // namespace rawrcam::convert

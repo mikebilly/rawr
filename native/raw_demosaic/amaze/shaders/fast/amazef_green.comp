@@ -1,0 +1,147 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// AMaZE demosaicing pass "green" of the fast (large-tile, parallel) AMaZE path.
+// Derived from PhotonCamera by Eszdman (https://github.com/eszdman/PhotonCamera, branch vulkan, commit
+// 3e68e362eda3484d8269251e8ef51c7678249020; app/src/main/cpp/shaders/shared/shaders/amaze), Copyright (C) 2020-2022
+// Eszdman, GPL-3.0-or-later. (Not bjzhou's PhotonCamera.) AMaZE itself: Copyright (c) 2008-2010 Emil Martinec,
+// (c) Ingo Weyrich, GPL-3.0-or-later. Flattened to the packed-buffer storage variant and changed for Rawr:
+// runtime CFA layout and white balance in the push constants, the input read straight from the packed CFA image
+// or the normalized float buffer, and the final pass writing the RGBA16F output image.
+#version 450
+
+layout(local_size_x = 16, local_size_y = 8) in;
+
+uint halfBits(float value, uint hardware) {
+    if (abs(value) >= 0.00006103515625 || isnan(value)) return hardware;
+    return( (floatBitsToUint(value) >> 16) & 0x8000u) | uint(roundEven(abs(value) * 16777216.0));
+}
+uint storeHalfPair(vec2 value) {
+    uint hw = packHalf2x16(value);
+    return halfBits(value.x, hw & 65535u) | (halfBits(value.y, hw >> 16) << 16);
+}
+float halfValue(uint bits, float hardware) {
+    if ( (bits & 0x7c00u) != 0u) return hardware;
+    float magnitude = float(bits & 1023u) / 16777216.0;
+    return(bits & 32768u) == 0u ? magnitude : - magnitude;
+}
+vec2 loadHalfPair(uint bits) {
+    vec2 hw = unpackHalf2x16(bits);
+    return vec2(halfValue(bits & 65535u, hw.x), halfValue(bits >> 16, hw.y));
+}
+
+layout(push_constant) uniform Tile {
+    ivec2 windowSize;
+    ivec2 imageSize;
+    ivec2 tileOrigin;
+    ivec2 tileSize;
+    ivec2 interior;
+    ivec4 fc;         // CFA colour (0=R, 1=G, 2=B) at index (y & 1) * 2 + (x & 1)
+    ivec4 comp;       // packed {R,G1,G2,B} component at the same index (packed CFA input)
+    vec4 wb;          // xyz: white balance gains (divided out again on export), w: input scale of the float buffer
+    vec4 outParams;   // x: output scale, y: output alpha
+} tile;
+
+layout(std430, binding = 0) readonly buffer B0 { float data[]; } u_hvwt;
+vec4 read_u_hvwt(ivec2 p) { return vec4( (p.x & 1) == 0 ? u_hvwt.data[p.y * (tile.windowSize.x >> 1) + (p.x >> 1)] : 0.0, 0, 0, 1); }
+
+layout(std430, binding = 1) readonly buffer B1 { uvec2 data[]; } u_cd2;
+vec4 halfRead1(int idx) { uvec2 v = u_cd2.data[idx]; return vec4(loadHalfPair(v.x), loadHalfPair(v.y)); }
+
+vec4 read_u_cd2(ivec2 p) { return halfRead1(p.y * tile.windowSize.x + p.x); }
+layout(std430, binding = 2) readonly buffer B2 { float data[]; } u_nyq2;
+vec4 read_u_nyq2(ivec2 p) { return vec4( (p.x & 1) == 0 ? u_nyq2.data[p.y * (tile.windowSize.x >> 1) + (p.x >> 1)] : 0.0, 0, 0, 1); }
+
+layout(std430, binding = 3) readonly buffer B3 { uvec2 data[]; } u_grad;
+vec4 halfRead3(int idx) { uvec2 v = u_grad.data[idx]; return vec4(loadHalfPair(v.x), loadHalfPair(v.y)); }
+
+vec4 read_u_grad(ivec2 p) { return halfRead3(p.y * tile.windowSize.x + p.x); }
+
+layout(std430, binding = 4) writeonly buffer B4 { uvec2 data[]; } img_gd;
+void halfWrite4(int idx, vec4 v) { img_gd.data[idx] = uvec2(storeHalfPair(v.rg), storeHalfPair(v.ba)); }
+
+void write_img_gd(ivec2 p, vec4 v) { halfWrite4(p.y * tile.windowSize.x + p.x, v); }
+layout(std430, binding = 5) writeonly buffer B5 { float data[]; } img_hv;
+void write_img_hv(ivec2 p, vec4 v) { if ( (p.x & 1) == 0) img_hv.data[p.y * (tile.windowSize.x >> 1) + (p.x >> 1)] = v.x; }
+
+const float EPS = 1e-5;
+const float EPSSQ = 1e-10;
+const float ARTHRESH = 0.75;
+const float CLIP8_MULT = 0.8;
+
+const float GAUSSODD[4] = float[4] (0.14659727707323927, 0.103592713382435, 0.0732036125103057, 0.0365543548389495);
+
+const float GAUSSGRAD[6] = float[6] (0.03692205946710551, 0.03103755984085744, 0.0260909097373903,
+                                    0.01843709643366797, 0.01549866102028923, 0.009206597080729441);
+const float GAUSSEVEN[2] = float[2] (0.13719494435797422, 0.05640252782101291);
+const float GQUINC[4] = float[4] (0.169917, 0.108947, 0.069855, 0.0287182);
+
+int FC(int y, int x) {
+    return(y & 1) == 0 ? ( (x & 1) == 0 ? tile.fc.x : tile.fc.y)
+                        : ( (x & 1) == 0 ? tile.fc.z : tile.fc.w);
+}
+bool isG(int y, int x) { return(FC(y, x) & 1) == 1; }
+
+int lin(ivec2 p) { return p.y * tile.windowSize.x + p.x; }
+
+ivec2 hpos(int l) {
+    int h = l >> 1;
+    int tsh = tile.windowSize.x >> 1;
+    return ivec2( (h % tsh) * 2, h / tsh);
+}
+
+ivec2 hh(int h) {
+    int tsh = tile.windowSize.x >> 1;
+    return ivec2( (h % tsh) * 2, h / tsh);
+}
+
+float median3(float a, float b, float c) { return max(min(a, b), min(max(a, b), c)); }
+float sq(float x) { return x * x; }
+
+int site_x(ivec2 p) { return isG(p.y, p.x) ? p.x + 1 : p.x; }
+bool inside(ivec2 p, int m) {
+    return p.x >= m && p.y >= m && p.x < tile.windowSize.x - m && p.y < tile.windowSize.y - m;
+}
+
+const int LW = int(gl_WorkGroupSize.x);
+const int LH = int(gl_WorkGroupSize.y);
+
+float hv(ivec2 q) { return read_u_hvwt(ivec2(q.x & ~ 1, q.y)).r; }
+float Cf(ivec2 q) { return read_u_grad(q).a; }
+
+void emit_gd(ivec2 p, vec4 v) { write_img_gd(p, v); }
+void emit_hv(ivec2 p, float v) { write_img_hv(p, vec4(v)); }
+
+float firm(ivec2 s) {
+    float own = hv(s);
+    float alt = 0.25 * (hv(s + ivec2(1, 1)) + hv(s + ivec2(1, - 1)) + hv(s + ivec2(- 1, - 1)) + hv(s + ivec2(- 1, 1)));
+    return abs(0.5 - own) < abs(0.5 - alt) ? alt : own;
+}
+float colorDifference(ivec2 site, float weight) {
+    vec2 cd = read_u_cd2(site).rg;
+    return weight * cd.r + (1.0 - weight) * cd.g;
+}
+
+void main() {
+    ivec2 p = ivec2(gl_GlobalInvocationID.xy) * ivec2(2, 1);
+    if (any(greaterThanEqual(p, tile.windowSize))) return;
+    ivec2 next = p + ivec2(1, 0);
+    ivec2 s = ivec2(site_x(p), p.y);
+    vec4 gd = vec4(Cf(p), 0.0, 0.0, 0.0);
+    float nextGreen = Cf(next);
+    float weight = 0.0;
+    if (inside(s, 8)) {
+        weight = firm(s);
+        gd.g = colorDifference(s, weight);
+        float green = Cf(s) + gd.g;
+        if (read_u_nyq2(p).r > 0.5) {
+            gd.b = sq(green - 0.5 * (Cf(s + ivec2(- 1, 0)) + Cf(s + ivec2(1, 0))));
+            gd.a = sq(green - 0.5 * (Cf(s + ivec2(0, - 1)) + Cf(s + ivec2(0, 1))));
+        }
+        if (s.x == p.x) gd.r = green;
+
+        else nextGreen = Cf(next) + colorDifference(next, weight);
+    }
+    emit_hv(p, weight);
+    emit_hv(next, 0.0);
+    emit_gd(p, gd);
+    emit_gd(next, vec4(nextGreen, 0.0, 0.0, 0.0));
+}

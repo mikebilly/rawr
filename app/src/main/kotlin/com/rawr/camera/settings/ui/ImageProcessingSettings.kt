@@ -275,6 +275,7 @@ internal fun ImageSettings(state: SettingsUiState, dispatch: SettingsDispatch) {
             ToggleSubmenuRow(
                 title = "Film Simulation",
                 checked = v.filmSimEnabled,
+                value = if (v.filmSimEnabled) com.rawr.camera.settings.model.FilmStocks.films.getOrElse(v.filmSimLook.film) { "" } else "Off",
                 testTag = SettingsTestTags.row("Image", "film_simulation"),
                 onOpen = { dispatch.invoke(OpenSection(SettingsSection.FilmSim)) },
                 onCheckedChange = { dispatch.invoke(SetFilmSimEnabled(it)) }

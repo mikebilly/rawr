@@ -9,6 +9,10 @@
 #include <sys/system_properties.h>
 
 #include "develop/HotPixelConceal.h"
+#include "develop/HotPixelMemory.h"
+#if defined(__ANDROID__)
+#include <android/log.h>
+#endif
 #include "develop/render/DenoiseProfile.h"
 #include "geometry/OrientationTransform.h"
 #include "vulkan/VulkanDispatch.h"
@@ -59,12 +63,59 @@ bool SingleFrameCaptureDevelop::start(const std::shared_ptr<const rawrcam::imagi
         // DNG writer is never mutated; without a map the demosaic reads
         // the shared bytes directly (no copy).
         std::shared_ptr<const std::vector<uint8_t>> demosaicRaw(capturedHandle, &captured.raw16);
-        if (!captured.metadata.hotPixelMap.empty() && !captured.raw16.empty()) {
+        // Rawr 17U fork (Dec 10): frames of 1/8 s or longer also get the hot pixels that long bursts of this camera
+        // proved (HotPixelMemory); the camera's own map is empty on the 17 Ultra.
+        std::vector<int32_t> hotMap = captured.metadata.hotPixelMap;
+        std::size_t learned = 0, found = 0;
+        if (captured.metadata.exposureTimeNs >= 125'000'000LL) {
+            const auto known = develop::HotPixelMemory::sites(camera.cameraId, captured.width, captured.height);
+            learned = known.size() / 2;
+            hotMap.insert(hotMap.end(), known.begin(), known.end());
+            // And the ones this frame proves by itself (one pixel of one colour above every neighbour), as a camera's
+            // own defect correction would (Paulo, Dec 10: the map alone left the ones that flicker).
+            const auto& b = captured.metadata.blackLevelPhysicalRggb;
+            const float black = .25f * (b[0] + b[1] + b[2] + b[3]);
+            const float white = captured.metadata.effectiveWhiteLevel > 0.0f ? captured.metadata.effectiveWhiteLevel
+                                                                              : captured.metadata.staticWhiteLevel;
+            if (white > black) {
+                const auto own = develop::findIsolatedHotPixels(captured.raw16, captured.width, captured.height, black, white);
+                found = own.size() / 2;
+                hotMap.insert(hotMap.end(), own.begin(), own.end());
+            }
+            // One entry per pixel (the learned map and this frame's own finds mostly agree), so fixed= counts pixels.
+            std::vector<uint64_t> keys;
+            keys.reserve(hotMap.size() / 2);
+            for (std::size_t i = 0; i + 1 < hotMap.size(); i += 2)
+                keys.push_back((static_cast<uint64_t>(static_cast<uint32_t>(hotMap[i + 1])) << 32) |
+                               static_cast<uint32_t>(hotMap[i]));
+            std::sort(keys.begin(), keys.end());
+            keys.erase(std::unique(keys.begin(), keys.end()), keys.end());
+            hotMap.clear();
+            for (const uint64_t k : keys) {
+                hotMap.push_back(static_cast<int32_t>(k & 0xffffffffu));
+                hotMap.push_back(static_cast<int32_t>(k >> 32));
+            }
+        }
+#if defined(__ANDROID__)
+        // Rawr 17U fork (hot9b): straight to logcat, where emit() lines don't go.
+        __android_log_print(ANDROID_LOG_INFO, "RawrCamNative",
+                            "SINGLE_HOT_PIXELS requestId=%llu camera=%s raw=%ux%u bytes=%zu exposureNs=%lld reported=%zu "
+                            "learned=%zu found=%zu",
+                            static_cast<unsigned long long>(captured.requestId), camera.cameraId.c_str(), captured.width,
+                            captured.height, captured.raw16.size(), static_cast<long long>(captured.metadata.exposureTimeNs),
+                            captured.metadata.hotPixelMap.size() / 2, learned, found);
+#endif
+        if (!hotMap.empty() && !captured.raw16.empty()) {
             auto concealed = std::make_shared<std::vector<uint8_t>>(captured.raw16);
             const std::size_t fixed = develop::concealHotPixelsInPackedRaw16(
-                *concealed, captured.width, captured.height, captured.metadata.hotPixelMap);
+                *concealed, captured.width, captured.height, hotMap);
             emit("HOT_PIXEL_CONCEAL requestId=" + std::to_string(captured.requestId) + " fixed=" +
-                 std::to_string(fixed) + " reported=" + std::to_string(captured.metadata.hotPixelMap.size() / 2));
+                 std::to_string(fixed) + " reported=" + std::to_string(captured.metadata.hotPixelMap.size() / 2) +
+                 " learned=" + std::to_string(learned) + " found=" + std::to_string(found));
+#if defined(__ANDROID__)
+            __android_log_print(ANDROID_LOG_INFO, "RawrCamNative", "SINGLE_HOT_PIXELS requestId=%llu fixed=%zu",
+                                static_cast<unsigned long long>(captured.requestId), fixed);
+#endif
             demosaicRaw = std::move(concealed);
         }
 

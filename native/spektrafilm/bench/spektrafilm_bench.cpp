@@ -15,6 +15,10 @@
 
 #include "../tools/vk_bench_common.hpp"
 #include "spektrafilm/SpektraFilm.h"
+#include "spektrafilm/SpektraFilmProfile.h"
+
+#include <functional>
+#include <map>
 
 namespace {
 
@@ -49,6 +53,21 @@ int main(int argc, char** argv) {
     uint32_t framesInFlight = 1u;  // still exporter uses a single frame slot
     bool conditional = false;  // conditional effect scratch (app stills config)
     bool autoExposure = false;  // meter the (mosaicked) input, set EV like app stills
+    bool profile = false;       // per-pass GPU timestamps (SPEKTRA_FILM_PROFILE builds)
+    const char* dumpPath = nullptr;  // write the RGBA8 output (identity checks)
+    bool passSubmit = false;  // app stills: submit + fence wait after every pass
+    bool reuseInput = false;  // later chunks skip input staging (tileReuseInput)
+    bool dirFlat = false;  // factory-preset DIR: amount 1, no spatial spread
+    bool textured = false;  // hash noise + hard edges on the gradient (spatial tests)
+    double passBudgetMs = 0.0;  // >0: batch passes per submit under this GPU budget
+    // Grain control overrides (<0 / -1: engine default).
+    int grainSublayers = -1;   // 0/1: grainSublayersEnabled
+    int grainSubCount = -1;    // grainSubLayerCount 1..8
+    float grainBlurUm = -1.0f;   // grainFinalBlurUm
+    float grainDyeUm = -1.0f;    // grainBlurDyeCloudsUm
+    float grainMicro = -1.0f;    // grainMicroStructureScale
+    int filmFormat = -1;       // 0..7 (Standard 8 .. IMAX 70)
+    float diffusionBias = 1.0f;  // untiled preview diffusion downsample bias
     for (int i = 1; i < argc; ++i) {
         if (std::strcmp(argv[i], "--spirv-dir") == 0 && i + 1 < argc) {
             spirvDir = argv[++i];
@@ -104,6 +123,35 @@ int main(int argc, char** argv) {
             conditional = true;
         } else if (std::strcmp(argv[i], "--auto-exposure") == 0) {
             autoExposure = true;
+        } else if (std::strcmp(argv[i], "--profile") == 0) {
+            profile = true;
+        } else if (std::strcmp(argv[i], "--pass-budget") == 0 && i + 1 < argc) {
+            passBudgetMs = std::atof(argv[++i]);
+            passSubmit = true;
+        } else if (std::strcmp(argv[i], "--dir-flat") == 0) {
+            dirFlat = true;
+        } else if (std::strcmp(argv[i], "--textured") == 0) {
+            textured = true;
+        } else if (std::strcmp(argv[i], "--reuse-input") == 0) {
+            reuseInput = true;
+        } else if (std::strcmp(argv[i], "--pass-submit") == 0) {
+            passSubmit = true;
+        } else if (std::strcmp(argv[i], "--dump") == 0 && i + 1 < argc) {
+            dumpPath = argv[++i];
+        } else if (std::strcmp(argv[i], "--grain-sublayers") == 0 && i + 1 < argc) {
+            grainSublayers = std::atoi(argv[++i]);
+        } else if (std::strcmp(argv[i], "--grain-sub-count") == 0 && i + 1 < argc) {
+            grainSubCount = std::atoi(argv[++i]);
+        } else if (std::strcmp(argv[i], "--grain-blur-um") == 0 && i + 1 < argc) {
+            grainBlurUm = static_cast<float>(std::atof(argv[++i]));
+        } else if (std::strcmp(argv[i], "--grain-dye-um") == 0 && i + 1 < argc) {
+            grainDyeUm = static_cast<float>(std::atof(argv[++i]));
+        } else if (std::strcmp(argv[i], "--grain-micro") == 0 && i + 1 < argc) {
+            grainMicro = static_cast<float>(std::atof(argv[++i]));
+        } else if (std::strcmp(argv[i], "--film-format") == 0 && i + 1 < argc) {
+            filmFormat = std::atoi(argv[++i]);
+        } else if (std::strcmp(argv[i], "--diffusion-bias") == 0 && i + 1 < argc) {
+            diffusionBias = static_cast<float>(std::atof(argv[++i]));
         }
     }
     if (!spirvDir || !hanatosPath || !gamutPath) {
@@ -172,6 +220,10 @@ int main(int argc, char** argv) {
             ci.look.printDiffusionEnabled = printDiffusion;
             ci.look.scannerEnabled = scanner;
             ci.look.dirCouplersAmount = dir ? 0.5f : 0.0f;
+            if (dirFlat) {
+                ci.look.dirCouplersAmount = 1.0f;
+                ci.look.dirCouplersDiffusionUm = 0.0f;
+            }
             ci.tiledMemorySaving = tileMemory;
             ci.maxTileWidth = tileW;
             ci.maxTileHeight = tileH;
@@ -233,6 +285,23 @@ int main(int argc, char** argv) {
                 spektra_test::floatToHalf(1.0f);
         }
     }
+    if (textured) {
+        for (uint32_t y = 0; y < height; ++y) {
+            for (uint32_t x = 0; x < width; ++x) {
+                uint32_t hsh = x * 73856093u ^ y * 19349663u;
+                hsh ^= hsh >> 13;
+                hsh *= 0x5bd1e995u;
+                hsh ^= hsh >> 15;
+                const bool block = ((x / 97u) + (y / 61u)) % 2u == 0u;
+                for (int c = 0; c < 3; ++c) {
+                    const float n = (float)((hsh >> (c * 8)) & 255u) / 255.0f;
+                    const float base = block ? 0.7f : 0.04f;
+                    halves[((size_t)y * width + x) * 4 + c] =
+                        spektra_test::floatToHalf(base * (0.6f + 0.8f * n));
+                }
+            }
+        }
+    }
     spektra_test::Image input = spektra_test::makeImage(
         ctx, width, height, VK_FORMAT_R16G16B16A16_SFLOAT);
     spektra_test::uploadRgba16f(ctx, pool, input, width, height, halves);
@@ -248,6 +317,46 @@ int main(int argc, char** argv) {
     VkCommandBuffer cmd = VK_NULL_HANDLE;
     spektra_test::check(vkAllocateCommandBuffers(ctx.device, &cai, &cmd),
                         "alloc cmd");
+#ifdef SPEKTRA_FILM_PROFILE
+    std::map<std::string, double> profMs;
+    std::map<std::string, uint32_t> profCount;
+    float tsPeriodNs = 1.0f;
+    if (profile) {
+        VkPhysicalDeviceProperties props{};
+        vkGetPhysicalDeviceProperties(ctx.physical, &props);
+        tsPeriodNs = props.limits.timestampPeriod;
+        VkQueryPoolCreateInfo qi{};
+        qi.sType = VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO;
+        qi.queryType = VK_QUERY_TYPE_TIMESTAMP;
+        qi.queryCount = 8192;
+        spektra_test::check(
+            vkCreateQueryPool(ctx.device, &qi, nullptr, &spektra_prof::pool),
+            "query pool");
+        spektra_prof::capacity = qi.queryCount;
+    }
+    bool profCollect = false;
+    const auto profRead = [&]() {
+        if (!profile || !profCollect || spektra_prof::next < 2) return;
+        std::vector<uint64_t> ts(spektra_prof::next);
+        spektra_test::check(
+            vkGetQueryPoolResults(ctx.device, spektra_prof::pool, 0,
+                                  spektra_prof::next, ts.size() * 8, ts.data(),
+                                  8, VK_QUERY_RESULT_64_BIT |
+                                         VK_QUERY_RESULT_WAIT_BIT),
+            "query results");
+        for (uint32_t q = 1; q < spektra_prof::next; ++q) {
+            const double ms = (double)(ts[q] - ts[q - 1]) * tsPeriodNs * 1e-6;
+            profMs[spektra_prof::labels[q]] += ms;
+            profCount[spektra_prof::labels[q]] += 1;
+        }
+    };
+#else
+    if (profile) {
+        std::fprintf(stderr, "bench: --profile needs -DSPEKTRA_FILM_PROFILE\n");
+        return 2;
+    }
+    const auto profRead = [&]() {};
+#endif
 
     spektrafilm_native::SpektraFilmRecordInfo ri{};
     ri.commandBuffer = cmd;
@@ -260,6 +369,10 @@ int main(int argc, char** argv) {
     }
     if (dir) {
         ri.look.dirCouplersAmount = 0.5f;
+    }
+    if (dirFlat) {
+        ri.look.dirCouplersAmount = 1.0f;
+        ri.look.dirCouplersDiffusionUm = 0.0f;
     }
     if (halation) {
         ri.look.halationEnabled = true;
@@ -277,6 +390,13 @@ int main(int argc, char** argv) {
     if (scanner) {
         ri.look.scannerEnabled = true;
     }
+    if (grainSublayers >= 0) ri.look.grainSublayersEnabled = grainSublayers != 0;
+    if (grainSubCount >= 1) ri.look.grainSubLayerCount = grainSubCount;
+    if (grainBlurUm >= 0.0f) ri.look.grainFinalBlurUm = grainBlurUm;
+    if (grainDyeUm >= 0.0f) ri.look.grainBlurDyeCloudsUm = grainDyeUm;
+    if (grainMicro >= 0.0f) ri.look.grainMicroStructureScale = grainMicro;
+    if (filmFormat >= 0) ri.look.filmFormat = filmFormat;
+    ri.diffusionDownsampleBias = diffusionBias;
     if (autoExposure) {
         // Mosaic the gradient input to RGGB Bayer DN and meter it (mirrors
         // the app stills flow: meter snapshot, set EV). Gradient halves are
@@ -350,13 +470,62 @@ int main(int argc, char** argv) {
         spektra_test::check(vkQueueWaitIdle(ctx.queue), "wait idle");
         return nowMs() - t0;
     };
+    // Mirrors the app's RenderCommandSession::submitAndRestart: every pass
+    // ends, submits and waits, then re-begins with a chunk barrier.
+    double passWaitMs = 0.0;
+    // Budget batching (same policy as the app's FilmPassBatcher): estimate
+    // per-pass GPU time from the last flushed batch; flush once the pending
+    // passes are expected to exceed the budget.
+    uint32_t pendingPasses = 0;
+    double perPassMs = 1.0e9;  // first pass flushes alone (no estimate yet)
+    uint32_t submits = 0;
+    std::function<void()> passFlush = [&]() {
+        ++pendingPasses;
+        if (passBudgetMs > 0.0 && pendingPasses * perPassMs < passBudgetMs) {
+            return;
+        }
+        spektra_test::check(vkEndCommandBuffer(cmd), "pass end");
+        const double ms = submitWait(cmd);
+        passWaitMs += ms;
+        ++submits;
+        perPassMs = std::max(ms / pendingPasses, 0.01);
+        pendingPasses = 0;
+        profRead();
+        spektra_test::check(vkResetCommandBuffer(cmd, 0), "pass reset");
+        VkCommandBufferBeginInfo b{};
+        b.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
+        b.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+        spektra_test::check(vkBeginCommandBuffer(cmd, &b), "pass begin");
+#ifdef SPEKTRA_FILM_PROFILE
+        spektra_prof::begin(cmd);
+#endif
+        VkMemoryBarrier mb{};
+        mb.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER;
+        mb.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT;
+        mb.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_TRANSFER_READ_BIT;
+        vkCmdPipelineBarrier(cmd,
+                             VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT,
+                             VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT,
+                             0, 1, &mb, 0, nullptr, 0, nullptr);
+    };
+    if (passSubmit) {
+        ri.passBoundaryUserData = &passFlush;
+        ri.passBoundary = [](void* user) {
+            (*static_cast<std::function<void()>*>(user))();
+        };
+    }
     const auto runOnce = [&]() {
+        passWaitMs = 0.0;
+        submits = 0;
         const bool twoPhase = boost && tileMemory;
         double gpuMs = 0.0;        if (twoPhase) {
             VkCommandBufferBeginInfo begin{};
             begin.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
             begin.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
             spektra_test::check(vkBeginCommandBuffer(cmd, &begin), "begin");
+#ifdef SPEKTRA_FILM_PROFILE
+            spektra_prof::begin(cmd);
+#endif
             engine->recordBoostMilestone(ri);
             spektra_test::check(vkEndCommandBuffer(cmd), "end");
             gpuMs += submitWait(cmd);
@@ -383,11 +552,19 @@ int main(int argc, char** argv) {
                     (uint32_t)((uint64_t)(k + 1u) * tilesTotal / chunkCount);
                 ri.tileCount = end - ri.tileFirst;
                 ri.tileFinalize = (k + 1u == chunkCount);
+                ri.tileReuseInput = reuseInput && k > 0u;
             }
         spektra_test::check(vkBeginCommandBuffer(cmd, &begin), "begin");
+#ifdef SPEKTRA_FILM_PROFILE
+        spektra_prof::begin(cmd);
+#endif
         engine->record(ri);
         spektra_test::check(vkEndCommandBuffer(cmd), "end");
-        const double chunkMs = submitWait(cmd);
+        const double chunkMs = submitWait(cmd) + passWaitMs;
+        passWaitMs = 0.0;
+        pendingPasses = 0;
+        ++submits;
+        profRead();
         gpuMs += chunkMs;
         if (chunkCount > 1u) {
             std::printf("spektrafilm_bench chunk k=%u/%u tiles=[%u,%u) fin=%d ms=%.1f\n",
@@ -404,9 +581,45 @@ int main(int argc, char** argv) {
     runOnce();  // warmup (descriptor bind, shader compile on some drivers)
     std::vector<double> times;
     times.reserve((size_t)iterations);
+#ifdef SPEKTRA_FILM_PROFILE
+    profCollect = true;
+#endif
     for (int i = 0; i < iterations; ++i) {
         ri.frameSlot = (uint32_t)(i % framesInFlight);
         times.push_back(runOnce());
+    }
+#ifdef SPEKTRA_FILM_PROFILE
+    if (profile) {
+        std::vector<std::pair<double, std::string>> rows;
+        double total = 0.0;
+        for (const auto& kv : profMs) {
+            rows.emplace_back(kv.second / iterations, kv.first);
+            total += kv.second / iterations;
+        }
+        std::sort(rows.rbegin(), rows.rend());
+        std::printf("spektrafilm_bench profile (ms per frame, summed over tiles) total=%.2f\n", total);
+        for (const auto& r : rows) {
+            std::printf("  %-22s %8.2f  %5.1f%%  n=%u\n", r.second.c_str(), r.first,
+                        100.0 * r.first / std::max(total, 1e-9),
+                        profCount[r.second] / (uint32_t)iterations);
+        }
+        vkDestroyQueryPool(ctx.device, spektra_prof::pool, nullptr);
+        spektra_prof::pool = VK_NULL_HANDLE;
+    }
+#endif
+    if (dumpPath) {
+        const std::vector<uint8_t> px =
+            spektra_test::downloadRgba8(ctx, pool, output, width, height);
+        FILE* f = std::fopen(dumpPath, "wb");
+        if (!f) {
+            std::fprintf(stderr, "bench: cannot write %s\n", dumpPath);
+            return 1;
+        }
+        std::fwrite(px.data(), 1, px.size(), f);
+        std::fclose(f);
+    }
+    if (passSubmit) {
+        std::printf("spektrafilm_bench submits/frame=%u\n", submits);
     }
     std::sort(times.begin(), times.end());
     const double median = times[times.size() / 2];

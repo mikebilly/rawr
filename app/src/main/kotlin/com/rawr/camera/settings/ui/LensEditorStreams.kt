@@ -1,5 +1,6 @@
 package com.rawr.camera.settings.ui
 
+import com.rawr.camera.i18n.tr
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.compose.foundation.clickable
@@ -166,7 +167,7 @@ internal fun megapixels(width: Int, height: Int): String? =
 @Composable
 internal fun EditorNote(text: String, warning: Boolean = false, testTag: String? = null) {
     Text(
-        text,
+        tr(text),
         style = MaterialTheme.typography.bodySmall,
         color = if (warning) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurfaceVariant,
         modifier = Modifier

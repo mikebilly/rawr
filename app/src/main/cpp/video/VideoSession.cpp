@@ -1,4 +1,5 @@
 #include "video/VideoSession.h"
+#include "camera/DigitalZoom.h"
 
 #include <android/log.h>
 #include <android/native_window_jni.h>
@@ -77,7 +78,8 @@ VideoSession::ProcessingKey VideoSession::predictedKey(uint32_t width, uint32_t 
                          output_.preferredFormat(bitDepth),
                          desiredConfig_.fccSteps,
                          desiredConfig_.defringeStrength,
-                         kept_};
+                         kept_,
+                         rawrcam::camera::recordingZoomKey()};
 }
 void VideoSession::setProcessingConfig(const VideoProcessingConfig& config) noexcept {
     desiredConfig_ = config;
@@ -99,6 +101,7 @@ bool VideoSession::start(JNIEnv* env, jobject javaSurface, uint32_t width, uint3
                          uint32_t rawHeight, uint32_t bitDepth, const tonemap::lut::LutChain* renderLut) {
     stop();
     recordingTone_.reset();
+    recordingOrientation_ = sensorOrientation_;
     if (rawWidth < width || rawHeight < height) return false;
     const auto startedAt = std::chrono::steady_clock::now();
     const auto sinceStartMs = [&] {
@@ -115,7 +118,8 @@ bool VideoSession::start(JNIEnv* env, jobject javaSurface, uint32_t width, uint3
                           output_.format(),
                           activeConfig_.fccSteps,
                           activeConfig_.defringeStrength,
-                          kept_};
+                          kept_,
+                          rawrcam::camera::recordingZoomKey()};
         const bool reused = hasProcessing(key);
         if (!reused) {
             resources_.release();
@@ -161,7 +165,24 @@ void VideoSession::record(VkCommandBuffer command, uint32_t frameSlot, uint32_t 
     recorder_.record(command, frameSlot, imageIndex, rawWidth, rawHeight, rawFrame, cameraToAp1, frozen, timing,
                      activeConfig_, monitorEnabled, splitSubmit, sceneMeter,
                      activeConfig_.distortionEnabled && lensDistortion_ ? &*lensDistortion_ : nullptr,
-                     dcpProfile_, dcpWeight1_, lensMirror_);
+                     dcpProfile_, dcpWeight1_, lensMirror_ ^ orientationMirror());
+}
+bool VideoSession::switchLens(uint32_t rawWidth, uint32_t rawHeight) {
+    if (!ready()) return true;
+    const auto out = output_.extent();
+    try {
+        resources_.switchRaw(rawWidth, rawHeight, kept_);
+        __android_log_print(ANDROID_LOG_INFO, "RawrNativeVideo",
+                            "VIDEO_LENS_SWITCH raw=%ux%u out=%ux%u orientation=%d recording=%d mirror=%u method=%s",
+                            rawWidth, rawHeight, out.width, out.height, sensorOrientation_, recordingOrientation_,
+                            orientationMirror(), resources_.rawStageMethod());
+        return true;
+    } catch (const std::exception& error) {
+        __android_log_print(ANDROID_LOG_WARN, "RawrNativeVideo", "VIDEO_LENS_SWITCH_FAIL raw=%ux%u out=%ux%u %s",
+                            rawWidth, rawHeight, out.width, out.height, error.what());
+        diagnostic_(std::string("VIDEO_LENS_SWITCH_FAIL ") + error.what());
+        return false;
+    }
 }
 bool VideoSession::prewarmVideo(uint32_t width, uint32_t height, uint32_t bitDepth) {
     VideoSession::ProcessingKey key{};

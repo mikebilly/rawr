@@ -1,4 +1,5 @@
 #include "diagnostics/timing/GpuTimingTracker.h"
+#include "video/VideoPathState.h"
 
 #include <android/log.h>
 #include <sys/system_properties.h>
@@ -190,7 +191,8 @@ void GpuTimingTracker::consumeCompleted(uint32_t slotIndex, std::size_t imported
           << " rawGuideSmoothMs=" << avgMs(rawGuideSmoothNs_, rawCfaSamples_)
           << " rawMs=" << s.avgRawMs << " toneHandoffMs=" << hand << " tonemapMs=" << s.avgTonemapMs
           << " videoProcessMs=" << s.avgVideoProcessMs << " totalGpuMs=" << s.avgTotalGpuMs
-          << " rawState=" << (rawStateEnabled ? 1 : 0);
+          << " rawState=" << (rawStateEnabled ? 1 : 0)
+          << " videoPath=" << rawrcam::video::videoPathState().load(std::memory_order_relaxed);  // Rawr 17U fork
         diagnostic_(d.str());
     }
 }

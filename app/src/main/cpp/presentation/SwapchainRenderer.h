@@ -100,6 +100,9 @@ class SwapchainRenderer final {
         float lensCx, lensCy, lensFx, lensFy, lensFxOut, lensFyOut;
         std::array<float, 8> k;
         uint32_t lensMirror;
+        // Rawr 17U fork: DUAL front camera; keep in step with PresentRecorder.cpp's copy (the pipeline layout's size).
+        uint32_t dualMode;
+        float dualX0, dualX1;
     };
 
     std::pair<uint64_t, int64_t> livePresentation_{};

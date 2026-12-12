@@ -1,0 +1,24 @@
+#version 450
+// Rawr 17U fork: DUAL front camera (VideoPip). The main picture keeps its centre in its half: along the stored
+// frame's x (the axis the halves split, held upright or sideways) the main half is rewritten with the frame a quarter
+// further in, whole 32-bit words of the encoder buffer (P010 or NV12: the luma and chroma rows hold the same number of
+// words), in two passes through a scratch buffer because the source and destination overlap: pass 0 copies the
+// source band out, pass 1 writes it to the main half. The front half is drawn over afterwards.
+layout(local_size_x = 64, local_size_y = 4) in;
+layout(std430, binding = 0) buffer EncoderBuffer { uint words[]; } dst;
+layout(std430, binding = 1) buffer Scratch { uint words[]; } scratch;
+layout(push_constant) uniform Push {
+    uvec4 encoder;  // yOffsetWords, yStrideWords, cOffsetWords, cStrideWords
+    uvec4 rows;     // luma rows, chroma rows, words in the half, first word of the main half
+    ivec4 shift;    // words from the main half to its source, pass (0: out to scratch, 1: back), -, -
+} pc;
+
+void main() {
+    uint k = gl_GlobalInvocationID.x, row = gl_GlobalInvocationID.y;
+    if (k >= pc.rows.z || row >= pc.rows.x + pc.rows.y) return;
+    uint base = row < pc.rows.x ? pc.encoder.x + row * pc.encoder.y : pc.encoder.z + (row - pc.rows.x) * pc.encoder.w;
+    uint at = base + pc.rows.w + k;
+    uint slot = row * pc.rows.z + k;
+    if (pc.shift.y == 0) scratch.words[slot] = dst.words[uint(int(at) + pc.shift.x)];
+    else dst.words[at] = scratch.words[slot];
+}

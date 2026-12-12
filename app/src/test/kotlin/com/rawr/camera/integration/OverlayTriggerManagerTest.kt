@@ -121,10 +121,33 @@ class OverlayTriggerManagerTest {
     }
 
     @Test
+    fun manualFocusModeKeepsPeakingOn() = runTest {
+        val masks = mutableListOf<Int>()
+        val manager = manager(this, masks)
+        manager.setManualFocus(true)
+        manager.pulsePeakManual()
+        advanceTimeBy(OverlayTriggerManager.INACTIVITY_MS + 50)
+        runCurrent()
+        assertEquals(listOf(OverlayTriggerManager.BIT_PEAK), masks)
+        manager.setManualFocus(false)
+        assertEquals(listOf(OverlayTriggerManager.BIT_PEAK, 0), masks)
+    }
+
+    @Test
     fun falseColorBypassesTriggers() = runTest {
         val masks = mutableListOf<Int>()
         val manager = manager(this, masks, armed = emptySet())
         manager.setFalseColor(true)
         assertEquals(listOf(OverlayTriggerManager.BIT_FALSE), masks)
+    }
+
+    @Test
+    fun peakingAlwaysShowsInAutofocus() = runTest {
+        val masks = mutableListOf<Int>()
+        val manager = OverlayTriggerManager(this) { masks += it }
+        manager.setArmed(setOf(OverlayMode.Peaking, OverlayMode.PeakingAlways))
+        assertEquals(listOf(OverlayTriggerManager.BIT_PEAK), masks)
+        manager.setArmed(setOf(OverlayMode.Peaking))
+        assertEquals(listOf(OverlayTriggerManager.BIT_PEAK, 0), masks)
     }
 }

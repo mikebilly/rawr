@@ -98,7 +98,7 @@ VkImage MonitoringOverlayProcessor::overlayImage(uint32_t frameSlot) const {
 
 void MonitoringOverlayProcessor::record(VkCommandBuffer command, uint32_t frameSlot, VkImageView linearView,
                                         VkImage linearImage, VkImageView tonemappedView, VkImage tonemappedImage,
-                                        float shadowsUI, float blacksUI) {
+                                        float shadowsUI, float blacksUI, float focusDetailScale) {
     if (!backend_ || frameSlot >= rawrcam::imaging::kRealtimeFramesInFlight) return;
     if (!layers_.any()) return;
     (void)linearView;
@@ -128,6 +128,7 @@ void MonitoringOverlayProcessor::record(VkCommandBuffer command, uint32_t frameS
     if (layers_.focusPeaking) {
         info.focusParams.enabled = true;
         info.focusParams.sensitivity = focusSensitivity_;
+        info.focusParams.detailScale = std::clamp(focusDetailScale, 1.0f, 8.0f);
     }
     if (layers_.falseColor) {
         info.falseColorParams = monitoring_overlays::FalseColorParams::defaultPreset();

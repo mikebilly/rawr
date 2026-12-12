@@ -150,29 +150,44 @@ int main(int argc, char** argv) {
         VkQueryPool queries{};
         VkQueryPoolCreateInfo qi{VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO};
         qi.queryType = VK_QUERY_TYPE_TIMESTAMP;
-        qi.queryCount = 2;
+        qi.queryCount = 6;
         ck(vkCreateQueryPool(c.dev, &qi, nullptr, &queries), "queries");
         std::vector<double> ms;
+        std::vector<std::array<double, 3>> passes;
         {
             rawr::post::LabDefringe lab(c.pd, c.dev, w, h);
+            lab.setTimestampQueries(queries, 2);
             for (int i = 0; i < count + (count > 1 ? 20 : 0); ++i) {
                 auto cb = cmdAlloc(c, pool);
                 begin(cb);
-                vkCmdResetQueryPool(cb, queries, 0, 2);
+                vkCmdResetQueryPool(cb, queries, 0, 6);
                 vkCmdWriteTimestamp(cb, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, queries, 0);
                 lab.record(cb, src.v, dst.v, matrix.data(), strength);
                 vkCmdWriteTimestamp(cb, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, queries, 1);
                 submit(c, cb);
-                uint64_t t[2]{};
-                ck(vkGetQueryPoolResults(c.dev, queries, 0, 2, sizeof(t), t, sizeof(uint64_t),
+                uint64_t t[6]{};
+                ck(vkGetQueryPoolResults(c.dev, queries, 0, 6, sizeof(t), t, sizeof(uint64_t),
                                          VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WAIT_BIT),
                    "timestamps");
-                if (i >= (count > 1 ? 20 : 0)) ms.push_back(double(t[1] - t[0]) * c.prop.limits.timestampPeriod * 1e-6);
+                const double unit = c.prop.limits.timestampPeriod * 1e-6;
+                if (i >= (count > 1 ? 20 : 0)) {
+                    ms.push_back(double(t[1] - t[0]) * unit);
+                    passes.push_back({double(t[3] - t[2]) * unit, double(t[4] - t[3]) * unit,
+                                      double(t[5] - t[4]) * unit});
+                }
                 vkFreeCommandBuffers(c.dev, pool, 1, &cb);
             }
             std::sort(ms.begin(), ms.end());
+            std::array<double, 3> median{};
+            for (int k = 0; k < 3; ++k) {
+                std::vector<double> v;
+                for (auto& p : passes) v.push_back(p[k]);
+                std::sort(v.begin(), v.end());
+                median[k] = v[v.size() / 2];
+            }
             std::cout << "LAB_PASS gpu=" << c.prop.deviceName << " median_ms=" << ms[ms.size() / 2]
-                      << " scratch_bytes=" << lab.allocatedBytes() << "\n";
+                      << " prepare_ms=" << median[0] << " reduce_ms=" << median[1]
+                      << " reconstruct_ms=" << median[2] << " scratch_bytes=" << lab.allocatedBytes() << "\n";
         }
         auto result = readback(c, pool, dst.i, w, h);
         std::ofstream output(argv[2], std::ios::binary);

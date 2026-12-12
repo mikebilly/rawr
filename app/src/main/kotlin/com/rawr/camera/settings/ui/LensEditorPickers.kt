@@ -1,5 +1,6 @@
 package com.rawr.camera.settings.ui
 
+import com.rawr.camera.i18n.tr
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.compose.foundation.clickable
@@ -200,7 +201,7 @@ internal fun FullScreenPicker(title: String, onDismiss: () -> Unit, content: @Co
             Column(Modifier.fillMaxSize()) {
                 Row(Modifier.fillMaxWidth().padding(4.dp), verticalAlignment = Alignment.CenterVertically) {
                     IconButton(onClick = onDismiss) { Icon(Icons.Rounded.Close, contentDescription = "Close") }
-                    Text(title, style = MaterialTheme.typography.titleLarge)
+                    Text(tr(title), style = MaterialTheme.typography.titleLarge)
                 }
                 content()
             }
@@ -211,7 +212,7 @@ internal fun FullScreenPicker(title: String, onDismiss: () -> Unit, content: @Co
 @Composable
 internal fun PickerHeader(text: String) {
     Text(
-        text.uppercase(),
+        tr(text.uppercase()),
         style = MaterialTheme.typography.labelSmall,
         color = MaterialTheme.colorScheme.primary,
         modifier = Modifier.padding(start = 16.dp, top = 16.dp, bottom = 4.dp)
@@ -230,9 +231,9 @@ internal fun PickerRow(title: String, detail: String?, selected: Boolean, enable
     ) {
         Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
             val alpha = if (enabled) 1f else .45f
-            Text(title, style = MaterialTheme.typography.bodyLarge, color = MaterialTheme.colorScheme.onSurface.copy(alpha = alpha))
+            Text(tr(title), style = MaterialTheme.typography.bodyLarge, color = MaterialTheme.colorScheme.onSurface.copy(alpha = alpha))
             if (detail != null) {
-                Text(detail, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = alpha))
+                Text(tr(detail), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = alpha))
             }
         }
         if (selected) Icon(Icons.Rounded.Check, contentDescription = "Selected", tint = MaterialTheme.colorScheme.primary)
@@ -247,7 +248,7 @@ internal fun PickerLoading() {
 @Composable
 internal fun PickerMessage(text: String) {
     Text(
-        text,
+        tr(text),
         style = MaterialTheme.typography.bodyMedium,
         color = MaterialTheme.colorScheme.onSurfaceVariant,
         modifier = Modifier.padding(16.dp)

@@ -244,6 +244,17 @@ bool JpegCaptureWriter::start(std::uint64_t requestId, const void* rgba8, std::s
             height = crop.height;
         }
     }
+    if (context.digitalZoom > 1.001f) {
+        // Rawr 17U fork: digital zoom - the centre window, scaled back to the size the aspect left (GCam style).
+        const auto crop = zoomCrop(width, height, context.digitalZoom);
+        const auto window = cropPlanes(pixels, width, height, 1, crop);
+        aspectPixels = resizePlanes(window.data(), crop.width, crop.height, 1, width, height);
+        pixels = aspectPixels.data();
+        context.digitalZoomRatio = std::array<std::uint32_t, 2>{std::uint32_t(std::lround(context.digitalZoom * 100.0f)), 100u};
+        __android_log_print(ANDROID_LOG_INFO, "RawrCamNative", "JPEG_DIGITAL_ZOOM requestId=%llu zoom=%.2f %ux%u of %ux%u",
+                            (unsigned long long)requestId, double(context.digitalZoom), crop.width, crop.height, width,
+                            height);
+    }
     try {
         worker_ = std::thread([this, requestId, pixels, width, height, aspectPixels = std::move(aspectPixels),
                                context = std::move(context)]() mutable {
@@ -407,7 +418,8 @@ bool JpegCaptureWriter::startUltraHdr(std::uint64_t requestId, const void* rgba8
     joinWorker();
     const auto* pixels = static_cast<const unsigned char*>(rgba8);
     const auto* mapPixels = static_cast<const unsigned char*>(mapRgba8);
-    const bool hasCaptureColor = mapBytes == mapRequired * 2u;
+    const bool hasCaptureColor =
+        context.fittedGainMap ? context.fittedGainMap->captureColor : mapBytes == mapRequired * 2u;
     const int mapQuality = hasCaptureColor ? 95 : std::clamp(context.ultraHdr.gainmapQuality, 1, 100);
     std::vector<unsigned char> aspectPixels, aspectMap;
     if (context.aspectNum && context.aspectDen) {
@@ -427,6 +439,22 @@ bool JpegCaptureWriter::startUltraHdr(std::uint64_t requestId, const void* rgba8
             mapWidth = mapCrop.width;
             mapHeight = mapCrop.height;
         }
+    }
+    if (context.digitalZoom > 1.001f) {
+        // Rawr 17U fork: digital zoom, the image and its gain map alike (see the SDR path).
+        const std::uint32_t mapPlanes = hasCaptureColor ? 2u : 1u;
+        const auto crop = zoomCrop(width, height, context.digitalZoom);
+        const auto mapCrop = scaledCrop(crop, width, height, mapWidth, mapHeight);
+        const auto window = cropPlanes(pixels, width, height, 1, crop);
+        aspectPixels = resizePlanes(window.data(), crop.width, crop.height, 1, width, height);
+        pixels = aspectPixels.data();
+        const auto mapWindow = cropPlanes(mapPixels, mapWidth, mapHeight, mapPlanes, mapCrop);
+        aspectMap = resizePlanes(mapWindow.data(), mapCrop.width, mapCrop.height, mapPlanes, mapWidth, mapHeight);
+        mapPixels = aspectMap.data();
+        context.digitalZoomRatio = std::array<std::uint32_t, 2>{std::uint32_t(std::lround(context.digitalZoom * 100.0f)), 100u};
+        __android_log_print(ANDROID_LOG_INFO, "RawrCamNative", "JPEG_DIGITAL_ZOOM requestId=%llu zoom=%.2f %ux%u of %ux%u hdr",
+                            (unsigned long long)requestId, double(context.digitalZoom), crop.width, crop.height, width,
+                            height);
     }
     try {
         worker_ = std::thread([this, requestId, pixels, width, height, mapPixels, mapWidth, mapHeight, mapQuality,
@@ -491,18 +519,24 @@ bool JpegCaptureWriter::startUltraHdr(std::uint64_t requestId, const void* rgba8
                          }
                      } joinBase{baseWorker};
                      std::string uhError;
-                     // Single-pass adaptive ceiling: fit + shoulder + chroma
-                     // knee on a worker-local copy (caller's readback stays
-                     // untouched for telemetry). Metadata follows the fit.
+                     // A fitted GPU map carries its encoding range from the render fence.
+                     // Other callers supply the original map and fit a worker-local copy.
                      std::vector<unsigned char> fittedMap;
                      float fittedMax = context.ultraHdr.gainMapMaxLog2;
                      const unsigned char* mapEncodePixels = mapPixels;
                      const auto fitT0 = std::chrono::steady_clock::now();
-                     const bool didFit =
+                     const bool didFit = context.fittedGainMap.has_value() ||
                          fitAndRemapMap(mapPixels, mapWidth, mapHeight, context.ultraHdr, fittedMap, fittedMax,
                                         pixels, width, height);
                      bool colorRestored = false;
-                     if (didFit) {
+                     if (context.fittedGainMap) {
+                         const auto& fit = *context.fittedGainMap;
+                         fittedMax = fit.ceiling;
+                         context.ultraHdr.hdrCapacityMaxLog2 = fit.ceiling;
+                         context.ultraHdr.gainMapMinLog2 = fit.encodedMin;
+                         context.ultraHdr.gainMapMaxLog2 = fit.encodedMax;
+                         colorRestored = fit.captureColor;
+                     } else if (didFit) {
                          mapEncodePixels = fittedMap.data();
                          context.ultraHdr.gainMapMaxLog2 = fittedMax;
                          context.ultraHdr.hdrCapacityMaxLog2 = fittedMax;
@@ -516,12 +550,12 @@ bool JpegCaptureWriter::startUltraHdr(std::uint64_t requestId, const void* rgba8
                      }
                      const auto fitT1 = std::chrono::steady_clock::now();
                      __android_log_print(ANDROID_LOG_INFO, "RawrCamNative",
-                                         "JPEG_UHDR_FIT requestId=%llu fit=%d max=%.2f base=%.2f/%.2f fitMs=%.1f mapPx=%ux%u color=%d range=%.2f/%.2f",
+                                         "JPEG_UHDR_FIT requestId=%llu fit=%d max=%.2f base=%.2f/%.2f fitMs=%.1f mapPx=%ux%u color=%d range=%.2f/%.2f backend=%s",
                                          (unsigned long long)requestId, didFit ? 1 : 0, fittedMax,
                                          context.ultraHdr.baseShare, context.ultraHdr.baseExponent,
                                          std::chrono::duration<double, std::milli>(fitT1 - fitT0).count(), mapWidth,
                                          mapHeight, colorRestored ? 1 : 0, context.ultraHdr.gainMapMinLog2,
-                                         context.ultraHdr.gainMapMaxLog2);
+                                         context.ultraHdr.gainMapMaxLog2, context.fittedGainMap ? "gpu" : "cpu");
                      if (!encodeParallel(mapEncodePixels, mapWidth, mapHeight, mapQuality, kGainMapSubsampling, requestId,
                                          &mapBuf, &mapSize) &&
                          tj3Compress8(mapHandle, mapEncodePixels, static_cast<int>(mapWidth), 0,

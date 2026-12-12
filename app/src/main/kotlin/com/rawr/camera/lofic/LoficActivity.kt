@@ -166,6 +166,7 @@ class LoficActivity : Activity() {
 
     override fun onResume() {
         super.onResume()
+        if (postureListener.canDetectOrientation()) postureListener.enable()
         startThreads()
         if (checkSelfPermission(Manifest.permission.CAMERA) != PackageManager.PERMISSION_GRANTED) {
             // The camera first (the result reads index 0); the notifications for the "JPEG saved" notice.
@@ -180,6 +181,7 @@ class LoficActivity : Activity() {
     }
 
     override fun onPause() {
+        postureListener.disable()
         closeCamera()
         stopThreads()
         super.onPause()
@@ -566,6 +568,8 @@ class LoficActivity : Activity() {
                 val b = device.createCaptureRequest(CameraDevice.TEMPLATE_RECORD)
                 listOfNotNull(previewSurface, videoReader?.surface, rawReaderA?.surface, rawReaderB?.surface).forEach { b.addTarget(it) }
                 b.set(CaptureRequest.CONTROL_MODE, CaptureRequest.CONTROL_MODE_AUTO)
+                // Rawr 17U fork: the lens-shading map, for the DNG's GainMap.
+                b.set(CaptureRequest.STATISTICS_LENS_SHADING_MAP_MODE, CaptureRequest.STATISTICS_LENS_SHADING_MAP_MODE_ON)
                 b.set(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE, Range(s.fps, s.fps))
                 setKey(b, appModuleKey, intArrayOf(180))
                 setKey(b, enableLoficKey, intArrayOf(1))
@@ -788,12 +792,19 @@ class LoficActivity : Activity() {
     private fun matrix(t: ColorSpaceTransform?): Array<Rational>? =
         t?.let { m -> Array(9) { i -> m.getElement(i % 3, i / 3) } }
 
-    private fun dngOrientation(): Int = when (characteristics?.get(CameraCharacteristics.SENSOR_ORIENTATION) ?: 90) {
-        90 -> 6
-        180 -> 3
-        270 -> 8
-        else -> 1
+    // Rawr 17U fork: the phone's posture (clockwise display-rotation degrees), so a landscape photo is saved as one.
+    @Volatile private var deviceRotationDegrees = 0
+    private val postureListener by lazy {
+        object : android.view.OrientationEventListener(this) {
+            override fun onOrientationChanged(angle: Int) {
+                if (angle != ORIENTATION_UNKNOWN)
+                    deviceRotationDegrees = com.rawr.camera.ui.physicalAngleToDisplayRotation(angle)
+            }
+        }
     }
+
+    private fun dngOrientation(): Int = LoficSaver.tiffOrientation(
+        characteristics?.get(CameraCharacteristics.SENSOR_ORIENTATION) ?: 90, deviceRotationDegrees)
 
     private fun save(s: LoficSetup, frameMode: Int, longBytes: ByteArray, shortBytes: ByteArray, frameTimestamp: Long) {
         try {
@@ -817,10 +828,20 @@ class LoficActivity : Activity() {
             }
             val frameIso = result?.get(CaptureResult.SENSOR_SENSITIVITY) ?: resultIso
             val frameExposure = result?.get(CaptureResult.SENSOR_EXPOSURE_TIME) ?: resultExposureNs
+            val ramp = LoficMerge.ramp(frameIso)
+            val guided = LoficMerge.guidedEnabled()
             val ratio = LoficMerge.estimateK(longBytes, shortBytes, s.rows, frameIso)
             val model = LoficSetup.modelK(frameIso)
             val baseline = log2(ratio.k * LoficMerge.SHORT_RANGE / LoficMerge.LONG_CLIP)
             val c = characteristics
+            val shadingMap = result?.get(CaptureResult.STATISTICS_LENS_SHADING_CORRECTION_MAP)?.let { m ->
+                val cols = m.columnCount
+                val rows = m.rowCount
+                val v = FloatArray(cols * rows * 4)
+                for (y in 0 until rows) for (x in 0 until cols) for (ch in 0 until 4)
+                    v[(y * cols + x) * 4 + ch] = m.getGainFactor(ch, x, y)
+                Triple(v, cols, rows)
+            }
             val frameNeutral = result?.let { neutralOf(it) }
             val neutral = frameNeutral ?: lastNeutral
             val neutralSource = when {
@@ -828,6 +849,20 @@ class LoficActivity : Activity() {
                 neutral != null -> "latest"
                 else -> "none"
             }
+            val neutralFloats = neutral?.takeIf { it.size == 3 }?.let {
+                floatArrayOf(it[0].toFloat(), it[1].toFloat(), it[2].toFloat())
+            }
+            val mergeStart = System.nanoTime()
+            val mergeReport = runCatching {
+                LoficNative.stackBegin(LoficSetup.RAW_WIDTH, s.rows)
+                if (LoficNative.stackAdd(longBytes, shortBytes) > 0 &&
+                    LoficNative.stackMerge(0, frameIso, ratio.k.toFloat()) != null) {
+                    LoficNative.stackPrepare(
+                        ratio.k.toFloat(), frameIso, neutralFloats, ramp.lo.toFloat(), ramp.hi.toFloat(), guided
+                    )
+                } else null
+            }.getOrNull()
+            Log.i(TAG, "LOFIC_MERGE ${mergeReport ?: "fallback_kotlin"} ms=${(System.nanoTime() - mergeStart) / 1_000_000}")
             val writer = LoficDngWriter(
                 width = LoficSetup.RAW_WIDTH,
                 height = s.rows,
@@ -848,7 +883,11 @@ class LoficActivity : Activity() {
                 illuminant1 = c?.get(CameraCharacteristics.SENSOR_REFERENCE_ILLUMINANT1),
                 illuminant2 = c?.get(CameraCharacteristics.SENSOR_REFERENCE_ILLUMINANT2)?.toInt(),
                 asShotNeutral = neutral,
-                noiseProfile = LoficMerge.noiseProfile(ratio.k, frameIso)
+                noiseProfile = LoficMerge.noiseProfile(ratio.k, frameIso),
+                floatSamples = LoficDngFormat.isFloat(this),
+                shading = shadingMap?.first,
+                shadingCols = shadingMap?.second ?: 0,
+                shadingRows = shadingMap?.third ?: 0
             )
             val name = "RAWR_" + SimpleDateFormat("yyyyMMdd_HHmmss_SSS", Locale.ROOT).format(Date()) + "_LOFIC.dng"
             val values = ContentValues().apply {
@@ -861,12 +900,19 @@ class LoficActivity : Activity() {
                 ?: error("MediaStore insert failed")
             val l = IntArray(LoficSetup.RAW_WIDTH)
             val sh = IntArray(LoficSetup.RAW_WIDTH)
+            val lb = LoficBlack.long()
+            val sb = LoficBlack.short()
             (contentResolver.openOutputStream(uri) ?: error("no output stream")).use { raw ->
                 BufferedOutputStream(raw, 1 shl 20).use { out ->
+                    val nativeReady = mergeReport != null
                     writer.write(out) { y, row ->
-                        LoficMerge.unpackLong(longBytes, y, l)
-                        LoficMerge.unpackShort(shortBytes, y, sh)
-                        LoficMerge.mergeRow(l, sh, ratio.k, row)
+                        val merged = nativeReady &&
+                            LoficNative.stackRow(y, ratio.k.toFloat(), ramp.lo.toFloat(), ramp.hi.toFloat(), row)
+                        if (!merged) {
+                            LoficMerge.unpackLong(longBytes, y, l, lb)
+                            LoficMerge.unpackShort(shortBytes, y, sh, sb)
+                            LoficMerge.mergeRow(l, sh, ratio.k, row, ramp.lo, ramp.hi)
+                        }
                     }
                 }
             }
@@ -880,6 +926,7 @@ class LoficActivity : Activity() {
             val module = ratio.measured && ratio.k > 0.75 * model && ratio.k < 1.25 * model
             Log.i(TAG, "LOFIC_SAVED name=$name setup=${s.name} mode=$frameMode rows=${s.rows} k=%.1f measured=${ratio.measured} samples=${ratio.samples} model=%.1f iso=$frameIso exposureNs=$frameExposure headroom=%.2f module=$module result=${if (result != null) "matched" else "missing"} resultDeltaNs=${resultDeltaNs ?: "-"} jpeg=$jpeg aeComp=${if (autoExposure) (result?.get(CaptureResult.CONTROL_AE_EXPOSURE_COMPENSATION) ?: "-") else "manual"} af=${result?.get(CaptureResult.CONTROL_AF_STATE) ?: "-"} focus=${result?.get(CaptureResult.LENS_FOCUS_DISTANCE) ?: "-"} neutral=$neutralSource ${neutral?.joinToString(",") { "%.3f".format(Locale.ROOT, it.toDouble()) } ?: "-"}"
                 .format(Locale.ROOT, ratio.k, model, headroom))
+            Log.i(TAG, "LOFIC_BLACK name=$name iso=$frameIso darkLong=${LoficBlack.darkMeans(longBytes, s.rows)} useLong=${LoficBlack.long().joinToString(",")} useShort=${LoficBlack.short().joinToString(",")}")
             message("Saved DCIM/Camera/$name\nk=%.0f (%s, model %.0f) · up to %.1f stops above the Long clip · module %s"
                 .format(Locale.ROOT, ratio.k, if (ratio.measured) "measured" else "model", model, headroom,
                     if (module) "detected" else "not detected (k far from the model)") +
@@ -888,6 +935,7 @@ class LoficActivity : Activity() {
             Log.w(TAG, "save", e)
             message("Save failed: ${e.message}")
         } finally {
+            runCatching { LoficNative.stackEnd() }
             saving = false
         }
     }

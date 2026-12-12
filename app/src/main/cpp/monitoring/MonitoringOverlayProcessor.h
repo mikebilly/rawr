@@ -60,7 +60,8 @@ class MonitoringOverlayProcessor final {
     [[nodiscard]] VkImage overlayImage(uint32_t frameSlot) const;
 
     void record(VkCommandBuffer command, uint32_t frameSlot, VkImageView linearView, VkImage linearImage,
-                VkImageView tonemappedView, VkImage tonemappedImage, float shadowsUI = 0.0f, float blacksUI = 0.0f);
+                VkImageView tonemappedView, VkImage tonemappedImage, float shadowsUI = 0.0f, float blacksUI = 0.0f,
+                float focusDetailScale = 1.0f);
 
    private:
     void transitionImagesToGeneral(VkQueue queue, VkCommandPool commandPool);

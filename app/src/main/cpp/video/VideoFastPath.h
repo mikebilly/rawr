@@ -1,4 +1,5 @@
 #pragma once
+#include <functional>
 #include <vulkan/vulkan.h>
 
 #include <array>
@@ -46,7 +47,8 @@ class VideoFastPath final {
     void record(VkCommandBuffer command, uint32_t frameSlot, const VideoDemosaic::Frame& frame,
                 const VideoDemosaic& geometry, tonemap::TonemapEngine& bake, tonemap::TonemapRecordInfo tone,
                 const EncoderTarget& target, uint32_t queueFamily, VkImageView monitorView, bool monitorEnabled,
-                bool meterEnabled, VkQueryPool stagePool, const Warp* warp = nullptr);
+                bool meterEnabled, VkQueryPool stagePool, const Warp* warp = nullptr,
+                const std::function<void()>& beforeRelease = {});
 
    private:
     struct HostBuffer {

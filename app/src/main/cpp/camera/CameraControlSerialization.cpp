@@ -54,10 +54,14 @@ std::string serializeCameraControlState(const CameraControlState& st) {
       << ",\"keptRowsEnd\":" << c.keptRowsEnd << ",\"keptRowsEndHighFps\":" << c.keptRowsEndHighFps
       << ",\"cameraProfile\":" << quoted(c.cameraProfileId)
       << ",\"profileLenses\":[";
-    for (size_t i = 0; i < c.profileLenses.size(); ++i)
-        s << (i ? "," : "") << "{\"id\":" << quoted(c.profileLenses[i].first)
-          << ",\"label\":" << quoted(c.profileLenses[i].second) << ",\"group\":"
-          << quoted(i < c.profileLensGroups.size() ? c.profileLensGroups[i] : std::string()) << '}';
+    for (size_t i = 0; i < c.profileLenses.size(); ++i) {
+        const auto& lens = c.profileLenses[i];
+        s << (i ? "," : "") << "{\"id\":" << quoted(lens.id)
+          << ",\"label\":" << quoted(lens.label)
+          << ",\"cameraId\":" << quoted(lens.cameraId)
+          << ",\"physicalCameraId\":" << quoted(lens.physicalCameraId)
+          << ",\"group\":" << quoted(lens.group) << '}';
+    }
     s << ']'
       << ",\"sensitivityMin\":" << c.sensitivityMin << ",\"sensitivityMax\":" << c.sensitivityMax
       << ",\"exposureTimeMinNs\":" << c.exposureTimeMinNs << ",\"exposureTimeMaxNs\":" << c.exposureTimeMaxNs
@@ -68,6 +72,7 @@ std::string serializeCameraControlState(const CameraControlState& st) {
       << ",\"isoPrioritySupported\":" << (c.isoPrioritySupported ? "true" : "false")
        << ",\"tapAfSupported\":" << (c.tapAfSupported ? "true" : "false")
        << ",\"dngOnly\":" << (c.dngOnly ? "true" : "false")
+       << ",\"wideRaw\":" << (c.wideRaw ? "true" : "false")
        // Rawr 17U fork: the highest video frame rate the lens's sensor mode runs (0 = no limit), for the fps button.
        << ",\"videoFpsMax\":" << c.sensorModeFpsCeiling
        << ",\"lensUnavailable\":" << (c.lensUnavailable ? "true" : "false")

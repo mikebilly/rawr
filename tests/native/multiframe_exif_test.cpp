@@ -86,10 +86,15 @@ int main() {
     assert(!contains(sharp, "F1:") && !contains(sharp, "F2:"));
     const std::string fallback = buildSharpnessSection(MultiframeBaseFrameMode::Sharpest, {}, 2, 4);
     assert(contains(fallback, "middle fallback"));
-    // Full-size bursts: the first frame (closest to the press) is the base, whatever the merge.
-    const std::string first = buildSharpnessSection(MultiframeBaseFrameMode::Sharpest, {}, 0, 16, true, true);
-    assert(contains(first, "Mode: first frame") && contains(first, "- Reference: frame 1 of 16\n"));
-    assert(!contains(first, "shutter press (best") && !contains(first, "middle"));
+    // Full-size bursts: the sharpest frame just after the press is the base, whatever the merge.
+    const std::string early = buildSharpnessSection(MultiframeBaseFrameMode::Sharpest, {}, 0, 16, true, true);
+    assert(contains(early, "Mode: sharpest just after the shutter press") && contains(early, "first 500 ms"));
+    assert(contains(early, "- Reference: frame 1 of 16\n") && !contains(early, "First frame sharpness"));
+    assert(!contains(early, "shutter press (best") && !contains(early, "middle"));
+    const std::string shaken =
+        buildSharpnessSection(MultiframeBaseFrameMode::Middle, {0.5f, 2.0f, 1.0f}, 1, 3, false, true);
+    assert(contains(shaken, "- Reference: frame 2 of 3\n"));
+    assert(contains(shaken, "- First frame sharpness: 0.250 (relative to base)\n"));
 
     const std::string timings = formatMultiframeTimings(stages, MultiframeBaseFrameMode::Sharpest);
     assert(contains(timings, "Multiframe: 3120.3 ms"));

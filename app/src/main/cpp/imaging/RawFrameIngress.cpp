@@ -9,6 +9,7 @@
 #include <utility>
 
 #include "imaging/FrameLimits.h"
+#include "imaging/Raw16CpuSnapshot.h"
 #ifdef __ANDROID__
 #include "imaging/LoficGrab.h"
 #include "imaging/RawPixelSource.h"
@@ -261,7 +262,16 @@ void RawFrameIngress::logImageDescription(AImage* image) {
     LOGI("%s", d.str().c_str());
     if (diagnostic_) diagnostic_(d.str());
 
-    if (planesStatus == AMEDIA_OK && planes > 0) {
+    AHardwareBuffer* buffer = nullptr;
+    // The reader's own usage decides: the buffers it hands out carry extra usage bits (0x20103) that claim CPU read.
+    const bool readerCpuReadable = (usage_ & AHARDWAREBUFFER_USAGE_CPU_READ_MASK) != 0;
+    if (planesStatus == AMEDIA_OK && planes > 0 &&
+        (!readerCpuReadable || AImage_getHardwareBuffer(image, &buffer) != AMEDIA_OK || !bufferCpuReadable(buffer))) {
+        // The reader has no CPU read usage: the plane queries would only fail (and log an NDK error per frame).
+        const std::string skipped = "RAW_AIMAGE_PLANE skipped=no_cpu_read_usage planes=" + std::to_string(planes);
+        LOGI("%s", skipped.c_str());
+        if (diagnostic_) diagnostic_(skipped);
+    } else if (planesStatus == AMEDIA_OK && planes > 0) {
         for (int32_t i = 0; i < planes; ++i) {
             int32_t rowStride = 0;
             int32_t pixelStride = 0;

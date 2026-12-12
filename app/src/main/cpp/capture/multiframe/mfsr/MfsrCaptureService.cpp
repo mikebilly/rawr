@@ -5,7 +5,10 @@
 #include <unistd.h>
 
 #include <algorithm>
+#include <cstdio>
 #include <chrono>
+#include <cmath>
+#include <limits>
 #include <rawr/raw_merge_rexture_gpu/BaseSelection.h>
 #include <stdexcept>
 
@@ -13,6 +16,8 @@
 #include "capture/multiframe/BracketCollector.h"
 #include "capture/multiframe/BracketExposure.h"
 #include "capture/multiframe/MergeArenaEstimate.h"
+#include "capture/multiframe/CpuAlignPolicy.h"
+#include "capture/multiframe/CpuFlowAligner.h"
 #include "capture/multiframe/mfsr/MfsrCaptureJob.h"
 #include "capture/persistence/AcquiredRawJournal.h"
 #include "capture/persistence/CaptureJob.h"
@@ -28,6 +33,39 @@ constexpr auto kBracketWait = std::chrono::milliseconds(2500);
 constexpr std::size_t kMaxBurstFrames = 30u;  // capture journal limit
 #define LOGE(...) __android_log_print(ANDROID_LOG_ERROR, kTag, __VA_ARGS__)
 #define LOGI(...) __android_log_print(ANDROID_LOG_INFO, kTag, __VA_ARGS__)
+
+// CPU alignment for a live Rexture burst, when CpuAlignPolicy says so: frames with the reference's levels and exposure are
+// aligned on the CPU from the journal's copies while the GPU merges the others.
+std::shared_ptr<CpuFlowAligner> makeCpuFlowAligner(const FrozenBurst& burst, std::uint32_t mergeAlgorithm, std::uint32_t cpuAlignSetting) {
+    if (mergeAlgorithm != kMergeAlgorithmRexture || burst.frames.size() < 4u || burst.metadata.size() != burst.frames.size() ||
+        burst.referenceIndex >= burst.frames.size())
+        return nullptr;
+    auto& policy = CpuAlignPolicy::instance();
+    const auto decision = policy.decideNow(cpuAlignSetting);
+    LOGI("MULTIFRAME_CPU_ALIGN_GATE enabled=%d threads=%d gpuMsPerMP=%.2f fastCores=%d reason=\"%s\"", decision.enabled ? 1 : 0,
+         decision.threads, policy.gpuMsPerMegapixel(), CpuAlignPolicy::fastCoreCount(), decision.reason);
+    if (!decision.enabled) return nullptr;
+    const auto& reference = burst.frames[burst.referenceIndex];
+    CpuFlowAligner::Setup setup{};
+    setup.width = reference.raw.ref.width;
+    setup.height = reference.raw.ref.height;
+    setup.black = reference.parameters.normalization.blackByPhase;
+    setup.white = reference.parameters.normalization.whiteLevel;
+    setup.reference = burst.referenceIndex;
+    setup.threads = decision.threads;
+    const double referenceExposure = linearExposure(burst.metadata[burst.referenceIndex]);
+    for (std::size_t i = 0; i < burst.frames.size(); ++i) {
+        const auto& frame = burst.frames[i];
+        const double exposure = linearExposure(burst.metadata[i]);
+        const bool sameExposure =
+            referenceExposure > 0.0 && exposure > 0.0 && std::fabs(referenceExposure / exposure - 1.0) <= 1.0e-3;
+        setup.eligible.push_back(i != burst.referenceIndex && sameExposure && frame.raw.ref.width == setup.width &&
+                                 frame.raw.ref.height == setup.height &&
+                                 frame.parameters.normalization.whiteLevel == setup.white &&
+                                 frame.parameters.normalization.blackByPhase == setup.black);
+    }
+    return std::make_shared<CpuFlowAligner>(std::move(setup));
+}
 }  // namespace
 
 MfsrCaptureService::MfsrCaptureService(rawrcam::vulkan::VulkanContext& vulkan, std::mutex& queue0Mutex,
@@ -40,6 +78,7 @@ MfsrCaptureService::MfsrCaptureService(rawrcam::vulkan::VulkanContext& vulkan, s
     // Multiframe+film captures take ~1min end-to-end; the 30s default would
     // evict between every two shots and reuse could never trigger.
     renderedStill_.setFilmIdleEvictSeconds(300);
+    CpuAlignPolicy::instance().setStoragePath(filesDir_ + "/mf_gpu_align_ms_per_mp.txt");
 }
 
 MfsrCaptureService::~MfsrCaptureService() {
@@ -60,10 +99,25 @@ MfsrCaptureService::~MfsrCaptureService() {
 }
 
 void MfsrCaptureService::configure(const Geometry& geometry, bool warmEnabled) {
+    // Rawr 17U fork: a journal-only merge still running keeps its engines; the worker resets them after it and warms
+    // the new geometry's arena once idle (rewarmArena), so the new lens starts without waiting for the photo.
+    if (workerDetachable()) {
+        stopWarm();
+        deferredReset_.store(true, std::memory_order_release);
+        std::lock_guard<std::mutex> lock(queueMutex_);
+        geometry_ = geometry;
+        const std::uint64_t arena = warmEnabled ? estimateMergeArenaBytes(geometry.rawWidth, geometry.rawHeight,
+                                                                          burstCoordinator_.nextAlgorithmId())
+                                                : 0u;
+        warmArenaBytes_ = arena <= 1536ull * 1024u * 1024u ? arena : 0u;
+        LOGI("MULTIFRAME_CONFIGURE_DEFERRED raw=%ux%u (a merge is still running)", geometry.rawWidth, geometry.rawHeight);
+        return;
+    }
     stopWorker();
     stopWarm();
     burstCoordinator_.reset();
     geometry_ = geometry;
+    warmArenaBytes_ = 0;
     if (vulkan_.device() == VK_NULL_HANDLE || !warmEnabled) return;
     // An arena is laid out for the whole frame, not for the tuned 12.5 MP
     // geometry: Rexture is ~0.8 GiB at 12.5 MP but ~3.3 GiB at 50 MP and
@@ -82,19 +136,26 @@ void MfsrCaptureService::configure(const Geometry& geometry, bool warmEnabled) {
         return;
     }
     stopWarm();
+    warmArenaBytes_ = arenaBytes;
     try {
         // Delayed start: compiling 26 pipelines + allocating the arena
         // during preview spin-up blanks the viewfinder on cold start
         // (startup already compiles preview's own pipelines). Wait until
         // preview is up; abort early if reconfigured meanwhile. A shutter
         // before the delay simply falls back to cold init.
-        const std::uint64_t generation = warmGeneration_.load() + 1u;
-        warmGeneration_.store(generation);
+        std::uint64_t generation = 0;
+        {
+            std::lock_guard<std::mutex> lock(warmMutex_);
+            generation = warmGeneration_.load() + 1u;
+            warmGeneration_.store(generation);
+        }
         const std::uint32_t rawW = geometry_.rawWidth, rawH = geometry_.rawHeight;
         warmThread_ = std::thread([this, generation, rawW, rawH] {
-            for (int i = 0; i < 25; ++i) {
-                std::this_thread::sleep_for(std::chrono::milliseconds(100));
-                if (generation != warmGeneration_.load()) return;
+            {
+                std::unique_lock<std::mutex> lock(warmMutex_);
+                if (warmCv_.wait_for(lock, std::chrono::milliseconds(2500),
+                                     [&] { return generation != warmGeneration_.load(); }))
+                    return;
             }
             try {
                 const auto begin = std::chrono::steady_clock::now();
@@ -120,6 +181,16 @@ void MfsrCaptureService::configure(const Geometry& geometry, bool warmEnabled) {
 }
 
 void MfsrCaptureService::reset() noexcept {
+    // Rawr 17U fork (lens switch during a 50 MP merge): see configure.
+    if (workerDetachable()) {
+        stopWarm();
+        deferredReset_.store(true, std::memory_order_release);
+        std::lock_guard<std::mutex> lock(queueMutex_);
+        geometry_ = {};
+        warmArenaBytes_ = 0;
+        LOGI("MULTIFRAME_RESET_DEFERRED (a merge is still running)");
+        return;
+    }
     stopWorker();
     stopWarm();
     burstCoordinator_.reset();
@@ -203,6 +274,8 @@ std::uint64_t MfsrCaptureService::start(std::unique_ptr<PendingMultiframeCapture
                     current->readyCondition.wait(lock, [&] { return current->ready || current->selected; });
                     live = current->live;
                 }
+                currentKind_.store(live ? 1 : 2, std::memory_order_release);
+                applyDeferredReset();
                 MultiframeWorkItem* originalItem = current->work.get();
                 auto& original = *originalItem;
                 // Kept for the failure report once the work item belongs to the job.
@@ -215,6 +288,10 @@ std::uint64_t MfsrCaptureService::start(std::unique_ptr<PendingMultiframeCapture
                         original.awaitDurable = [spool] {
                             std::unique_lock<std::mutex> lock(spool->mutex);
                             spool->readyCondition.wait(lock, [&] { return spool->ready; });
+                        };
+                        original.journalTimings = [spool] {
+                            std::lock_guard<std::mutex> lock(spool->mutex);
+                            return spool->journal;
                         };
                         original.capture->pinsMayRelease = [spool] {
                             return spool->durable.load(std::memory_order_acquire);
@@ -277,6 +354,8 @@ std::uint64_t MfsrCaptureService::start(std::unique_ptr<PendingMultiframeCapture
                     restored->mergedDng.outputFd = std::move(original.mergedDng.outputFd);
                     restored->mergedJpeg.output.outputFd = std::move(original.mergedJpeg.output.outputFd);
                     restored->dumpRzslRequested = original.dumpRzslRequested;
+                    // Not in the journal either: the JPEG's "since shutter press" line needs the press time.
+                    restored->mergedJpeg.output.pressedAtBoottimeNs = original.mergedJpeg.output.pressedAtBoottimeNs;
                     // Not part of the journal: carried over from the live request.
                     restored->mergedJpeg.develop.multiframeNativeRgb = original.mergedJpeg.develop.multiframeNativeRgb;
                     MfsrCaptureJob::Context ctx{vulkan_,
@@ -322,7 +401,19 @@ std::uint64_t MfsrCaptureService::start(std::unique_ptr<PendingMultiframeCapture
                     std::unique_lock<std::mutex> lock(current->mutex);
                     current->readyCondition.wait(lock, [&] { return current->ready; });
                 }
+                {
+                    bool idle;
+                    {
+                        std::lock_guard<std::mutex> lock(queueMutex_);
+                        idle = queuedWork_.empty();
+                    }
+                    if (idle) {
+                        applyDeferredReset();
+                        rewarmArena();
+                    }
+                }
                 std::lock_guard<std::mutex> lock(queueMutex_);
+                currentKind_.store(0, std::memory_order_release);
                 if (!queuedWork_.empty()) {
                     current = std::move(queuedWork_.front());
                     queuedWork_.pop_front();
@@ -362,6 +453,7 @@ void MfsrCaptureService::spoolLoop() {
             spoolQueue_.pop_front();
         }
         bool liveRun = false;
+        JournalTimings journal;
         try {
             // Deferred sharpest-reference selection, entirely on the GPU: one
             // small compute scoring pass over the pinned burst images, then a
@@ -418,10 +510,16 @@ void MfsrCaptureService::spoolLoop() {
                 try {
                     const auto begin = std::chrono::steady_clock::now();
                     std::vector<rawr::raw_gpu_pipeline::RextureFrameScorer::Score> scores;
-                    // The burst is frozen at the press: the newest frame is the press time.
+                    // Only the frozen normal burst defines the reference window.
+                    // Rawr 17U fork: and never the HDR+ Bracketed frames appended after the ZSL burst (zslCount).
+                    const auto normalCount = std::min<std::size_t>(zslCount, burst.frames.size() - burst.rextureLongFrameCount);
+                    // Only the Rexture long frames (#180), never the bracket ones: those sit after the ZSL burst too.
+                    const auto longFrames = burst.metadata.end() - std::ptrdiff_t(burst.rextureLongFrameCount);
                     std::vector<double> times;
-                    for (const auto& m : burst.metadata) times.push_back(double(m.timestampNs) * 1.0e-9);
-                    const double press = *std::max_element(times.begin(), times.begin() + std::ptrdiff_t(zslCount));
+                    times.reserve(normalCount);
+                    for (std::size_t i = 0; i < normalCount; ++i)
+                        times.push_back(double(burst.metadata[i].timestampNs) * 1.0e-9);
+                    const double press = *std::max_element(times.begin(), times.end());
                     std::vector<std::size_t> windowIndex;
                     {
                         std::lock_guard<std::mutex> scoreLock(sharpnessMutex_);
@@ -451,21 +549,30 @@ void MfsrCaptureService::spoolLoop() {
                         // are scored; the rest keep a zero score and are never candidates.
                         std::vector<rawr::raw_gpu_pipeline::BurstFrame> windowFrames;
                         windowIndex.clear();
-                        for (std::size_t i = 0; i < burst.frames.size(); ++i)
-                            if (i < zslCount && press - times[i] <= rawr::raw_merge_rexture_gpu::kBaseWindowSeconds) {
+                        for (std::size_t i = 0; i < normalCount; ++i) {
+                            if (!std::all_of(longFrames, burst.metadata.end(), [&](const auto& longer) {
+                                    return usableRextureLongFrame(burst.metadata[i], longer);
+                                })) {
+                                times[i] = -std::numeric_limits<double>::infinity();
+                                continue;
+                            }
+                            if (press - times[i] <= rawr::raw_merge_rexture_gpu::kBaseWindowSeconds) {
                                 windowIndex.push_back(i);
                                 windowFrames.push_back(burst.frames[i]);
                             }
-                        const auto windowScores =
-                            rextureScorer_.score(windowFrames, burst.frames.front().raw.ref.width,
-                                                 burst.frames.front().raw.ref.height, cfa <= 3u ? cfa : 0u, alpha, beta);
-                        scores.assign(burst.frames.size(), {});
+                        }
+                        scores.resize(normalCount);
                         pressValue.assign(burst.frames.size(), 0.0f);
-                        for (std::size_t k = 0; k < windowIndex.size(); ++k) scores[windowIndex[k]] = windowScores[k];
+                        if (!windowFrames.empty()) {
+                            const auto windowScores = rextureScorer_.score(windowFrames, burst.frames.front().raw.ref.width,
+                                burst.frames.front().raw.ref.height, cfa <= 3u ? cfa : 0u, alpha, beta);
+                            for (std::size_t k = 0; k < windowIndex.size(); ++k) scores[windowIndex[k]] = windowScores[k];
+                        }
                     }
                     std::vector<rawr::raw_merge_rexture_gpu::FrameScore> frameScores;
                     for (std::size_t i = 0; i < scores.size(); ++i) frameScores.push_back({scores[i].sharp, scores[i].sat});
-                    const auto best = static_cast<std::uint32_t>(rawr::raw_merge_rexture_gpu::chooseBaseAtPress(frameScores, times, press));
+                    const auto best = windowIndex.empty() ? burst.referenceIndex :
+                        static_cast<std::uint32_t>(rawr::raw_merge_rexture_gpu::chooseBaseAtPress(frameScores, times, press));
                     for (const std::size_t i : windowIndex) {
                         const double age = std::max(press - times[i], 0.0);
                         const bool inWindow = age <= rawr::raw_merge_rexture_gpu::kBaseWindowSeconds;
@@ -515,6 +622,10 @@ void MfsrCaptureService::spoolLoop() {
                 // pending->work again.
                 auto journalJob = persistence::makeBurstJob(*pending->work);
                 auto* liveBurst = pending->work->capture.get();
+                // The journal's frame copies also feed the CPU alignment; set before the worker owns the burst.
+                const auto cpuFlow = makeCpuFlowAligner(*liveBurst, pending->work->tuning.mergeAlgorithm, pending->work->tuning.cpuAlignMode);
+                liveBurst->cpuFlow = cpuFlow;
+                liveBurst->readJournalFrame = persistence::journalFrameReader(pending->path);
                 {
                     std::lock_guard<std::mutex> lock(pending->mutex);
                     pending->live = true;
@@ -522,7 +633,8 @@ void MfsrCaptureService::spoolLoop() {
                 }
                 liveRun = true;
                 pending->readyCondition.notify_all();
-                persistence::saveBurstFrames(pending->path, journalJob, *liveBurst, requestId, vulkan_, queue0Mutex_);
+                journal = persistence::saveBurstFrames(pending->path, journalJob, *liveBurst, requestId, vulkan_,
+                                                       queue0Mutex_, cpuFlow.get());
                 pending->durable.store(true, std::memory_order_release);
             } else {
                 persistence::saveBurst(pending->path, *pending->work, vulkan_, queue0Mutex_);
@@ -538,6 +650,7 @@ void MfsrCaptureService::spoolLoop() {
         spooling_.fetch_sub(1, std::memory_order_acq_rel);
         {
             std::lock_guard<std::mutex> lock(pending->mutex);
+            pending->journal = journal;
             pending->ready = true;
         }
         pending->readyCondition.notify_all();
@@ -554,8 +667,74 @@ void MfsrCaptureService::stopWorker() noexcept {
     workerActive_ = false;
 }
 
+namespace {
+// /proc MemAvailable; 0 when unreadable.
+std::uint64_t memAvailableBytes() noexcept {
+    std::FILE* f = std::fopen("/proc/meminfo", "r");
+    if (!f) return 0;
+    char line[160];
+    std::uint64_t kb = 0;
+    while (std::fgets(line, sizeof(line), f))
+        if (std::sscanf(line, "MemAvailable: %llu kB", reinterpret_cast<unsigned long long*>(&kb)) == 1) break;
+    std::fclose(f);
+    return kb * 1024u;
+}
+}  // namespace
+
+void MfsrCaptureService::rewarmArena() noexcept {
+    // A burst releases its arena before the render so the render has the memory (MfsrCaptureJob keeps it only when
+    // 4 GiB stay free next to it, which this phone never has: every shot after the first then paid ~250 ms to build
+    // it again). The camera holds the same arena while it is open (configure), so give it back once the burst is
+    // done, if the system still has room beside it.
+    Geometry geometry{};
+    std::uint64_t warmArenaBytes = 0;
+    {
+        std::lock_guard<std::mutex> lock(queueMutex_);
+        geometry = geometry_;
+        warmArenaBytes = warmArenaBytes_;
+    }
+    if (warmArenaBytes == 0 || geometry.rawWidth == 0 || vulkan_.device() == VK_NULL_HANDLE) return;
+    constexpr std::uint64_t kRewarmHeadroomBytes = 1536ull * 1024u * 1024u;
+    const std::uint64_t avail = memAvailableBytes();
+    if (avail < warmArenaBytes + kRewarmHeadroomBytes) {
+        LOGI("MULTIFRAME_REWARM skip availMB=%.0f arenaMB=%.0f", double(avail) / 1048576.0, double(warmArenaBytes) / 1048576.0);
+        return;
+    }
+    try {
+        const auto begin = std::chrono::steady_clock::now();
+        burstCoordinator_.warmAll(vulkan_.physicalDevice(), vulkan_.device(), vulkan_.queueFamily(), geometry.rawWidth,
+                                  geometry.rawHeight);
+        LOGI("MULTIFRAME_REWARM arena ready in %.1f ms (availMB=%.0f)",
+             std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - begin).count(),
+             double(avail) / 1048576.0);
+    } catch (...) {
+        LOGE("MULTIFRAME_REWARM_FAIL (next burst builds its own arena)");
+    }
+}
+
+bool MfsrCaptureService::workerDetachable() noexcept {
+    std::lock_guard<std::mutex> lock(queueMutex_);
+    if (!workerActive_ || currentKind_.load(std::memory_order_acquire) != 2) return false;
+    for (const auto& queued : queuedWork_) {
+        std::lock_guard<std::mutex> itemLock(queued->mutex);
+        if (!queued->ready || queued->live) return false;
+    }
+    return true;
+}
+
+void MfsrCaptureService::applyDeferredReset() noexcept {
+    if (!deferredReset_.exchange(false, std::memory_order_acq_rel)) return;
+    LOGI("MULTIFRAME_DEFERRED_RESET_APPLIED");
+    burstCoordinator_.reset();
+    renderedStill_.reset();
+}
+
 void MfsrCaptureService::stopWarm() noexcept {
-    ++warmGeneration_;
+    {
+        std::lock_guard<std::mutex> lock(warmMutex_);
+        ++warmGeneration_;
+    }
+    warmCv_.notify_all();
     if (warmThread_.joinable()) warmThread_.join();
 }
 

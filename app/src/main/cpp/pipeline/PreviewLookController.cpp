@@ -226,6 +226,11 @@ void PreviewLookController::createTone() {
     toneCreate.context.device = vulkanContext_.device();
     toneCreate.shaderSpirv = reinterpret_cast<const uint32_t*>(tonemap_spv);
     toneCreate.shaderSpirvBytes = tonemap_spv_size;
+    // tonemap.comp's default local size (no LOCAL_X/LOCAL_Y flags in the embed).
+    toneCreate.workgroupSizeX = 8;
+    toneCreate.workgroupSizeY = 16;
+    // One pipeline per render path, built on its first use: the unused paths cost ~2x (Adreno 840).
+    toneCreate.specializeRenderPath = true;
     toneCreate.maxFramesInFlight = rawrcam::imaging::kRealtimeFramesInFlight;
     toneCreate.lutChain = renderLut ? &*renderLut : nullptr;
     tonemap_ = std::make_unique<tonemap::TonemapEngine>(toneCreate);

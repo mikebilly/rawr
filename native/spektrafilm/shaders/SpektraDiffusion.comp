@@ -361,10 +361,21 @@ vec4 gaussianSampleDownsampleTempY(uvec2 gid, uint componentIndex, uint plane, u
   return value;
 }
 
+// Reduced-domain ops (7/8/9/11/12): the active rect is in reduced-tile
+// coordinates (origin 0 + full size = whole reduced tile).
+bool reducedGid(uvec2 dispatchGid, out uvec2 gid) {
+  gid = dispatchGid + uvec2(params.activeOriginX, params.activeOriginY);
+  return params.activeWidth == 0u ||
+    (dispatchGid.x < params.activeWidth && dispatchGid.y < params.activeHeight);
+}
+
 void main() {
   const uvec2 dispatchGid = gl_GlobalInvocationID.xy;
   if (params.operation == kOpDownsample) {
-    const uvec2 gid = dispatchGid;
+    uvec2 gid;
+    if (!reducedGid(dispatchGid, gid)) {
+      return;
+    }
     const uint scale = max(params.componentIndex, 1u);
     const uint reducedWidth = downsampleWidth(scale);
     const uint reducedHeight = downsampleHeight(scale);
@@ -375,7 +386,10 @@ void main() {
     return;
   }
   if (params.operation == kOpDownsampleBlurX || params.operation == kOpDownsampleGroupBlurX) {
-    const uvec2 gid = dispatchGid;
+    uvec2 gid;
+    if (!reducedGid(dispatchGid, gid)) {
+      return;
+    }
     const uint groupCount = params.operation == kOpDownsampleGroupBlurX ? groupCountFromPacked(params._pad2) : 1u;
     const uint scale = downsampleScaleFromPacked(params._pad2);
     const uint reducedWidth = downsampleWidth(scale);
@@ -395,7 +409,10 @@ void main() {
     return;
   }
   if (params.operation == kOpDownsampleBlurY || params.operation == kOpDownsampleGroupBlurY) {
-    const uvec2 gid = dispatchGid;
+    uvec2 gid;
+    if (!reducedGid(dispatchGid, gid)) {
+      return;
+    }
     const uint groupCount = params.operation == kOpDownsampleGroupBlurY ? groupCountFromPacked(params._pad2) : 1u;
     const uint scale = downsampleScaleFromPacked(params._pad2);
     const uint reducedWidth = downsampleWidth(scale);

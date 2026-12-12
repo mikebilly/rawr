@@ -8,7 +8,8 @@
 // Usage:
 //   denoise_bench --spv-dir DIR --input-f32 IN --width W --height H \
 //     --tile T [--dump-out OUT] [--scales N] [--wb R G B --a A --b B
-//     --strength S --shadows SH --force-y FY --force-uv FUV --edge-k K --wb-colour-axes --noise-thr-uv K --garrote]
+//     --strength S --shadows SH --force-y FY --force-uv FUV --edge-k K --wb-colour-axes --noise-thr-uv K --garrote
+//     --shading-f32 FILE MAP_W MAP_H (lens-shading gains R,G_even,G_odd,B per cell the input carries)]
 #include <algorithm>
 #include <chrono>
 #include <cstdint>
@@ -71,6 +72,8 @@ struct Cfg {
     float forceY = 0.25f, forceUv = 0.75f, edgeK = 0.02f;
     bool wbAxes = false, garrote = false;
     float noiseThrUv = 0.0f;
+    std::vector<float> shading;
+    uint32_t shadingW = 0, shadingH = 0;
 };
 
 Cfg parse(int argc, char** argv) {
@@ -101,6 +104,15 @@ Cfg parse(int argc, char** argv) {
         else if (k == "--wb-colour-axes") c.wbAxes = true;
         else if (k == "--noise-thr-uv") c.noiseThrUv = std::strtof(need().c_str(), nullptr);
         else if (k == "--garrote") c.garrote = true;
+        else if (k == "--shading-f32") {
+            const std::string file = need();
+            c.shadingW = (uint32_t)std::stoul(need());
+            c.shadingH = (uint32_t)std::stoul(need());
+            c.shading.resize(size_t(c.shadingW) * c.shadingH * 4u);
+            std::ifstream f(file, std::ios::binary);
+            if (!f.read(reinterpret_cast<char*>(c.shading.data()), std::streamsize(c.shading.size() * sizeof(float))))
+                throw std::runtime_error("short --shading-f32");
+        }
         else throw std::runtime_error("unknown arg " + k);
     }
     if (c.spvDir.empty() || c.inPath.empty() || !c.w || !c.h) throw std::runtime_error("missing args");
@@ -326,6 +338,11 @@ int main(int argc, char** argv) {
             p.wbColourAxes = c.wbAxes;
             p.noiseThresholdUv = c.noiseThrUv;
             p.garrote = c.garrote;
+            if (!c.shading.empty()) {
+                p.shadingGains = c.shading.data();
+                p.shadingWidth = c.shadingW;
+                p.shadingHeight = c.shadingH;
+            }
             p.whiteBalance = {c.wb[0], c.wb[1], c.wb[2]};
             p.maxScale = c.scales;
             p.tileSize = c.tile;

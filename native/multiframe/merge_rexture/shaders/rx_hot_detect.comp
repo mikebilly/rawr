@@ -1,0 +1,93 @@
+#version 450
+// Rawr 17U fork: hot pixels of a long-exposure burst (NIGHT). A site is hot when it stands far above every same-colour
+// neighbour (the 8 at distance 2) in both the first and the last frame of the burst: a sensor defect stays on its site,
+// while a star drifts several pixels between them and a real light spreads over its neighbours. Found sites are appended
+// to the list rx_hot_conceal repairs in every frame before the merge reads them.
+layout(local_size_x = 16, local_size_y = 16) in;
+layout(set = 0, binding = 0, r16ui) readonly uniform uimage2D rawA;
+layout(set = 0, binding = 1, r16ui) readonly uniform uimage2D rawB;
+layout(set = 0, binding = 2, std430) buffer HotList {
+    uint count;
+    uint pad0, pad1, pad2;
+    ivec2 sites[];
+} hot;
+layout(push_constant) uniform P {
+    vec4 black;      // per raster phase (y & 1) * 2 + (x & 1)
+    float white;
+    int w, h;
+    int maxCount;
+    float alpha, beta;  // normalised noise model: variance = alpha * x + beta
+    float ratio;        // the site must exceed ratio x the brightest neighbour
+    float sigmas;       // and the brightest neighbour by this many noise sigmas
+    int leak;           // Rawr 17U fork (Dec 7): 1 = measured against the second brightest neighbour, so two defects
+                        // side by side (same colour) are both found; 0 = the brightest (as before)
+    int single;         // Rawr 17U fork (hot12): 1 = rawA alone with the single-frame rule (findIsolatedHotPixels): defects
+                        // that light up only in the reference frame (hot12 HDR+ B: 44 visible dots, ~22 steps over black)
+}
+p;
+
+float norm(uint v, ivec2 q) {
+    int phase = (q.y & 1) * 2 + (q.x & 1);
+    return (float(v) - p.black[phase]) / max(1.0, p.white - p.black[phase]);
+}
+
+bool impulse(ivec2 q, bool second) {
+    float v = second ? norm(imageLoad(rawB, q).x, q) : norm(imageLoad(rawA, q).x, q);
+    float m1 = -1.0, m2 = -1.0;  // the brightest neighbour and the second
+    for (int dy = -2; dy <= 2; dy += 2)
+        for (int dx = -2; dx <= 2; dx += 2) {
+            if (dx == 0 && dy == 0) continue;
+            ivec2 n = q + ivec2(dx, dy);
+            float u = second ? norm(imageLoad(rawB, n).x, n) : norm(imageLoad(rawA, n).x, n);
+            if (u > m1) { m2 = m1; m1 = u; } else if (u > m2) m2 = u;
+        }
+    float m = p.leak != 0 ? m2 : m1;
+    float floorM = max(m, 0.0);
+    float sigma = sqrt(max(p.alpha * floorM + p.beta, 1e-12));
+    return v > p.ratio * floorM && v - floorM > p.sigmas * sigma && v - floorM > 0.004;
+}
+
+void append(ivec2 q) {
+    uint i = atomicAdd(hot.count, 1u);
+    if (i < uint(p.maxCount)) hot.sites[i] = q;
+}
+
+// One pixel of one colour 20 or more 10-bit steps over black, 3x every same-colour neighbour (distance 2) and every
+// touching pixel; one touching pixel of another colour may be as bright as v (a pair), and is then listed too.
+void singleFrame(ivec2 q) {
+    const float unit = 1.0 / 959.0;
+    float v = norm(imageLoad(rawA, q).x, q);
+    if (v <= 20.0 * unit) return;
+    float limit = v / 3.0, pairLimit = v, floorLevel = 2.0 * unit;
+    int partners = 0;
+    ivec2 partner = q;
+    for (int dy = -2; dy <= 2; ++dy)
+        for (int dx = -2; dx <= 2; ++dx) {
+            if (dx == 0 && dy == 0) continue;
+            bool same = (dx & 1) == 0 && (dy & 1) == 0;
+            bool near = abs(dx) <= 1 && abs(dy) <= 1;
+            if (!same && !near) continue;
+            ivec2 n = q + ivec2(dx, dy);
+            float u = max(norm(imageLoad(rawA, n).x, n), floorLevel);
+            if (u < limit) continue;
+            if (!same && u <= pairLimit && partners == 0) {
+                partners = 1;
+                partner = n;
+                continue;
+            }
+            return;
+        }
+    append(q);
+    if (partners != 0) append(partner);
+}
+
+void main() {
+    ivec2 q = ivec2(gl_GlobalInvocationID.xy);
+    if (q.x < 2 || q.y < 2 || q.x >= p.w - 2 || q.y >= p.h - 2) return;
+    if (p.single != 0) {
+        singleFrame(q);
+        return;
+    }
+    if (!impulse(q, false) || !impulse(q, true)) return;
+    append(q);
+}

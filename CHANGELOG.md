@@ -4,7 +4,413 @@ Fork of [Rawr](https://github.com/adityawarmanfw/rawr) for the Xiaomi 17 Ultra.
 Releases follow Ed's version: `0.5.1-17u.N`. Test work lands on `yuv-probe`
 first and moves to `xiaomi-17u` once verified.
 
-## Unreleased (on the `debug` build, not in a release yet)
+## 0.5.2-17u.30
+
+From Ed (Dec 9-11): his new capture screen (#188), here the Original layout, with a tray you can arrange (#193, #194); faster film grain and halation (#190); a Detail+ photo remosaic (#191); a Rexturation Grain option (#192); in his screen, aspect ratios, flash with a merged burst of flash-lit frames and a look strip, and settings search in the translated titles (#197, #198, #200-#204). In this fork: the previous Original is now Classic; a DCP key in Studio, Minimal and Classic; the capture screen's keys and the newer texts in all ten languages (the missing ones translated with AI); hot pixels repaired from 1/8 s, in HDR+ and in single photos (Tom's report); a settable backing behind the controls over the picture and a mark on settings rows that open more (iG0Lka_ru's requests); a double tap on a slider resets it; 1x 50MP Q and Tele 50MP Q, experimental 50 MP lenses remosaiced by Rawr instead of the camera, and a lens switch that no longer waits for their merge; the capture values open at once on a tap; 200 SF single photos back on the fast remosaic; the Front DAG framed full width; the flash burst at 30 fps on the 17 Ultra; a user guide. In testing: feedback is welcome.
+
+- From Ed (Dec 9, his #188, #190, #191 and #192): his capture elements UI (#188): the lens in use marked with the accent colour, a quick controls drawer in three pages (Exposure, Image, Tools), a tap beside a ruler's value steps it, and a Customize drawer with sixteen accent colours; here it is the Original layout, as he ships it. Film grain, diffusion and halation run faster (#190). Detail+ photo remosaic (#191): Detail followed by a stage for thin lines and colour noise (in Ed's measurements 17-32% less colour noise, no thin-line false colour); this fork keeps Standard too, the 200 MP tele's default, which runs the fork's fast 4x4 path. Settings > Multiframe > Rexturation Grain (#192): Even or Full texture (the default), and Native RGB off by default.
+- From Ed (Dec 10, his #193 and #194), in Original: the tray under the picture can be arranged in Customize (rows reordered, or dragged to float over the bottom of the picture; exposure controls as sliders, scrubbers, both or off; the gallery in the footer or beside the shutter); the screen scales down to fit a larger Display size; live values redraw only their own text; and a fix for the value scrubbers.
+- From Ed (Dec 11, his #197, #198, #200, #201, #202, #203 and #204): his main took several of this fork's features (the scopes' Parade mode, Pick neutral, the ten languages, settings search, photo and video aspect ratios, and the flash and torch from apos-fandango's Rawr X14U); here the fork's versions stay where both exist. New from Ed: in Original, an aspect ratio button in the top bar with a three-column palette, and wide crops that run under a see-through tray (#201); flash with multiframe merges a burst of flash-lit frames, with the LED as a torch for the burst, the frame time capped at 1/60 s, the burst following the multiframe frame setting, and the EXIF flash tag on the merged photo; the torch at the camera's highest brightness (#202); settings search also matches the translated titles and the page paths (#203); in Original, an optional look strip above the controls, a flat Look drawer with the looks side by side, undo and redo for the look, and a bottom drawer whose height can be dragged (#204).
+- Four capture screens in Settings > Layout: Studio, Minimal, Classic and Original. Classic is the screen this fork called Original (Ed's earlier controls with the fork's additions): whoever used it stays on it after updating. Original is Ed's new screen as he ships it; behind it the fork still runs gyro stabilisation and Do Not Disturb while recording, while NIGHT and the flash are not there. Its multiframe key also names Steve's HDR+ Bracketed. Studio, Minimal and Classic are unchanged by Ed's #188 and #193.
+- DCP key: the "DCP · profile" shortcut beside the lenses cut the Front key. In Studio and Minimal it is now a DCP key in the Fn row: it shows the lens's profile (DEFAULT for the camera's own), a tap lists the lens's profiles in the tray, a long press opens Settings > Lens; Fn > EDIT moves or hides it. In Classic (with Settings > Display & Control > DCP Quick Select on) it is a key in the top bar, between WB and VIEW, lit when a profile is in use; a tap lists the profiles, a long press opens Settings > Lens. Classic's CONFIG label is no longer cut at its edges.
+- Controls over the picture (Studio and Minimal; iG0Lka_ru's request on Telegram): Settings > Display & Control > Layout > Controls over the picture > Backing, 0-100% (55%, as before, by default): how dark the backing behind the values, the lenses and the shutter is where the picture runs under them (16:9 video, 3:2 and 16:9 photos); 0% is fully transparent. Classic has no backing there.
+- Settings rows that open more (iG0Lka_ru's request on Telegram): a row with a switch that also opens a page (Multiframe, Film Simulation, Zero Copy, GPU Driver, and the film's DIR Couplers, Grain, Halation and Scanner) has a divider between its name and the switch, as Android's own settings mark these rows; Multiframe and Film Simulation say what is inside (the merge and its frames, the film stock).
+- Settings sliders: a double tap on the slider or on its value puts the default back (it only worked on the name; on the value a tap opens the entry).
+- Translations: the capture screen's keys, trays, MEM, the first-start card and the EDIT card, and the newer settings texts, in all ten bundled languages (Portuguese, Spanish, French, German, Italian, Russian, Ukrainian, Polish, Turkish and Bengali); the texts that were missing were translated with AI. The credits say what each person did, in each language, and Settings > System > Language lists the languages in alphabetical order.
+- Hot pixels (reported by Tom on Telegram: coloured dots in night photos at 1/4 s, ISO 800): repaired from 1/8 s frames (was 0.5 s), in Rexture, HDR+ and HDR+ Bracketed bursts. A burst compares its first, middle and last frame (a pixel that stands out in two of the three, so flickering ones too), and its reference frame is also checked alone. Single photos of 1/8 s or longer get the hot pixels the bursts found on that camera, plus their own: one pixel far above every neighbour, or two touching ones. Only the JPEG: a single photo's DNG is left as the sensor gave it (in bursts, the frames are repaired before the merge, so their DNGs are too). In a dark room at 1/4 s, ISO 800: no visible dots left in the JPEG of a single photo (1x and 3.2x), Rexture and HDR+, two faint ones in HDR+ Bracketed (44 in an earlier test build); a charger's LEDs, faint ones included, untouched.
+- 1x 50MP Q (experimental, 17 Ultra): a second 1x 50 MP lens that takes the sensor's quad RAW (sensor mode 11) and remosaics it in Rawr instead of the camera, with Ed's Detail+ remosaic (#191) and his per-position correction (#164, #166). On the 17U, in indoor test scenes it matches 1x 50MP in detail and colour, with slightly less colour blotching on plain walls and a bit more fine grain. Feedback welcome, especially in low light.
+- Capture values (ISO, shutter, EV, WB, focus and the tele zoom): a tap opens the ruler at once; it waited for the double-tap window first (on the 17U about 0.4 s from the touch to the ruler, now 40-80 ms). A double tap still resets the value (auto, 0.0, the shortest zoom) and now also closes the ruler the first tap opened.
+- 200 SF: single photos are back on the fork's fast 4x4 remosaic. When Ed's #191 came in, the 200 MP tele lenses were set to Detail, which on a 4x4 sensor runs the generic remosaic (about 16 s a photo); on the 17U the remosaic now takes 0.76 s. 200>50 and 200>25 were not affected.
+- Classic's DCP key: a profile name longer than four letters fits (ADOBE showed as ADOB).
+- Tele 50MP Q (experimental, 17 Ultra): the same as 1x 50MP Q on the tele: the sensor's other 8160x6144 mode (2) gives the quad RAW and Rawr remosaics it (Ed's Detail+ with his per-position correction) instead of the camera. On the 17U, in two indoor scenes: finer fabric texture than Tele 50MP, about 25% less colour blotching at high ISO, a bit more fine grain. Feedback welcome.
+- 1x 50MP Q and Tele 50MP Q, white balance: in Auto WB the Q photos came out yellow. The camera measures the white balance on the photo itself, and in the quad sensor modes it reads the 2x2 pattern as if it were Bayer. The Q photos now take the white balance the viewfinder measured (plain Bayer), as Manual WB already did for full-size photos. On the 17U, same kitchen scene: R/B gains within 1.5% of 1x 50MP and Tele 50MP. Right after switching lenses the viewfinder's white balance takes a few seconds to settle.
+- Front DAG (17 Ultra): its photo is 16:9 (the front camera's dual-gain RAW is a 4096x2304 sensor mode), and the capture screen framed it in the 3:4 box with black bars at both sides. A lens whose RAW is 16:9 or wider now frames its Full photo like a 16:9 photo: full width, under the controls, in Studio, Minimal and Classic.
+- User guide (docs/guide, linked from the README): for people new to the app, part by part: about the fork, getting started, the capture screen, the settings menu by menu, how-to, problems and reporting, and a glossary.
+- Flash burst on the 17 Ultra (with Ed's #202): Ed's burst asks the camera for 60 fps, which on the 17U moves the main sensor to its 4096x2560 video mode, so the merged photo had a black band at the bottom (512 rows). The fork asks 30 fps there, which keeps the viewfinder's sensor mode (frames up to 1/30 s). On the 17U, 1x, a dark room: 17 flash-lit frames, 16 merged, the photo saved in about 6 s, no band in four photos.
+- Lens switch after a 50 MP Q photo: switching from 1x 50MP Q to 3.2x (or from Tele 50MP Q to 1x) while the photo was still being processed froze the viewfinder until the merge ended (about 10-20 s). The new lens now opens as soon as the photo's frames are in (the merge goes on in the background); tapped during "Hold still", the switch waits for the frames. On the 17U, four photos with a switch each: every photo saved, the new lens opened at once.
+- Classic's top bar (reported by Faisal Arnob on Telegram): after a lens switch the row above the picture could show its keys twice; it no longer does.
+- Settings search: Follow System Shutter Rule is no longer listed on phones where Settings doesn't show it (the camera sound is not required there).
+
+## 0.5.2-17u.29
+
+From Ed (Dec 9): an even Rexturation grain (#185), and faster photo GPU stages (#186), capture path (#187) and film on photos (#189). In this fork: three capture screens in Settings > Layout, Studio (was New), Minimal (new, from iG0Lka_ru's idea) and Original (was Previous); MEM, five saved sets of photo settings with BACK and RESET, and a tap for the next lens variant (iG0Lka_ru's ideas); a long press on FLASH for the torch (Utpal's); names in the FORMAT list; LOFIC: a steady viewfinder, and a JPEG exposed like the camera's photo. In testing: feedback is welcome.
+
+- From Ed (Dec 9, his #185, #186, #187 and #189): Rexturation keeps an even grain where its step is only noise (it left green grain and, in dark scenes, blotches); the viewfinder's CFA pass and AMaZE run lighter on the GPU (fp16 scratch where the GPU has it); the multiframe ring is filled straight from the camera's buffer (one full-frame GPU copy a frame instead of two, ~72 MB less at 12 MP) and the journal, DNG and 50 MP reload paths copy less; film on photos runs faster. His new capture elements UI (#188) continues his Prototype layout (#179, #182), which this fork has not taken.
+- Minimal (the idea and drawing of iG0Lka_ru on Telegram): Studio with less around the picture. The exposure values in one slim line, the name beside the value (ISO 1600 · SS 1/101 · EV +0.0 · WB · AF); the row above the picture in a drawer, opened from a handle above the picture with a tap or a pull down (a swipe down on the picture's top third still opens the top sheet; opening Fn closes the drawer); no footer in photo, video keeps its time code row. Held sideways the values keep their keys.
+- An empty top row takes no room (reported by iG0Lka_ru): in every layout, when EDIT hides all the options of the row above the picture, the row no longer leaves an empty band; the picture moves up and the lenses, the shutter and the modes spread over the room left.
+- Names: New is now Studio and Previous is now Original, in Settings > Layout and on the first-start card, which offers all three.
+- MEM (iG0Lka_ru's idea on Telegram, like a camera's custom modes; Studio and Minimal, Photo): a MEM key in the row above the picture, off by default: to turn it on, open Fn > EDIT, tap the + on MEM, then EDIT again to finish. It opens a list of five places, each line showing all it holds: the exposure mode with shutter, ISO and EV, the white balance, AF or MF, the look and DNG / JPEG. A tap applies a place to the lens in use (the lens is not saved; a value that lens doesn't have goes to the nearest one); a long press saves the settings in use on an empty place, or opens Save here, Rename (up to 8 letters, shown on the key) and Delete on a used one. The key shows the place in use, lit like the other keys that are on, or a dash. BACK (iG0Lka_ru asked for a way to undo a place) returns to the settings in use before the first place was applied: at the top of the list, or a long press on the MEM key. RESET, beside it, sets auto exposure at EV 0, auto white balance and AF, leaving the look and DNG / JPEG as they are. Not in Original: Original stays as close as possible to Ed's screen, so it keeps up with his updates; Studio and Minimal are where this fork tries new things.
+- Tap again for the next variant (iG0Lka_ru's request, as Oppo's camera does; Settings > Viewfinder & controls, off by default): a tap on the lens in use steps to its next variant (1x Normal, DCG, 50MP, 50>25...) instead of opening the list. It and the double tap are one or the other.
+- FLASH (Utpal asked on Telegram; Studio and Minimal, Photo): a long press goes straight to TORCH, another back to the mode it was in; a tap still steps OFF, AUTO, ON, TORCH.
+- EDIT card (reported by iG0Lka_ru): it covered the keys on screens where the rows under the picture sit over it; it now sits in the middle of the room left free between the rows and any list opened, and held sideways it turns like the keys, between the Fn column and the panel beside the picture.
+- FORMAT list: a short name under every ratio (IMAX, EUROPEAN, FLAT, DCI, UNIVISIUM, TODD-AO, SCOPE, PANAVISION; 35MM and SQUARE in Photo); the 1.85 alone showed ":1 FLAT".
+- Fixes reported by iG0Lka_ru: with Original set to Classic, Studio and Minimal now open as themselves (they stayed on Original); the gallery button now opens the photo in the gallery's own task, so reopening Rawr comes back to the viewfinder on phones whose gallery stayed inside Rawr (reported on an Oppo; checked on the 17U).
+- LOFIC viewfinder: no bright flash or flicker while a photo is taken (the viewfinder keeps the brightness it had before the shot until the exposure settles back), and none from the camera's exposure stepping on this lens either: the brightness shown follows it over about a second (in a room with colour-changing lights it went from 37-91 to 54-68 in 15 s; in steady light 73-74).
+- LOFIC JPEG (in testing): exposed as the camera metered the shot (the DNG's BaselineExposure) plus 1.1 EV for the camera's own look, with the local tone mapping's roll-off for what the camera's photo burns; less shadow lift (1.5 EV, was 3), a lighter denoise and the camera's capture sharpening (when it is on in the camera settings). Against the normal 1x photo of the same scene: about 0.15 EV brighter in a room, with highlights matched; keyed on the scene before, it came out ~1 EV over it indoors and ~0.7 EV under it in daylight. The JPEG is named RAWR_<time>_LOFIC_R.jpg, like its DNG. Only the JPEG: the LOFIC DNG is unchanged.
+
+## 0.5.2-17u.28
+
+Settings > Layout, one page for the capture screen's look, with EMBER and full screen as defaults; a first-start choice of capture screen and colour; one LOOK button, also in sight held sideways; EDIT explains its gestures; Multi hidden from the lens row by default; RAW video with a Gyroflow log and the 0.6x's lens distortion in its CinemaDNGs. In testing: feedback is welcome.
+
+- Settings > Layout (was Control Style, in Display & Control): New or Previous at the top; New shows its buttons (Flat, Relief), Previous its own choices (Classic or Compact, material, button shape, surfaces, viewfinder values); the exposure memory and the colours apply to both. The new layout's tone is now the theme's accent, shared by both layouts: its tones became themes, EMBER (its first red, warmer and softer than LEICA, now the default for both), AMBER, GREEN and BLUE, next to LEICA, MONO, STEEL and SAGE. A theme chosen before is kept; the new layout's own tone is not carried over, so a tone other than red needs the matching theme picked again. The New capture layout switch and the New layout rows under Controls are gone.
+- One LOOK button (reported by Galițchi Cezar on Telegram): the LOOK key in the row above the picture is gone. Beside Fn, the disc opens Fn and the look's name is a key of its own: a tap opens the LOOK / FILM sheet, a long press its settings. Held sideways, the disc and the look's name share a slim capsule, the name under the disc as the phone is held (it was hidden there unless Fn was open). With flat keys LOOK stays a key in the option rows.
+- First start: a card over the live screen to choose the capture screen (New or Previous: swipe or the arrows) and its colour; "Use this" keeps it, and Settings > Layout changes it later. Shown once, also to those updating.
+- EDIT explains itself: while it is on, a card over the picture shows what each gesture does (a tap moves an option between the rows, - and + hide and show, a long press drags, RESET puts the mode back).
+- Multi-lens: hidden from the Photo and NIGHT lens rows by default; Fn > EDIT shows it again (its + brings it back), and RESET hides it again.
+- Full screen (Settings > Display & Control) is now on by default: the status bar's clock and icons hidden on the capture screen.
+- RAW video: Settings > Video > Gyroflow gyro log now also records with RAW: <clip>.gcsv beside the .rraw, its time 0 at the first frame, and the CinemaDNG conversion copies it into the DNG folder, so a RAW clip can be stabilised in Gyroflow (as HEVC and APV already could).
+- Lens distortion in the DNGs: with distortion correction on, where the lens profile has no calibration the DNGs now carry the camera's own one (Android's LENS_DISTORTION) as WarpRectilinear, as the JPEG already used it. On the 17U only the 0.6x reports one, about 45 px at the corners: its photos' DNGs and RAW video's CinemaDNGs now get it (checked on both). Adobe Camera Raw and Lightroom apply it; other editors may not.
+
+## 0.5.2-17u.27
+
+Ed's #183 (CPU alignment for Rexture); a new capture screen, on by default, that you can arrange (hide and reorder the options, values and lenses); Anton Tretiakov's second LOFIC phase (a merge guided by the Long, a new 16-bit float DNG); flash and torch, a NIGHT mode for tripod shots and focus peaking that can stay on, from apos-fandango's Rawr X14U fork; hot pixel repair for long exposures, pinch zoom while recording, a steadier recording start at 30 fps and below and a near-instant one in RAW video, stacked frames in the Multi-lens camera, the tele's edge controls held sideways, a format list on the codec button and more recording data in the diagnostics bundle. The new features are in testing: feedback is welcome.
+
+- Synced with Ed's main: #183 (CPU alignment, Settings > Multiframe, with Rexture: the companions are aligned on the CPU while the GPU merges; Auto turns it on only on phones whose graphics chip is slow at alignment, learned from your shots). In this fork its value follows HDR+ Bracketed's after-shutter frames in what is sent to the merge.
+- New capture screen (on by default; Settings > Display & Control > New capture layout off brings back the previous one). Above the picture, a row of keys with the options chosen before the shot: format, flash, look, film, multiframe and peaking in Photo; resolution, codec, fps, LOG, look, format and STAB in Video. Under the picture, the exposure values, the lenses, the gallery, the shutter and Fn, which opens the other options in a row over the picture's foot. EDIT, at the end of the Fn row, arranges the screen: with it on, a tap on an option moves it between the row above the picture and the Fn row (TORCH up and STAB down in Video, for example); every option, exposure value and lens shows a - to hide it (a + brings it back), and a long press drags it along its row; RESET, beside EDIT, puts the mode back as it came; tap EDIT again to finish. Photo, Video and NIGHT each keep their own choice, also after Rawr is reopened. The shutter, the modes, Fn, EDIT and SETUP don't hide, and the lens in use stays on the row. What a key opens appears over the picture's foot, one at a time, with the values and lenses still in sight: the value tapes, the lists (FORMAT, CODEC, a lens's variants) as a row of keys, now with larger labels, the LOOK / FILM sheet and VIEW. Keys in relief, or flat (Settings > Display & Control > New layout: button style), and a tone for what is in use (New layout: tone: White, Grey, Amber, Red, Green, Blue; Red by default), also in the settings' icons and section titles. Held sideways, with Keep the bottom layout in landscape on, the rows turn with their text upright; with it off, the options run down the picture's side and the rest is a panel beside it. The gallery button now sits beside the shutter in Video too, and gives way while recording. Multi is written as the other lenses, and held sideways with the bottom layout kept the labels fit their keys. STAB (Video) sets the gyro stabilisation (Off, Standard, Strong), and FRONT (Video, in Fn; Settings > Video > Front camera > FRONT button, now on by default) the front camera in the video. NIGHT's row moves up when something opens under it.
+- Full screen (Settings > Display & Control, off by default): hides the status bar on the capture screen.
+- LOFIC, second phase (in testing; by Anton Tretiakov, @designation-zero, PR #17): where a colour clips in the Long (green first, under daylight), it is rebuilt from the colours still clean in the Long, instead of the Short, whose noise is far higher at high ISO; the merge ramp follows the noise, edges keep their colour, and saturated lights fall back to the Short. The stack and the merge now run in native code for every LOFIC photo, frames are also aligned on the highlights, and the Renderer's denoise counts the frames stacked. The 16-bit float DNG takes Anton's layout: black 8, white 64000, the values clamped under the half-float maximum (the previous float file could overflow at high ISO in the corners, as Anton found). In Anton's measurements on the 17U at ISO 797, 4 frames: the green's noise where the Long clips went from 546-1061 to 248-263 Long DN, and to 263 from 1607 where only red stays clean. debug.rawr.lofic_guided 0 turns the guided merge off for comparisons.
+- Flash and torch (in testing; from apos-fandango's rawr-xiaomi14u): a button beside the timer. Photo: OFF / AUTO / ON / TORCH. AUTO and ON let the camera meter with a pre-flash and fire on the photo, which is then a single frame (no merge); TORCH keeps the LED lit, so the merge still works. Video: the torch. The LED also lights a tap to focus as a focus assist. Checked on the 17U: the flash fired on the photo after a 1.1 s pre-flash.
+- NIGHT mode (in testing; the planner, stop and Astro from apos-fandango's rawr-xiaomi14u): a third tab, PHOTO / VIDEO / NIGHT, for tripod shots. PLAN (AUTO / LOW LIGHT / ASTRO) and TIME (AUTO, 30 s to 6 min) in a row of chips at the foot of the picture, with the shot it will take and STEADY or TRIPOD from the gyro. The press plans from the viewfinder's exposure and merges frames of up to 8 s (Low light) or 15 s (Astro, short enough to keep stars as points), on any lens up to 30 s without changing its profile; it takes the scene a little brighter than the viewfinder, and more when the viewfinder's exposure was at its limit. During a run the shutter is a stop square (the frames in are merged) and the screen dims. ASTRO moves to the 1x and sets focus to infinity. Checked on the 17U: 4 frames of 8 s at ISO 640 in a dark room.
+- Hot pixels in long exposures (in testing): the sensor's hot pixels showed as coloured dots all over NIGHT shots, and merging can't remove them (they sit on the same spot in every frame; the camera reports none). Bursts of frames of 0.5 s or longer now look for pixels far brighter than all their same-colour neighbours in both the first and the last frame (a star moves between them, a hot pixel doesn't) and replace them in every frame before the merge. Checked on the 17U: 5293 found in a 4 x 8 s shot at ISO 640, with about 80% fewer coloured dots in the JPEG than the same room before. Two hot pixels side by side (each the other's brightest neighbour) are now found too: in a dark 8 x 3 s shot at ISO 100, 39 repaired instead of 20.
+- LOFIC DNG (at Anton Tretiakov's (Telegram) request): back to 16-bit float by default, in his layout (above), which keeps the finer shadow steps (Anton saw banding in the shadows with 16-bit integers). Ed's 16-bit integer layout stays as an option: Settings, "LOFIC DNG as 16-bit float" off.
+- Focus peaking (from apos-fandango's rawr-xiaomi14u): now visible on the normal viewfinder (the edges were measured on a smaller picture and mostly fell under the threshold), and it stays on in manual focus. This fork adds a third state to the PEAKING chip (VIEW > MONITOR): OFF, FOCUS (while focusing, as before) and ALWAYS, which keeps it on in auto focus too, to see what the camera is focusing on; and a PEAK LVL chip (LOW / NORMAL / HIGH, the same setting as Settings > Display).
+- Video shutter (from apos-fandango's rawr-xiaomi14u): the flicker-safe speeds 1/50, 1/100, 1/150, 1/200, 1/60 and 1/120 on the dial (at 60 fps: 1/100, 1/150, 1/200). Past 30 fps the dial now also goes to 1/50 and 1/30, which can't fit in a 60 fps frame: picking one records at 30 fps, as the 17 Ultra's camera app does (its 60 fps setting with 1/30 records 29.86 fps).
+- Long exposures and flash photos wait for their own frame from the press (from apos-fandango's rawr-xiaomi14u): a viewfinder frame could otherwise be taken as the photo.
+- Codec button: a tap opens a list of formats, HEVC, HDR10, DV, APV and RAW (DV and APV on phones with those encoders); a long press still opens Settings > Video > Codec. HDR10 records HEVC with LOG and a PQ profile (PQ ODRT unless a PQ one is in use); DV records Dolby Vision with an HLG profile (HLG ODRT unless HDR HLG is in use), and stays DV; HEVC or APV from HDR10 or DV turn LOG off.
+- Pinch while recording (Settings > Display & Control, in testing): HEVC and APV recordings follow the pinch zoom (before, only the zoom set before recording was kept). No gyro stabilisation with it on, and at 4K60 a few frames can drop when the zoom leaves 1x (27 of 660 in our test; zoom inside the 4K60 fast path is still to come).
+- Recording start at 30 fps and below: the 17U stopped the camera for about a quarter of a second at the press, because the viewfinder ran another frame rate, and the first frames were lost (gaps of 67 to 267 ms in our Dolby Vision tests). The viewfinder now runs at the recording's frame rate. The Dolby Vision encoder is also prepared while framing, as HEVC's and APV's are.
+- Gallery button: shows the newest photo or video, and opens a video in a video player. LOFIC, Multi-lens and the Renderer's JPEGs now show there too (they never did).
+- Multi-lens camera (just for fun): LOW ISO now takes four frames per lens and stacks them (aligned, each pixel kept where the frames agree within their noise), so its DNGs are cleaner and say so in their noise profile; the Renderer develops them with RCD. In our tests each lens's JPEG took about half the time.
+- Tele held sideways with the bottom layout kept: with Tele Zoom Always On, the Wheel, Dial and Rocker now stay on screen at the picture's edge by the thumb, instead of the TELE tape (0.5.1-17u.24), and give way while Fn, a tape, a list, LOOK or VIEW is open.
+- RAW video: a recording starts at once. It waited about 3.2 s at the press while 2 GB of buffers were set aside; they now grow while it records (0.10 to 0.24 s to start in our tests). At 60 fps BUFFER no longer nears 100% in the first seconds (at most 9 frames waiting in our test, 70 before, none dropped), and the start no longer shows the previous recording's last picture.
+- Video shutter: the longest is now 0.3 ms shorter than the frame, as a shutter as long as the frame could break the cadence (1/60 at 60 fps, for example). Checked on the 17U at 4K60 in the dark: a frame every 16.64 ms.
+- LOFIC: a fix to the native merge test, by Anton Tretiakov (@designation-zero).
+- Focus tape in AF: its mark follows the distance the autofocus is at (it stayed at the manual position, often infinity).
+- While recording with the controls hidden, the scope moves to the corner of the picture, and back above the controls when they return.
+- Diagnostics bundle: it now carries the last five recordings' journals, with a sample a second (dropped frames and why, encoder waits, processing time per stage, denoise / defringe / highlight in use), the video path (the fast path, or why the full one was taken) and the phone's heat (thermal status and battery temperature). The release build can't read its own log, so this is what shows why a recording dropped frames.
+
+## 0.5.2-17u.26
+
+Ed's 0.5.2 (#175, #176, #180), HDR video (HLG, PQ, OpenDRT and Dolby Vision), lens changes while recording, the front camera in the video and a just-for-fun Multi-lens camera. Checked on the Xiaomi 17 Ultra; the new video and Multi-lens features are in testing.
+
+- Synced with Ed's 0.5.2 and main: #175 (faster Rexture and AMaZE; the Ultra HDR gain map fitted on the GPU), #176 (the burst journal is written while the next frame is read back; the base DNG no longer holds the merge back) and #180 (Rexture Long Frames, off by default: up to two longer exposures right after the shutter for cleaner shadows; Settings > Multiframe, with Rexture). The version moves to 0.5.2. From #179 only the lens routes are taken (each lens knows the camera it streams from); its Prototype capture layout is not, nor #182 (lens variants and quick controls in that layout), as this fork has its own capture screen.
+- HEVC 4K60: far fewer dropped frames in recordings that follow the zoom, while at 1x (23% were lost on the 1x). Those recordings always took the full processing path, which struggles at 4K60; at 1x they now take the 17U fast path (0 to 1 dropped frames per recording in our tests on the 1x and the 0.6x). Zoomed in, they take the full path. Zoom while recording is now on only while a Photography Kit grip is attached, or with the Leitzphone ring set to Zoom (it stayed on once a grip had been seen).
+- Zoom while recording: below 1.03x counts as 1x, so the fast path and the gyro stabilisation come back when the ring or lever returns near 1x.
+- Gyro stabilisation: now applies in recordings that follow the zoom while at 1x; zoomed in, the lens OIS takes over.
+- OIS: turned off only while the gyro stabilisation is actually applied to the recording. It used to go off whenever Stabilisation was set, also in recordings the gyro stabilisation can't touch (Open Gate, the full processing path), which then had neither (reported by Internet Explorer on Telegram). The recording line shows STAB: GYRO, OIS or OFF (asked for by Internet Explorer).
+- HEVC: when the encoder doesn't confirm the end of the file on stop (seen twice at 4K60 10-bit), the clip is now finished and kept with every frame encoded. It used to fail with "HEVC EOS timeout" and stay hidden in DCIM.
+- Renderer: EXPORT now offers JPEG or Linear DNG. The Linear DNG is the Rawr demosaic (camera colours, before white balance and tone mapping) with the original's colour data, so Lightroom and other raw developers skip their own demosaic; white balance stays editable. Meant for LOFIC DNGs in Lightroom (suggested by Internet Explorer on Telegram); works on any DNG except 200MP. In testing: feedback from Lightroom users is welcome.
+- HEVC 4K60, zoom while recording: the encoder's buffers are now set up when the recording starts, instead of mid-recording at the first zoom, which cost a run of frames. In our tests with 10 s of zoom: 4 frames lost on the 1x (24 before) and 2 on the 0.6x (68 before), at the moment of the switch. Still being worked on.
+- RAW video: the .rraw now keeps the camera's lens shading map, and the CinemaDNG conversion applies it (GainMap, as in the photos' DNGs), so the lens vignetting is corrected in DaVinci Resolve and other DNG apps. Readers that don't know it skip it; the format is described in RawVideoWriter.h.
+- LOFIC: photos taken in landscape are now saved in landscape (DNG and JPEG). The orientation came from the sensor alone, so every LOFIC photo was tagged as taken upright.
+- HDR video (in testing): four new recording profiles in the LOG list (LOG on in the top bar, then the look button), all 10-bit Rec.2020 and recorded with the BT.2020 colour matrix: HDR HLG, HDR PQ (HDR10), and HLG ODRT and PQ ODRT, the same two rendered by OpenDRT. They are ready-to-watch HDR, not log footage for grading. The plain HDR HLG / HDR PQ use a simple curve (scene white at about 203 nits, a soft roll-off near the 1000-nit top); the ODRT ones use OpenDRT v1.1.0 by Jed Smith (GPL-3.0, "Standard" look, 1000-nit peak, scene mid grey at about 36 nits, white at about 275), which rolls highlights off gradually and takes very saturated lights towards white without changing their hue, with deeper shadows. In our tests the plain curves clip bright lamps that the ODRT ones keep. The OpenDRT shader is ported from Klipp's Kotlin port (Flabbjaxaren/klipp), with the HLG output of Klipp Lab. HLG plays as HDR in the gallery and in YouTube; PQ carries HDR10 static metadata (BT.2020 mastering display at 1000 nits, MaxCLL 1000, MaxFALL 400) in the stream and in the MP4. The viewfinder shows the HDR profiles flat, as with LOG: the HDR shows when the clip is played.
+- Dolby Vision (in testing): a DV codec (Settings > Video > Codec, or the codec button in the top bar), on phones with a hardware Dolby Vision encoder (c2.qti.dv.encoder on the 17 Ultra). With HDR HLG or HLG ODRT it records Dolby Vision profile 8.4: an HLG picture plus the Dolby Vision data the phone's encoder adds to every frame. Players without Dolby Vision play the HLG. With the PQ and LOG profiles it records HEVC. Checked on the 17U at 4K30: Dolby Vision 8.4 with the data on every frame; one take lost a frame half a second in.
+- Change lens while recording (in testing): the lens buttons stay on while recording HEVC or APV, in 1080p, 4K and Open Gate. The recording carries on in the same file; the picture holds still while the camera reopens (0.6 to 0.8 s per switch in our tests), and those frames are not counted in DROP. The front camera can join too, turned to stand as the recording began. In Open Gate the 17U's tele (4080 wide) is resampled up 0.4% to fill the 4096-wide frame. Not in RAW video, and not to the front camera while it is already in the picture (PIP / DUAL). Checked on the 17U: 4K HEVC, 1080p APV and Open Gate with switches among the 0.6x, 1x, 3.2x and front, each part at 30 fps with no dropped frames.
+- Front camera in the video (in testing): Settings > Video > Front camera > FRONT button (off by default) adds a FRONT button beside the record button: PIP draws the front camera in a box at the top of the recording (upright, mirrored, rounded corners); DUAL fills half of the picture with it, as the stock dual video (bottom half upright, right half sideways), with the main picture centred in its half. The viewfinder shows it where it is recorded. Drawn on the GPU into the recording, with the picture's own encoding (sRGB, Rec.709, LOG or HDR). Not in RAW video; the front lens as the main camera turns it off. Checked on the 17U at 4K30: 30 fps, no dropped frames.
+- Multi-lens camera (just for fun, 17 Ultra): a MULTI button at the end of the photo lens bar (or Settings > Capture > Multi-lens Camera) opens a screen with the 0.6x, 1x and 3.2x live at once in a 2x2 grid; one press saves a DNG from each ticked lens, developed to JPEG by the Renderer in the background after the screen is left (about 11 s per JPEG in our tests). Each lens gives a single frame through the phone's multi-camera stream, with no multiframe merge, so the quality is below a normal photo: it is for having the three views of one moment, not for the best picture. Tap a tile to focus that lens; ISO, shutter, EV and white balance under the grid. The JPEGs follow the camera's own look and brightness (night look from the DNG's exposure, EV kept, manual exposure developed as taken). Idea from Tadi Channel on Telegram (https://t.me/TadiBlog/1130) and Google's android/camera-samples (multi-camera sample).
+- Renderer: JPEGs queued in the background (Multi-lens camera, LOFIC) keep rendering when Rawr is left, and coming back to the camera no longer jumps to the Renderer screen. DNGs with a standard NoiseProfile (as the Multi-lens camera's) are denoised; the lens distortion warp and the reading of DNGs with gain maps run on all cores.
+
+## 0.5.1-17u.25
+
+The LOFIC DNG now follows the layout Ed specified: 16-bit integers with black 1024 and white 65535, which Lightroom reads correctly (no more magenta in dark scenes), with the noise under black kept and lens shading corrected in the values. Also: Photo and Video each keep their own lens, the Renderer recognises LOFIC DNGs in either format, and APV in LOG no longer crashes on the vivo X300 Ultra. LOFIC runs on Anton Tretiakov's (designation_zero on Telegram) X17U LOFIC RAW root module and follows his specification: thanks, Anton.
+
+- LOFIC DNG: the deep shadows no longer turn blue/magenta once the exposure is raised (reported by Internet Explorer on Telegram). The merge cut the noise under black at zero, which lifts the darkest values, the blue channel most; that noise now stays, on a pedestal the DNG's BlackLevel declares. Checked against a multi-frame DNG of the same scene, at ISO 50 and 797.
+- LOFIC DNG: lens shading corrected, so the corners are no longer darker and orange in the JPEG and in raw developers. The correction is applied to the values themselves: as a separate map on top of the pedestal, raw developers that apply it before subtracting black turned the corners pink (reported by Internet Explorer).
+- LOFIC DNG in Ed's layout: Ed (Rawr's developer) specified on Telegram how a LOFIC DNG should be written so every raw developer reads its black level: 16-bit unsigned integers, each value the merge times a fixed scale plus 1024 with no clamp to black, BlackLevel 1024, WhiteLevel 65535, the merge's saturation 800 under the white level, and BaselineExposure and NoiseProfile rescaled to match. It replaces the 16-bit float file, whose fractional black level Lightroom and darktable dropped, which turned dark scenes magenta (reported and tracked down by Internet Explorer, who confirmed in Lightroom that a whole-number black level removes it). Feedback from Lightroom and darktable users is welcome.
+- Renderer: LOFIC DNGs are recognised by their camera model, so the 16-bit ones keep the metering, local tone mapping and denoise of the float ones; the denoise of the brightest areas works again (it had stopped in the previous debug).
+- Renderer: on a LOFIC or float DNG, the RAW tab's Sensor CFA layout offers only Auto and Bayer. Picking Quad Bayer 2×2 or 4×4 blocks there failed the render with "Block CFA layouts are not supported for float DNGs"; a block layout saved before is put back to Auto.
+- Photo and Video each keep their own lens: switching mode brings back the last lens used in that mode (it used to carry the lens across, e.g. 1x DCG or 50MP from Photo into Video), also after the app is reopened; exposure, white balance and focus are still remembered per camera, as before (requested by Lynette on Telegram).
+- APV in LOG: no longer crashes on phones whose APV encoder hands out read-only buffers, as the vivo X300 Ultra does (report, diagnostics and the test there from Aleksander Szymczak on Telegram). The LOG colour fields are now rewritten on a copy of each frame.
+
+## 0.5.1-17u.24
+
+Ed's #171 (full-size multiframe takes the sharpest of the first frames as the base, also on the 15 Ultra's 95mm
+50MP HR and HR Q), the video shutter as a speed, and a fix for the TELE tape held sideways.
+
+- Multiframe at full size: the merge base is now the sharpest frame of the first 500 ms instead of the first one, which the shutter press can shake (Ed's #171). The 15 Ultra 95mm 50MP HR and HR Q take the same base (in testing).
+- Held sideways with the bottom layout kept: with Tele Zoom Always On and an edge style (Wheel, Dial, Rocker), the TELE tape no longer stays over the picture; it opens and closes from the TELE cell.
+- Video shutter: reads as a speed by default (1/48 at 24 fps for 180°); Settings > Video > Shutter as an angle shows the angles, in three figures (asked for by itzdfplayer on Telegram). The video shutter tape has a label on every value and shows the value under the index while swiping.
+
+## 0.5.1-17u.23
+
+The 15 Ultra's tele at 50 MP now merges (95mm 50MP HR, and HR Q with Rawr's own remosaic, in testing), the
+controls stay under the picture held sideways (asked for by KavasCr), and the settings are reorganised. Checked on
+the Xiaomi 17 Ultra and the Xiaomi 15 Ultra.
+
+### Xiaomi 15 Ultra: the 95mm 50MP HR merges (in testing)
+
+- With Rexture on, the **95mm 50MP HR** now merges up to 8 frames at 50 MP instead of taking a single photo. The HAL
+  returns each frame in the top-left corner of the 16320x12288 buffer; Ed's full-size burst drops such frames as
+  binned fallbacks, so the fork has its own copy of that burst (`session/SessionCornerBurst.cpp`, from the plain path
+  of Ed's `prepareFullSizeBurst`) that keeps each 8160x6144 corner and merges the frames at that size. It runs only
+  for lenses with the new photo stream field `keepCorner`; every other lens takes Ed's burst unchanged (kept apart
+  from his code, as HDR+ Bracketed is).
+- Tested on a 15 Ultra (25010PN30G): 4 and 8 frames merged (MF4, MF8) at 8160x6144 with the right colours and the
+  full field of view, also handheld and in shade; 4 frames are in within about 0.7 s, and with 8 the viewfinder
+  stops for about a second or less, as for a single photo. The 95mm 50>25 stays a single photo.
+- **95mm 50MP HR Q** (in testing), a second lens to compare: the same 50 MP and merge, but without `current_mode`
+  the HAL returns the tele's raw quad-Bayer in the corner and Rawr remosaics it itself, with Ed's Detail remosaic and
+  per-position fit (`photoBlock` 2, `photoPhaseFit`, as his Q85 for the vivo X200 Ultra's tele, the same HP9 sensor).
+  Corner-photo lenses keep the photo stream's colour layout for that corner (single photo and burst) instead of the
+  viewfinder's. Tested on a 15 Ultra: single and MF8 photos with the right colours and no quad grid; an 8-frame burst
+  with the remosaic is in within about 3 s. Which of the two looks better is still to be seen on real scenes.
+- Tried and left out: Ed's separate photo session (#136, his suggestion), on the NDK and on Java Camera2 with the
+  use case and operating mode; the 15 Ultra's HAL refuses a session holding only the 8160x6144 output.
+
+### Held sideways: the bottom layout kept (asked for by KavasCr on Telegram)
+
+- **Settings > Viewfinder & controls > Keep the bottom layout in landscape** (on by default): held sideways, the
+  controls stay under the picture as in portrait and their labels turn (exposure tiles, lens buttons, REXTURE,
+  FILM, the look button, the top bar); a long value such as the WB's takes two lines. FILM / LOOK and WB open under
+  the picture as in portrait. Off: the panel beside the picture, as before. PHOTO / VIDEO and the small readout
+  line under the controls stay upright. Checked on the Xiaomi 17 Ultra, held to either side, photo and video.
+- The tele's edge controls (Wheel, Dial, Rocker) would run along the top of the picture there: the TELE cell's tape
+  under the picture takes their place. Portrait is unchanged.
+
+### Settings reorganised, About on the home
+
+- The controls for photo and video (tap focus, pinch to zoom, tele zoom, Voice Shutter, Watch Remote, grip, ring)
+  move from Photo > Capture to **Viewfinder & controls**; Storage to System, the Renderer to RAW development.
+  **About** is on the settings home, with **Credits** for the people behind the fork's additions. Saved choices are
+  unchanged.
+
+### Leitzphone ring
+
+- **Reverse the ring** (Settings > Viewfinder & controls) is now on by default. A choice already saved
+  stays as it was.
+
+## 0.5.1-17u.22
+
+Ed's main up to #170 (chroma lowlight, merged with the LOFIC noise model), a 50 MP tele with a light viewfinder
+on the 15 Ultra (asked for by 柴芜, in testing), the newer texts translated, and a fresh install starting on the main
+camera. Checked on the Xiaomi 17 Ultra and the Xiaomi 15 Ultra.
+
+### Xiaomi 15 Ultra: tele at 50 MP with a light viewfinder (in testing)
+
+- **95mm 50MP HR**, a new lens in the 15 Ultra's built-in profile (asked for by 柴芜 on Telegram). The profile's
+  95mm 50MP runs the full 8160x6144 RAW as the viewfinder (High-res live), heavy on the viewfinder and on
+  processing. The HR lens keeps the binned 4080x3072 RAW10 viewfinder at 30 fps and takes each photo through a
+  second output: it asks for the 16320x12288 size, and with `current_mode` 1 on the still the camera returns its
+  remosaiced 8160x6144 frame in the corner of that buffer, which Rawr keeps. Each photo stops the viewfinder for
+  about a second while the sensor switches mode and back.
+  - Credits: the stream use case 0x80103 and the buffer usage 0x100003 come from an Unspektrawesome lens profile
+    (Main 23mm 50MP 30 FPS: rawStreamUseCase 524547, rawReaderUsage 1048579; docs/xiaomi-17u-50mp.md);
+    `current_mode` 1 from Ed's 95mm 50MP in the same profile (#143).
+  - The 50 MP notes for the 17 Ultra (docs/xiaomi-17u-50mp.md) now map each value to the field of the
+    Unspektrawesome profile export it was read from.
+  - Tested on a 15 Ultra (25010PN30G): the tele's full field of view at 8160x6144, Bayer colours, repeated
+    photos and lens switches. Without `current_mode` the corner stays quad-Bayer (purple); an 8160x6144 photo
+    output fails every still.
+- The viewfinder of such lenses (a photo output plus a fixed companion) no longer stutters: their results come
+  after the RAW, and the pairer, holding one waiting image, dropped about 30 frames a second. They now keep up
+  to 3 waiting, as the 17 Ultra's LOFIC lens does. The 17 Ultra's Tele 200>50, 200>25 and 200 SF have the same
+  shape and take the same change (checked on the 17 Ultra: their viewfinders no worse).
+- "Camera skipped full res - saved at 12 MP" no longer shows over these 50 MP photos: only a corner under 25 MP
+  (a real fall back to the binned readout) counts.
+- **95mm 50>25**: the same lens with the photo resampled to 25 MP (5768x4344), as the 17 Ultra's 1x 50>25. Tested
+  on the 15 Ultra. No 200 MP on the 15 Ultra's tele this way: asking the sensor's 16320x12288 mode on the still
+  ends in a camera error, so there is no 200>50 or 200>25 there.
+
+### First start and notices
+
+- A first start (fresh install) opens on the main camera, the 1x or 23mm, instead of the profile's first lens,
+  the ultra-wide. Once a lens was used, Rawr still starts on the last one.
+- The "Camera frames use the CPU copy path" notice shows once per install instead of at every start (on the 15
+  Ultra every RAW10 lens takes that path).
+
+### From Ed's main (#170)
+
+- **#170, chroma lowlight:** the RAW denoise takes the lens shading into account (the corners, brightened by the
+  shading correction, are no longer under-denoised), a noise gate for the site chroma and a bias test in the
+  multi-frame output, with their Vulkan tests. Merged with the fork's two-part noise model of the LOFIC lens:
+  both kept. Checked on the Xiaomi 17 Ultra: 1x in normal and low light, Rexture in low light, LOFIC Camera in
+  low light and against the light; clean corners, no crash.
+
+### Language: the newer texts translated
+
+- 136 texts added since the translations were made (Photography Kit and Leitzphone ring settings, double tap,
+  surfaces, RAW and APV video, HDR+ Bracketed, voice shutter, watch remote, backup, version and licences, among
+  others) are now translated in all ten bundled languages, machine-made like the base translations (Turkish and
+  Bengali keep their community texts; only what they lacked was added). Corrections welcome through Export / Import
+  language file.
+
+## 0.5.1-17u.21
+
+A small update: the lens variant double tap no longer lost, the zoom chip counted from the 1x (asked for by rayfon, who also asked for the grip zoom), the Russian
+translation polished by Vete71ROK, and changing exposure, white balance and focus while recording confirmed.
+Checked on the Xiaomi 17 Ultra. No sync with Ed's main (still up to #169; his #170, chroma lowlight, waits for a
+check against the LOFIC noise model).
+
+### Lens variant double tap: no longer lost at times
+
+The double tap on the lens in use (Settings > Viewfinder & controls > Double tap for the next variant) sometimes
+opened the variants instead of stepping to the next one, more often in 16:9 (reported by iG0Lka on a Find X9 Ultra,
+seen on the 17U too): the button's own double-tap detection was lost whenever the button was rebuilt between the two
+taps. The lens bar now times the taps itself (300 ms) and opens the variants once no second tap came. A double tap
+that switches to another lens only switches (it no longer opens that lens's variants), and with the variants open a
+double tap on the lens button still steps to the next one; a single tap there closes them. Checked on the 17U (16:9
+and Full, the 0.6 and the front variants); not yet on a Find X9 Ultra.
+
+### Zoom chip: counted from the 1x
+
+The zoom chip at the bottom of the picture now reads the zoom against the 1x, as the stock camera does, instead of
+the crop of the lens in use (asked for by rayfon, zooming with the Photography Kit grip): it no longer jumps back to
+1.0x when the zoom moves onto the 0.6 or the tele. 0.6 x 1.4 reads 0.8x; on the tele that moves its optics it stays
+up and starts from the focal length in use (4.3x at 100 mm). Front lenses show the crop alone. Checked on the 17U.
+
+### Exposure, white balance and focus while recording
+
+Checked on the 17U: changing EV, ISO, shutter, white balance or manual focus while recording changes the video from
+that moment. LOOK and FILM stay as they were when recording started.
+
+### Language: Russian polished by Vete71ROK
+
+- Russian: the community translation by Vete71ROK (Telegram) rewords 84 texts of the machine-made one so they read
+  more naturally (among them FILM, PARAMS, LOOK and MONITORING now in Russian). Texts left empty in the file stay as
+  they were.
+
+## 0.5.1-17u.20
+
+The capture screen redesign (portrait, held sideways, recording), the LOFIC lens's own exposure and multi-frame
+stacking, digital zoom, zoom like the stock camera (Photography Kit, Leitzphone ring, while recording), the video
+codec in the top bar, and the fixes below. Checked on the Xiaomi 17 Ultra. No sync with Ed's main (still up to #169;
+his #170 comes next).
+
+### LOFIC lens: its own exposure, four frames stacked, the merged picture in the viewfinder, a stripe fix
+
+For the **1x LOFIC** lens (needs Anton Tretiakov's X17U LOFIC RAW root module; from his specification and his
+feedback on the first version: auto exposure, merge point, multi-frame). Anton thanks JohnTheFarmer for MTM (Mod Tile Manager),
+which sped up the module's development. Measured and checked on a Xiaomi 17 Ultra, 29-30 Nov.
+
+**Tested on xiaomi.eu HyperOS builds 309 and 312 only.** Users on other builds (HyperOS 4 among them) report that
+LOFIC does not work there: on builds other than these it may not work.
+
+- **Measurements** the rest is built on (ISO 50-800): black levels Long 1024 / Short 64; Long read noise 0.88 DN at
+  ISO 50 to 7.56 DN at ISO 800 (about 0.45 + 0.45 x gain, gain = ISO / 50); Short read noise 0.72 DN at every ISO (its
+  gain is fixed, ISO only moves the Long); Long shot noise 0.43 x gain DN^2 per DN; Long/Short gain 207 x gain; the
+  Long is linear up to its clip (ratio to the Short within 0.4% up to 15000 DN at ISO 50, within 1% at ISO 500). The
+  DNG's noise profile and the merge gain use these.
+- **Merge band 13000-14800** (Long DN above black; was 11000-14000): the Long is used right up to its clip. In the
+  12000-13000 zone the noise is 15-20% lower, with no step at the transition.
+- **Exposure at the shutter (Auto):** the camera's AE, made for one exposure, left the Short far from full (in
+  daylight about 2.9 EV less than it can hold). In Auto the photo now measures the Long/Short pair it has and takes
+  its own: the shutter is lengthened until the Short's 99.9th percentile sits 0.75 EV under its clip; ISO goes above
+  50 only if the shutter reached its limit, and only until the Long reaches its clip (ISO 800 at most). Window scene:
+  1/1244 -> 1/266 at ISO 50 (+2.2 EV). It adds about 0.3 s to the shot. The DNG's BaselineExposure is lowered by the
+  same amount, so the photo is as bright as the viewfinder showed. Manual, S and I are as before.
+- **The longest shutter comes from the gyroscope** (was a fixed 1/30 s): what keeps the picture within 2 pixels at
+  the phone's turn rate in the half second before the shot, never shorter than the camera's own exposure, 1/8 s at
+  most. A steady turn (a pan) counts in full; the shake around it is divided by 4 for the lens stabiliser (2 stops:
+  a cautious figure, not a measured one). The frames of the photo are then compared by how far the phone turned
+  during each one's own exposure, and the steadiest is the one the others are stacked onto (next point).
+  Checked with one frame per photo: resting 1/14 s, hand-held 1/20 s and a slow pan shortened to about 1/33 s, all sharp; a shaken phone
+  shortened down to the camera's own exposure. (Before the frames were chosen, one hand-held photo at 1/20 s came
+  out soft.) `LOFIC_AE` in the log says what was measured, asked for and kept.
+- **Multi-frame: four pairs stacked** (Anton's suggestion: the Long and the Short stacked with the same alignment).
+  A photo takes 4 consecutive pairs at one exposure (33 ms apart; the burst takes 0.15-0.45 s, in Auto counting its
+  change of exposure), in Auto, Manual, S and I. Each frame is aligned to the steadiest one on the Long, in whole
+  Bayer cells so every pixel keeps its colour: one shift for the frame, one per 256-pixel zone (a hand turns the
+  phone as well as moving it: 16 pixels of difference from corner to corner between frames 0.3 s apart), one per
+  64-pixel tile; the Short takes the same shift. A frame joins the average only where it agrees with the reference
+  within the noise (over 3x3 cells; on the Short where the Long is clipped), elsewhere the reference stands alone.
+  Measured: noise in flat shadows 0.56 of one frame's (0.50 would be all four frames everywhere); a hand moving
+  through the frame leaves no ghost; fine detail that does not match to the pixel stays the reference's, so it is not
+  softened, and is not denoised either (in a detailed interior about 55% of each extra frame joins). The stack takes
+  0.5-0.7 s. The DNG's noise profile is divided by the frames averaged. `debug.rawr.lofic_frames` sets the number
+  (1-8; 1 = one frame, as before), `LOFIC_STACK` in the log says what each frame's shift was and how much of it
+  joined, and `debug.rawr.lofic_dump 1` keeps the pairs of a photo for analysis. Own code (`imaging/LoficStack.h`),
+  no part of the app's multi-frame merge.
+- **The viewfinder shows the Long and the Short merged** (GPU, in the RAW14 unpack, same band as the photo), read as
+  one exposure with a higher white level: highlights above the Long's clip keep their colour instead of clipping to
+  white, up to 3.7 EV above it at ISO 50 (4 EV at most). Still 30 fps (1-4 ms per frame to bring the Short in). The
+  scene meter reads the frame as before, so Rawr AE, the key and the WB sampler are unchanged. With a fixed manual
+  exposure the screen still clips what is brighter than its white. `debug.rawr.lofic_vf_merge 0` turns the merge off.
+- **Fix: faint stripes and a colour cast in deep shadows in the LOFIC viewfinder.** The GPU RAW14 unpack read the six
+  low bits wrong on the 17U's Adreno whenever their three bytes spanned two 32-bit words: 29% of the pixels, in
+  columns 5, 6, 7, 10 and 11 of every 16. The bits are now read by position; the probe (`debug.rawr.raw10_parity 1`,
+  line `RAW14_PARITY`) finds no differing pixel. Photos were never affected (they are unpacked on the CPU).
+- The LOFIC DNG is stored on the Short's scale, with its brightness in BaselineExposure: apps that ignore that tag
+  show it several EV dark (raise the exposure there; nothing is lost).
+
+### Digital zoom
+
+- **Pinch the viewfinder** for up to 16x on the lens in use (Settings > Photo > Capture > Pinch to zoom). Each lens
+  keeps its own zoom; a chip on the viewfinder shows it, and a pinch that ends under 1.05x goes back to 1x. There is
+  no automatic lens change (Rawr's lens switches are not seamless).
+- **Photos:** the JPEG is the zoomed area, resampled (Catmull-Rom); the DNG stays the whole frame, with the zoom in
+  the EXIF DigitalZoomRatio (raw editors treat a DNG crop as the image's edge, so none is written).
+- **Video (HEVC and APV):** the zoom set before recording is recorded and stays fixed during the take (1080p and 4K
+  from a 1522x856 window at 2.5x, Open Gate from 1624x1218, Lanczos resampling); with the grip's or the ring's
+  stock-camera zoom it can also change during the take (below). RAW video is not zoomed (its frames are stored
+  whole). Gyro stabilisation is not available while zoomed.
+- Tap focus, spot metering and the face boxes follow the zoomed picture.
+
+### Zoom like the stock camera: Photography Kit lever and dial, Leitzphone ring
+
+Asked for by rayfon in the Telegram group: the grip's zoom lever zooming gradually across the lenses, as on the
+stock camera. Checked on a Xiaomi 17 Ultra Leitzphone with the grip, 30 Nov.
+
+- **One zoom across every lens**, against the 23 mm main camera: the 0.6x with digital zoom up to 1x, the 1x up to
+  the tele, the tele's optics from 75 to 100 mm (3.2x to 4.3x), then digital zoom on the tele up to 16x of it (68x).
+  At each lens's own zoom the lens changes (the variant each was last left on, as on the lens bar), so the picture
+  jumps a little there, as Rawr's lens changes are not seamless; the lens left behind goes back to 1x.
+- **Photography Kit:** Settings > Viewfinder & controls > Photography Kit > Zoom lever "Zoom like the stock camera"
+  (the new default; the previous choices stay), and Dial "Zoom (all lenses)". Held, the lever zooms 2% every 60 ms
+  (about 6 s from 0.6x to 4.3x); the dial 6% a click. The grip's key events (without USB) follow the same setting.
+- **Without digital zoom** (RAW video, or Pinch to zoom off) the lever changes lens at once and moves the tele's
+  optics, as "Lenses + tele zoom" does.
+- **While recording (HEVC / APV)** the zoom goes on, digitally, on the lens in use (a lens change would restart the
+  session and end the take; on the tele the optics move too): Photography Kit > Zoom while recording, on by default.
+  A recording made so is built to follow the zoom frame by frame (the whole record area demosaiced 1:1 and
+  resampled, each frame's window inside it), so it has no gyro stabilisation and does not take the 17U's fast video
+  path. Off, the zoom stays fixed at the start, as before. Checked at 1080p30 on the 0.6x, 1x and tele.
+- **Leitzphone ring** (asked for by Psychofedex in the Telegram group): on the 17 Ultra Leitzphone the ring around the camera is read too (an optical tracking
+  sensor the system passes only to the stock camera, but any app can read; the same reading as the fork author's
+  Tele Zoom, utalpt/x17u-telezoom). Settings > Viewfinder & controls > Focus ring (only on phones that have it):
+  Zoom like the stock camera (default, about a turn from 0.6x to 4.3x), Manual focus (a turn across the range), EV,
+  Shutter or ISO (12 steps a turn), Tele zoom (half a turn from 75 to 100 mm) or Nothing; speed Fine / Normal /
+  Fast, and Reverse the ring for either hand. Read while the viewfinder is in front.
+- `STOCK_ZOOM` and `RING` in the log say what each step did.
+
+### Capture screen: values under the picture, a panel beside it held sideways, a recording clock
+
+New layout of the compact capture screen (on by default; feedback welcome). `adb shell setprop
+debug.rawr.ui_values_below 0` (then restart the app) brings back the previous layout.
+
+- **Portrait.** The exposure values (ISO, shutter, EV, WB, focus) are **labelled tiles under the picture** instead of
+  a row over it; touching one opens its value tape in place of the lens row. **FILM, LOOK and the white balance open
+  in the room of those tiles and the lens row**, so the picture stays whole. In video the line under the controls
+  holds what a recording needs (sound, real fps, drops, free storage, heat), and while recording the top bar gives
+  way to the time code and those figures.
+- **Held sideways.** The values, lenses, shutter and PHOTO / VIDEO form **one panel beside the picture**, laid out
+  upright for the side the phone is turned to. FILM / LOOK / WB open **over the picture** at its full length; VIEW
+  and the top bar's other menus open at the top of the picture; the top bar stays at the phone's top edge with each
+  button turned; the compact scope sits in the top corner at the phone's top end.
+  - Photo: multiframe, FILM and LOOK in one row, then the gallery and the shutter.
+  - **Open Gate video: a large time code**, the recording time the free storage allows at this video's data rate
+    (HEVC: the bitrate set; APV: approximate; RAW: the free space), an upright sound meter, the record button and
+    LOOK; FPS, DROP and TEMP under them.
+  - 16:9 video: the time code at the top of the picture, the read-out in the panel's outer corner.
+  - The lens row shows one side's lenses and ends with a **camera switch**; each side remembers its lens, and two or
+    more front entries all show.
+- **While recording** the controls step aside only when the picture runs behind them (16:9 and narrower); in Open
+  Gate they stay.
+- **Video codec in the top bar**: HEVC, APV (with a hardware encoder) or RAW at a tap; a long press opens Settings >
+  Video Encoder.
+- **Lens bar option: a double tap on the lens in use steps to its next variant** (10x, H10x, 20x...), as the Find X9
+  Ultra's stock camera does. Settings > Viewfinder & controls > Double tap for the next variant, off by default (with
+  it on, a single tap on the lens in use opens its variants a moment later). Asked for by iG0Lka; checked on the
+  17U's front variants, not on a Find X9 Ultra.
+- **Surfaces**, Settings > Control Style > Surfaces, applied live: **Matte dark** (the default) flat neutral grey, no
+  edge; **Matte** the same, lighter; **Glass** slightly lighter at the top with a thin lit edge. A surface already
+  chosen is kept. The theme colours are unchanged.
+- The top bar names its last three buttons (WB, VIEW, SETUP); the tele's focal-length tape opens in place of the lens
+  row.
+
+### Photography Kit settings only while the grip is attached
+
+- The Photography Kit entries (settings home, Viewfinder & controls) show only while a grip is attached (they stayed
+  after the first time one was seen), and the Controls group only when the grip is read over USB.
 
 ### Xiaomi 15: the 14 mm at 50 MP (RAW16 4080 wide) - the-marox, PR #16
 
@@ -16,6 +422,18 @@ first and moves to `xiaomi-17u` once verified.
   `debug.rawr.raw16_cpu_compat=0`, forced on any device with `=1` (pipeline/Raw16CpuCompatPolicy.h). No "CPU copy
   path" notice: this is a validated decision, not a degradation the user can act on.
 - `Pipeline/Raw16CpuCompatPolicy.h` ships with its host test (`raw16_cpu_compat_policy_test`).
+
+### MONO theme: PHOTO / VIDEO label readable
+
+- With a light accent (the MONO theme) the active mode in the PHOTO / VIDEO capsule was white text on a white
+  fill. It now uses the on-accent colour, as the lens buttons do.
+
+### RAW video: Settings > Video no longer freezes
+
+- With the RAW codec selected, **Settings > Video** could freeze until Android offered to close the app ("isn't
+  responding"): the page listed the `.rraw` clips with a query on the main thread, which takes seconds when the
+  phone's media provider is busy (after long recordings, conversions or large deletions). The list is now read in
+  the background and shows a moment after the page. Seen and checked on the 17U.
 
 ### Xiaomi 15 Ultra: 23mm DCG4 lens
 
@@ -62,7 +480,8 @@ range). Checked on the Xiaomi 17 Ultra. No sync with Ed's main (still up to #169
 
 ### Long exposure
 
-- **Longest shutter up to 120 s** (Settings > Lenses > a lens > Advanced; was 25 s). The 17U takes 30, 60 and 120 s
+- **Longest shutter up to 120 s** (Settings > Lenses > a lens > Advanced; was 25 s; asked for by dvrn.drmz in the
+  Telegram group). The 17U takes 30, 60 and 120 s
   exposures in full (120 s: the photo saved 122 s after the press).
 - Asked for by dvrn.drmz, who checked that Rawr's 25 s were honoured on the 1x and asked for the stock camera's 30 s.
 - The countdown ends with the photo: on the 17U it kept counting about 25 s after a 30 s photo was saved.

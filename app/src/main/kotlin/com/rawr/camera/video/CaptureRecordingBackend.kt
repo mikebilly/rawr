@@ -43,7 +43,8 @@ internal class CaptureRecordingBackend(
             return withContext(Dispatchers.IO) {
                 try {
                     raw.start(selectedFps, deviceRotationDegrees, selectedMode.label,
-                        captureSnapshot.videoAspect.toString(), imageSettings.shutterSound)
+                        captureSnapshot.videoAspect.toString(), imageSettings.shutterSound, encoder.gyroflowLog,
+                        imageSettings.videoDistortionCorrectionEnabled)
                     raw
                 } catch (e: Exception) {
                     runCatching { raw.close() }

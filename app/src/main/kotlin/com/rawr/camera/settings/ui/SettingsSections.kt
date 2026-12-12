@@ -152,7 +152,11 @@ internal fun SettingsSectionContent(
         }
 
         SettingsSection.About -> {
-            AboutSettings()
+            AboutSettings(dispatch)
+        }
+
+        SettingsSection.Credits -> {
+            CreditsSettings()
         }
 
         SettingsSection.Backup -> {

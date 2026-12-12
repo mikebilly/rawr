@@ -66,17 +66,27 @@ vec3 loadMerged(ivec2 q) {
     bvec3 invalid = bvec3(isnan(v.x) || isinf(v.x), isnan(v.y) || isinf(v.y), isnan(v.z) || isinf(v.z));
     return mix(v, vec3(0), invalid);
 }
+const float SITE_GATE = 2.0;   // site-chroma shifts within this many of their noise sigmas are shrunk away
 // Red / blue of a pixel v from the site-chroma sums: own value + (site mean - all-pixel mean) of the difference to green, then
 // bounded by the nearest sites' differences.
-vec3 siteFinish(vec3 v, vec3 gCell, vec2 dSite, vec2 wSite, vec2 dAll, float wAll, vec2 lo, vec2 hi) {
+vec3 siteFinish(vec3 v, vec3 gCell, vec2 dSite, vec2 wSite, vec2 k2Site, vec2 dAll, float wAll, float k2All, vec2 lo, vec2 hi) {
     // No similar site of a colour nearby (a thin line between sites): that colour keeps its value.
     const vec2 hasSite = step(vec2(1e-3 * wAll), wSite);
-    const vec2 shift = hasSite * (dSite / max(wSite, vec2(1e-12)) - dAll / max(wAll, 1e-12));
-    // The bound is widened by twice the noise of the difference, so noise alone is not clamped (that would copy green's
-    // pixel noise into red / blue); every pixel has 1 to 4 sites of each colour within one pixel.
+    vec2 shift = hasSite * (dSite / max(wSite, vec2(1e-12)) - dAll / max(wAll, 1e-12));
     const vec3 uq = v * gCell;
     const vec3 var3 = p.noiseSlope * max(v, vec3(0.0)) + p.noiseOffset;
-    const vec2 margin = 2.0 * sqrt(vec2(gCell.r * gCell.r * var3.r, gCell.b * gCell.b * var3.b) + gCell.g * gCell.g * var3.g);
+    const vec2 varD = vec2(gCell.r * gCell.r * var3.r, gCell.b * gCell.b * var3.b) + gCell.g * gCell.g * var3.g;
+    // Noise gate: the site mean averages a quarter of the pixels, so on a flat area the shift is noise, which added
+    // 13-18 % colour noise (more with more frames: 10-frame shots came out no cleaner than 4-frame ones). varShift is the
+    // shift's variance for independent pixel noise of variance varD under these weights; a shift within SITE_GATE of its
+    // noise is shrunk to 0 (garrote), the false-colour bands (shifts well above it) pass. No noise model: no gate.
+    const vec2 ws = max(wSite, vec2(1e-12));
+    const float wa = max(wAll, 1e-12);
+    const vec2 varShift = varD * max(k2Site / (ws * ws) + k2All / (wa * wa) - 2.0 * k2Site / (ws * wa), vec2(0.0));
+    shift *= max(1.0 - SITE_GATE * SITE_GATE * varShift / max(shift * shift, vec2(1e-20)), vec2(0.0));
+    // The bound is widened by twice the noise of the difference, so noise alone is not clamped (that would copy green's
+    // pixel noise into red / blue); every pixel has 1 to 4 sites of each colour within one pixel.
+    const vec2 margin = 2.0 * sqrt(varD);
     const vec2 dq = clamp(vec2(uq.r - uq.g, uq.b - uq.g) + shift, lo - margin, hi + margin);
     return vec3(max((uq.g + dq.x) / gCell.r, 0.0), v.g, max((uq.g + dq.y) / gCell.b, 0.0));
 }
@@ -102,6 +112,8 @@ void siteChroma(ivec2 q, ivec2 t, bool alt, vec3 gCell, out vec3 resA, out vec3 
     // Sums for (red, blue): over the colour's own sites (dS, wS) and over every pixel (dA, wA); A = merged green, B = re-estimated.
     vec2 dSA = vec2(0.0), wSA = vec2(0.0), dAA = vec2(0.0), dSB = vec2(0.0), wSB = vec2(0.0), dAB = vec2(0.0);
     float wAA = 0.0, wAB = 0.0;
+    vec2 qSA = vec2(0.0), qSB = vec2(0.0);   // sums of squared weights (noise of the shift)
+    float qAA = 0.0, qAB = 0.0;
     vec2 loA = vec2(1.0e30), hiA = vec2(-1.0e30), loB = vec2(1.0e30), hiB = vec2(-1.0e30);   // site differences within one pixel
     // CFA colour of q + (dx, dy) from parity (the tile clamps at the image border, where this keeps the unclamped phase).
     const ivec2 rOff = ivec2((p.siteChromaCfa == 1u || p.siteChromaCfa == 3u) ? 1 : 0, (p.siteChromaCfa == 2u || p.siteChromaCfa == 3u) ? 1 : 0);
@@ -117,27 +129,27 @@ void siteChroma(ivec2 q, ivec2 t, bool alt, vec3 gCell, out vec3 resA, out vec3 
             const float r = max(1.0 - dg * dg * inv.x, 0.0), r2 = r * r;
             const float k = tent * r2 * r2;
             const vec2 diff = rb - w4.g * gCell.g;
-            dAA += k * diff; wAA += k;
-            if (isR) { dSA.x += k * diff.x; wSA.x += k; if (near) { loA.x = min(loA.x, diff.x); hiA.x = max(hiA.x, diff.x); } }
-            if (isB) { dSA.y += k * diff.y; wSA.y += k; if (near) { loA.y = min(loA.y, diff.y); hiA.y = max(hiA.y, diff.y); } }
+            dAA += k * diff; wAA += k; qAA += k * k;
+            if (isR) { dSA.x += k * diff.x; wSA.x += k; qSA.x += k * k; if (near) { loA.x = min(loA.x, diff.x); hiA.x = max(hiA.x, diff.x); } }
+            if (isB) { dSA.y += k * diff.y; wSA.y += k; qSA.y += k * k; if (near) { loA.y = min(loA.y, diff.y); hiA.y = max(hiA.y, diff.y); } }
         }
         if (alt) {
             const float dg = w4.w - gq.y;
             const float r = max(1.0 - dg * dg * inv.y, 0.0), r2 = r * r;
             const float k = tent * r2 * r2;
             const vec2 diff = rb - w4.w * gCell.g;
-            dAB += k * diff; wAB += k;
-            if (isR) { dSB.x += k * diff.x; wSB.x += k; if (near) { loB.x = min(loB.x, diff.x); hiB.x = max(hiB.x, diff.x); } }
-            if (isB) { dSB.y += k * diff.y; wSB.y += k; if (near) { loB.y = min(loB.y, diff.y); hiB.y = max(hiB.y, diff.y); } }
+            dAB += k * diff; wAB += k; qAB += k * k;
+            if (isR) { dSB.x += k * diff.x; wSB.x += k; qSB.x += k * k; if (near) { loB.x = min(loB.x, diff.x); hiB.x = max(hiB.x, diff.x); } }
+            if (isB) { dSB.y += k * diff.y; wSB.y += k; qSB.y += k * k; if (near) { loB.y = min(loB.y, diff.y); hiB.y = max(hiB.y, diff.y); } }
         }
     }
-    resA = siteFinish(c0.rgb, gCell, dSA, wSA, dAA, wAA, loA, hiA);
-    resB = alt ? siteFinish(vec3(c0.r, c0.w, c0.b), gCell, dSB, wSB, dAB, wAB, loB, hiB) : resA;
+    resA = siteFinish(c0.rgb, gCell, dSA, wSA, qSA, dAA, wAA, qAA, loA, hiA);
+    resB = alt ? siteFinish(vec3(c0.r, c0.w, c0.b), gCell, dSB, wSB, qSB, dAB, wAB, qAB, loB, hiB) : resA;
 }
-// White-balanced colour relative to green.
-float colourAmount(vec3 v, vec3 gCell) {
+// White-balanced colour of v (|R - G| + |B - G|), relative to den.
+float colourAmount(vec3 v, vec3 gCell, float den) {
     const vec3 u = v * gCell;
-    return (abs(u.r - u.g) + abs(u.b - u.g)) / (u.g + 1e-3);
+    return (abs(u.r - u.g) + abs(u.b - u.g)) / den;
 }
 void main() {
     // One pixel per invocation; the invocation at a cell's top-left pixel also writes the cell's clip state.
@@ -152,7 +164,9 @@ void main() {
     // by the sites' colour, while the pixel's own detail and noise stay (rebuilding the channel as green + difference would
     // copy green's pixel noise into it). The result is bounded by the nearest sites' differences. This runs with the merged
     // green and with prepare_green's re-estimated one (which differs only where the merge kept few frames); the less
-    // coloured of the two results is kept, as false colour only adds colour. Faded out where the cell's 6 x 6
+    // coloured of the two results is kept, as false colour only adds colour. Both are measured against the same green (the
+    // mean of the two): over each candidate's own green, the noisier, higher green looked less coloured, so noise picked it
+    // and few-frame shadows turned 2-5 % green. Faded out where the cell's 6 x 6
     // neighbourhood nears clipping (the difference to a clipped green is not the colour).
     const ivec2 tileOrigin = ivec2(gl_WorkGroupID.xy) * 16 - 2;
     if (siteOn) {   // uniform: every invocation reaches the barriers
@@ -201,7 +215,8 @@ void main() {
             const vec3 gCell = gainAt(cell * 2) * vec3(p.wbR, 1.0, p.wbB);
             vec3 a, b;
             siteChroma(q, l + 2, c.y > 0.5, gCell, a, b);
-            v = mix(v, colourAmount(b, gCell) < colourAmount(a, gCell) ? b : a, c.x);
+            const float den = 0.5 * (a.g + b.g) * gCell.g + 1e-3;
+            v = mix(v, colourAmount(b, gCell, den) < colourAmount(a, gCell, den) ? b : a, c.x);
         }
     }
     imageStore(outRgb, q, vec4(clamp(v, 0.0, 1.0) * gainAt(q), 1));

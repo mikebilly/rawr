@@ -93,6 +93,14 @@ struct ImportedRaw {
     rawr::raw_ingress::Raw10Unpacker* unpacker = nullptr;
     uint32_t unpackSlot = 0;
     uint32_t unpackBits = 10;  // Rawr 17U fork: 14 for the LOFIC Long (packed MIPI RAW14)
+    // Rawr 17U fork, LOFIC viewfinder (phase 2): the Short merged into the Long as it is unpacked
+    // (Raw10Unpacker::LoficMerge); no buffer, no merge.
+    VkBuffer loficShortBuffer = VK_NULL_HANDLE;
+    uint32_t loficShortRowBytes = 0;
+    uint32_t loficShortRows = 0;
+    float loficK = 0.0f;
+    float loficHeadroom = 1.0f;  // merged range / Long range (LoficViewfinderMerge.h); 1: not merged
+    float loficOutScale = 1.0f;
     // Block-CFA lens (CameraContextMetadata::cfaBlock > 1): instead of the
     // unpack/copy, remosaic the source rows (unpackSource, or importBuffer on a
     // CPU upload) into the owned image as Bayer. sourceRaw10 = MIPI RAW10 rows.

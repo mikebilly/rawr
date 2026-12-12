@@ -319,7 +319,7 @@ internal fun FilmQuickCard(
     BoxWithConstraints(
         Modifier
             .fillMaxWidth()
-            .background(Color.Black.copy(alpha = .62f), androidx.compose.foundation.shape.RoundedCornerShape(14.dp))
+            .flatSheet(androidx.compose.foundation.shape.RoundedCornerShape(14.dp))
             .padding(gap)
     ) {
         val cell = (maxWidth - gap * 2) / 3
@@ -497,7 +497,7 @@ private fun FilmAdvBlock(
         Column(
             Modifier
                 .fillMaxWidth()
-                .background(Color.Black.copy(alpha = .62f), androidx.compose.foundation.shape.RoundedCornerShape(14.dp))
+                .flatSheet(androidx.compose.foundation.shape.RoundedCornerShape(14.dp))
                 .padding(vertical = 6.dp)
                 .testTag("film_adv_panel"),
             verticalArrangement = Arrangement.spacedBy(6.dp)
@@ -1131,7 +1131,7 @@ internal fun FilmAdvCard(
     Column(
         Modifier
             .width(cardWidth)
-            .background(Color.Black.copy(alpha = .62f), androidx.compose.foundation.shape.RoundedCornerShape(14.dp))
+            .flatSheet(androidx.compose.foundation.shape.RoundedCornerShape(14.dp))
             .padding(gap),
         verticalArrangement = Arrangement.spacedBy(4.dp)
     ) {

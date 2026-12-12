@@ -3,11 +3,16 @@
 // Rawr 17U fork: RAW video (.rraw, see RawVideoWriter.h) to CinemaDNG - one DNG per frame plus a WAV of the audio.
 // The frames' lossless JPEG tiles are already CinemaDNG's compressed form, so a compressed DNG takes them as they are
 // (Compression 7, one tile per stored tile); an uncompressed DNG (for apps without lossless JPEG) decodes them.
-// Each DNG gets its frame's own levels, white balance, ISO and shutter (the "META" record of the same timestamp).
+// Each DNG gets its frame's own levels, white balance, ISO and shutter (the "META" record of the same timestamp),
+// and (Rawr 17U fork) the lens shading map in force as GainMap opcodes, as the photos' DNGs carry it.
 
 #include <algorithm>
 #include <array>
 #include <cstdint>
+#include <optional>
+
+#include "geometry/LensDistortion.h"
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -26,6 +31,10 @@ struct RawDngParams {
     std::array<double, 3> neutral{1, 1, 1};
     double focalLengthMm = 0, aperture = 0;
     std::string make, model, uniqueModel, software;
+    // Rawr 17U fork: the lens profile's distortion on the raw frame (rawWidth x rawHeight), written as a
+    // WarpRectilinear opcode (as the photos' DNGs) when the recording had video distortion correction on.
+    std::optional<geometry::LensDistortionModel> distortion;
+    uint32_t rawWidth = 0, rawHeight = 0;
 };
 
 class RawVideoConverter final {
@@ -57,6 +66,10 @@ class RawVideoConverter final {
         uint32_t bytes;
         int64_t ts;
     };
+    struct ShadingMap {
+        uint32_t cols = 0, rows = 0;
+        std::vector<float> gains;  // rows x cols x (R, G even rows, G odd rows, B)
+    };
     struct Meta {
         int64_t ts;
         std::array<float, 4> blackRggb;
@@ -64,9 +77,11 @@ class RawVideoConverter final {
         std::array<float, 3> neutral;
         int32_t iso;
         int64_t exposureNs;
+        std::shared_ptr<const ShadingMap> shading;  // the map in force (a META without one keeps the last)
     };
     bool readAt(uint64_t offset, void* dst, size_t bytes) const;
     const Meta* metaFor(int64_t ts) const;
+    std::vector<uint8_t> shadingOpcodes(const ShadingMap& map, uint32_t width, uint32_t height) const;
 
     int fd_ = -1;
     std::string header_;
@@ -78,6 +93,11 @@ class RawVideoConverter final {
     int audioRate_ = 48000, audioChannels_ = 2;
     bool truncated_ = false;
     RawDngParams params_;
+    // Header: the stored frame's place in the raw frame ("area") and the area the shading maps span.
+    int areaX_ = 0;
+    // The distortion on a stored frame (raw-frame model shifted by the area's columns); set by setParams.
+    std::optional<geometry::LensDistortionModel> frameDistortion_;
+    int mapX_ = 0, mapY_ = 0, mapWidth_ = 0, mapHeight_ = 0;
 };
 
 }  // namespace rawrcam::video

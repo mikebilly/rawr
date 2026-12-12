@@ -178,6 +178,13 @@ struct FalseColorCorrectionPipeline::Impl {
             st.stage = VK_SHADER_STAGE_COMPUTE_BIT;
             st.module = modules[i];
             st.pName = "main";
+            // fcc_fused.comp compiles out the features this config never uses.
+            const VkBool32 features[2] = {cfg.edgeSigma > 0.0f ? VK_TRUE : VK_FALSE,
+                                          cfg.chromaBound > 0.0f ? VK_TRUE : VK_FALSE};
+            const VkSpecializationMapEntry entries[2] = {{1, 0, sizeof(VkBool32)},
+                                                         {2, sizeof(VkBool32), sizeof(VkBool32)}};
+            const VkSpecializationInfo spec{2, entries, sizeof(features), features};
+            if (i == 2) st.pSpecializationInfo = &spec;
             VkComputePipelineCreateInfo cp{};
             cp.sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO;
             cp.stage = st;
@@ -236,7 +243,8 @@ struct FalseColorCorrectionPipeline::Impl {
         vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipelines[which]);
         vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipelineLayout, 0, 1, &sets[setIndex], 0, nullptr);
         vkCmdPushConstants(cmd, pipelineLayout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(p), &p);
-        vkCmdDispatch(cmd, (cfg.width + 15) / 16, (cfg.height + 15) / 16, 1);
+        // The fused step covers 32x16 pixels per workgroup, the two-pass shaders 16x16.
+        vkCmdDispatch(cmd, which == 2 ? (cfg.width + 31) / 32 : (cfg.width + 15) / 16, (cfg.height + 15) / 16, 1);
     }
     void oneStep(VkCommandBuffer cmd, const LinearRgbImage& src, const LinearRgbImage& dst, uint32_t setIndex) {
         // Median and reconstruct in one dispatch (fcc_fused.comp): no RG32F

@@ -49,6 +49,8 @@ class SharedHighlightRuntime final {
         return uploadMapped_ && command_ && fence_ && input_.image && output_.image;
     }
     [[nodiscard]] VkPhysicalDevice physicalDevice() const noexcept { return physicalDevice_; }
+    // 16-bit storage buffers + shaderFloat16 are enabled on the device (from the configure() context).
+    [[nodiscard]] bool float16Compute() const noexcept { return float16Compute_; }
     [[nodiscard]] VkDevice device() const noexcept { return device_; }
     [[nodiscard]] uint32_t queueFamily() const noexcept { return queueFamily_; }
     [[nodiscard]] VkImage inputImage() const noexcept { return input_.image; }
@@ -110,6 +112,7 @@ class SharedHighlightRuntime final {
     std::string label_;
     Diagnostic diagnostic_;
     VkPhysicalDevice physicalDevice_ = VK_NULL_HANDLE;
+    bool float16Compute_ = false;
     VkDevice device_ = VK_NULL_HANDLE;
     VkQueue queue_ = VK_NULL_HANDLE;
     uint32_t queueFamily_ = 0;

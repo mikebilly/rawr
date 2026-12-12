@@ -272,11 +272,57 @@ Bytes hvcc(const Bytes& annexB) {
     return out;
 }
 
+// Rawr 17U fork: Dolby Vision level (1..13) from the luma sample rate, per the Dolby Vision profiles and levels
+// specification's maxima (level 6 = 3840x2160 at 24, 7 = at 30, 8 = at 48, 9 = at 60 ...).
+uint8_t dolbyVisionLevel(int width, int height, int fps) {
+    static constexpr uint64_t kMaxRate[] = {22'118'400ull,   27'648'000ull,   49'766'400ull,    62'208'000ull,
+                                            124'416'000ull,  199'065'600ull,  248'832'000ull,   398'131'200ull,
+                                            497'664'000ull,  995'328'000ull,  995'328'000ull,   1'990'656'000ull,
+                                            3'981'312'000ull};
+    const uint64_t rate = uint64_t(std::max(width, 0)) * uint64_t(std::max(height, 0)) * uint64_t(std::max(fps, 1));
+    for (uint8_t level = 1; level <= 13; ++level)
+        if (rate <= kMaxRate[level - 1]) return level;
+    return 13;
+}
+
+// Rawr 17U fork: DOVIDecoderConfigurationRecord for profile 8.4 ('dvvC', profiles 8 to 10): version 1.0, profile 8,
+// RPU and base layer present, no enhancement layer, base-layer compatibility 4 (HLG).
+Bytes dvvc(int width, int height, int fps) {
+    Bytes body;
+    put8(body, 1);  // dv_version_major
+    put8(body, 0);  // dv_version_minor
+    const uint16_t bits = uint16_t((8u << 9) | (uint16_t(dolbyVisionLevel(width, height, fps)) << 3) | (1u << 2) |
+                                   (0u << 1) | 1u);  // profile 7b, level 6b, rpu, el, bl
+    put16(body, bits);
+    put8(body, uint8_t(4u << 4));  // dv_bl_signal_compatibility_id 4 (HLG), then reserved
+    for (int i = 0; i < 19; ++i) put8(body, 0);  // reserved: 24 bytes in all
+    return box("dvvC", body);
+}
+
+// Rawr 17U fork: HDR10 static metadata boxes, the values of HevcEncoderSetup's hdr-static-info: mastering display
+// primaries in G, B, R order then white (0.00002), luminance max/min (0.0001 cd/m2); content light level (cd/m2).
+Bytes mdcv() {
+    Bytes body;
+    for (uint16_t v : {uint16_t(8500), uint16_t(39850), uint16_t(6550), uint16_t(2300), uint16_t(35400),
+                       uint16_t(14600), uint16_t(15635), uint16_t(16450)})
+        put16(body, v);
+    put32(body, 10'000'000);  // 1000 cd/m2
+    put32(body, 50);          // 0.005 cd/m2
+    return box("mdcv", body);
+}
+Bytes clli() {
+    Bytes body;
+    put16(body, 1000);  // max content light level
+    put16(body, 400);   // max frame-average light level
+    return box("clli", body);
+}
+
 // MediaFormat color keys to ISO/IEC 23091-2 code points.
 Bytes colr(int standard, int transfer, int range) {
     uint16_t primaries = 2, matrix = 2, curve = 2;
     switch (standard) {
         case -1: matrix = 1; break;                 // unspecified primaries, BT.709 matrix (LOG)
+        case -2: primaries = 9; matrix = 1; break;  // BT.2020 primaries, BT.709 matrix (HLG, Rawr 17U fork)
         case 1: primaries = 1; matrix = 1; break;  // BT.709
         case 2: primaries = 5; matrix = 5; break;  // BT.601 625
         case 4: primaries = 6; matrix = 6; break;  // BT.601 525
@@ -874,9 +920,14 @@ std::vector<uint8_t> MovMuxer::videoTrak(uint32_t movieTimescale) const {
         append(entry, fullBox("apvC", 0, 0, videoConfig_.annexBConfig));
     } else {
         append(entry, box("hvcC", hvcc(videoConfig_.annexBConfig)));
+        if (videoConfig_.dolbyVision) append(entry, dvvc(videoConfig_.width, videoConfig_.height, videoConfig_.fps));
     }
     if (videoConfig_.colorStandard != 0 || videoConfig_.colorTransfer > 0)
         append(entry, colr(videoConfig_.colorStandard, videoConfig_.colorTransfer, videoConfig_.colorRange));
+    if (videoConfig_.hdr10Static) {
+        append(entry, mdcv());
+        append(entry, clli());
+    }
     Bytes stsd;
     put32(stsd, 1);
     append(stsd, box(videoConfig_.apv ? "apv1" : "hvc1", entry));

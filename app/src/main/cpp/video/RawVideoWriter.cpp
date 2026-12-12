@@ -30,6 +30,13 @@ constexpr const char* kTag = "RawrRawVideo";
 // debug.rawr.rawvideo.buffermb (256-4096).
 constexpr int kQueueBudgetMbDefault = 2048;
 constexpr size_t kMaxQueueSlots = 240;
+// Rawr 17U fork (Dec 7): the GPU queue's first slots; the rest come while recording (growLoop). All 123 slots of 2 GB
+// at the press held the start up by 3.2 s and made Android close background apps (rawstart1).
+constexpr int kStartSlots = 24;
+// One slot at a time, at low priority and paced: all of them in one go (2 GB the kernel has to clear, sometimes by
+// pushing other apps out first) slowed the compression enough to back 70 frames up at 60 fps (rawstart3).
+constexpr int kGrowNice = 10;
+constexpr int kGrowPaceMs = 40;
 constexpr int kMaxWorkers = 8;
 
 // Test tunables (adb shell setprop debug.rawr.rawvideo.workers N / debug.rawr.rawvideo.nice N), read at start.
@@ -148,10 +155,12 @@ bool RawVideoWriter::start(int fd, const std::string& headerJson, size_t maxFram
         const uint32_t rows = uint32_t(imageRows) & ~1u;
         const size_t frameBytes = size_t(imageWidth) * rows * 2;
         const int inputs = int(std::clamp<size_t>(kQueueBudgetBytes / frameBytes, 4, kMaxQueueSlots));
+        growTarget_ = inputs;
         std::unique_lock gpuLock(gpuMutex_);
         if (const auto device = vulkan::SharedComputeDevice::instance().get()) {
             gpu_ = std::make_unique<RawVideoGpu>();
-            gpuOk = gpu_->init(*device, uint32_t(imageWidth), rows, tileRowsFor(rows), int(kInflight) + 1, inputs, gpuWhy);
+            gpuOk = gpu_->init(*device, uint32_t(imageWidth), rows, tileRowsFor(rows), int(kInflight) + 1,
+                               std::min(inputs, kStartSlots), gpuWhy, inputs);
             if (!gpuOk) gpu_.reset();
         } else {
             gpuWhy = "no viewfinder device";
@@ -202,6 +211,8 @@ bool RawVideoWriter::start(int fd, const std::string& headerJson, size_t maxFram
             for (size_t i = 0; i < kMaxTiles; ++i) tables_.push_back(std::make_unique<TileTable>());
         for (auto& t : tables_) t->valid = false;
         received_ = written_ = dropped_ = audioBytes_ = rawBytes_ = fileBytes_ = metas_ = 0;
+        shadingMaps_ = 0;
+        lastShading_.clear();
         encodeMsTotal_ = encodeMsMax_ = encodeMsLast_ = 0;
         maxQueued_ = 0;
         firstTs_ = lastTs_ = 0;
@@ -279,9 +290,11 @@ bool RawVideoWriter::start(int fd, const std::string& headerJson, size_t maxFram
         if (gpuSlots_ && failure_.empty()) failure_ = "the viewfinder's GPU device went away while recording";
     });
     __android_log_print(ANDROID_LOG_INFO, kTag,
-                        "RAW_VIDEO_START slots=%zu slotMB=%.1f fps=%d workers=%d nice=%d perfHint=%d vfEvery=%u rows=%d",
-                        slots_.size(), double(maxFrameBytes) / 1e6, fps_.load(), workerCount_, workerNice_,
-                        hintCreated_ ? 1 : 0, vfEvery_.load(), imageRowsHint_);
+                        "RAW_VIDEO_START slots=%zu (growing to %d) slotMB=%.1f fps=%d workers=%d nice=%d perfHint=%d "
+                        "vfEvery=%u rows=%d",
+                        slots_.size(), gpuSlots_ ? growTarget_ : int(slots_.size()), double(maxFrameBytes) / 1e6,
+                        fps_.load(), workerCount_, workerNice_, hintCreated_ ? 1 : 0, vfEvery_.load(), imageRowsHint_);
+    if (gpuSlots_ && int(slots_.size()) < growTarget_) grow_ = std::thread([this] { growLoop(); });
     return true;
 }
 
@@ -411,12 +424,16 @@ void RawVideoWriter::offerFrame(AImage* image, AHardwareBuffer* ahb, int acquire
     full_.push_back(slot);
     maxQueued_ = std::max<uint32_t>(maxQueued_, uint32_t(full_.size() + inflight_.size()));
     if (!slots_.empty())
-        pressureSinceRead_ = std::max(pressureSinceRead_, float(full_.size() + inflight_.size()) / float(slots_.size()));
+        pressureSinceRead_ = std::max(pressureSinceRead_, float(full_.size() + inflight_.size()) /
+                                      // against the queue it grows to (its first slots alone read near 100%)
+                                      float(gpuSlots_ ? std::max<size_t>(slots_.size(), size_t(growTarget_))
+                                                      : slots_.size()));
     cv_.notify_all();
 }
 
 void RawVideoWriter::offerMeta(int64_t timestampNs, const std::array<float, 4>& blackRggb, float white,
-                               const std::array<float, 3>& neutral, int32_t iso, int64_t exposureNs) {
+                               const std::array<float, 3>& neutral, int32_t iso, int64_t exposureNs,
+                               const std::vector<float>* shading, uint32_t shadingCols, uint32_t shadingRows) {
     if (!active()) return;
     Record r{{'M', 'E', 'T', 'A'}, timestampNs, {}};
     for (float b : blackRggb) putRaw(r.payload, b);
@@ -424,7 +441,17 @@ void RawVideoWriter::offerMeta(int64_t timestampNs, const std::array<float, 4>& 
     for (float n : neutral) putRaw(r.payload, n);
     putRaw(r.payload, iso);
     putRaw(r.payload, exposureNs);
+    const bool mapValid = shading && shadingCols >= 2 && shadingRows >= 2 &&
+                          shading->size() == size_t(shadingCols) * shadingRows * 4u;
     std::lock_guard lock(mutex_);
+    // Rawr 17U fork: the lens shading map rides on the META when it changed (see the file layout above).
+    if (mapValid && *shading != lastShading_) {
+        putRaw(r.payload, shadingCols);
+        putRaw(r.payload, shadingRows);
+        for (float g : *shading) putRaw(r.payload, g);
+        lastShading_ = *shading;
+        ++shadingMaps_;
+    }
     ++metas_;
     records_.push_back(std::move(r));
     cv_.notify_all();
@@ -505,6 +532,48 @@ void RawVideoWriter::encodeTile(Frame& frame, uint32_t tile) {
         tt.narrow = narrow;
         tt.valid = true;
     }
+}
+
+void RawVideoWriter::growLoop() {
+    const int64_t started = nowMs();
+    int added = 0;
+    std::string why;
+#ifdef __ANDROID__
+    setpriority(PRIO_PROCESS, 0, kGrowNice);
+#endif
+    while (active_.load(std::memory_order_acquire)) {
+        uint8_t* mem = nullptr;
+        int index = -1;
+        {
+            // Shared, as the workers: a new buffer is not read before it is counted; release (alone) waits for this.
+            std::shared_lock gpuLock(gpuMutex_);
+            if (!gpu_ || !gpuReady_.load(std::memory_order_acquire) || slotsInvalid_.load()) break;
+            if (gpu_->inputCount() >= growTarget_) break;
+            if (!gpu_->addInput(why)) break;
+            index = gpu_->inputCount() - 1;
+            mem = gpu_->input(index);
+        }
+        {
+            std::lock_guard lock(mutex_);
+            if (!gpuSlots_ || slotsInvalid_.load()) break;
+            auto slot = std::make_unique<Slot>();
+            slot->mem = mem;
+            slot->gpuInput = index;
+            free_.push_back(slot.get());
+            slots_.push_back(std::move(slot));
+        }
+        cv_.notify_all();
+        ++added;
+        std::this_thread::sleep_for(std::chrono::milliseconds(kGrowPaceMs));
+    }
+    size_t total;
+    {
+        std::lock_guard lock(mutex_);
+        total = slots_.size();
+    }
+    __android_log_print(ANDROID_LOG_INFO, kTag, "RAW_VIDEO_QUEUE_GROWN added=%d slots=%zu of %d in %lld ms%s%s", added,
+                        total, growTarget_, (long long)(nowMs() - started), why.empty() ? "" : " stopped: ",
+                        why.c_str());
 }
 
 void RawVideoWriter::startGpu(uint32_t width, uint32_t rows, uint32_t tileRows) {
@@ -847,8 +916,10 @@ std::string RawVideoWriter::stats() const {
     std::ostringstream s;
     s << "{\"codec\":\"RAW\",\"format\":\"" << format_ << "\",\"received\":" << received_ << ",\"written\":" << written_
       << ",\"dropped\":" << dropped_ << ",\"skippedAtStart\":" << skippedAtStart_ << ",\"queued\":" << full_.size()
-      << ",\"inflight\":" << inflight_.size() << ",\"maxQueued\":" << maxQueued_ << ",\"metas\":" << metas_
+      << ",\"inflight\":" << inflight_.size() << ",\"maxQueued\":" << maxQueued_ << ",\"metas\":" << metas_ << ",\"shadingMaps\":" << shadingMaps_
       << ",\"cameraGaps\":" << cameraGaps_ << ",\"cameraMissed\":" << cameraMissed_
+      // Rawr 17U fork: the first and last kept frame's sensor time (CLOCK_BOOTTIME): the Gyroflow log's t = 0.
+      << ",\"firstFrameNs\":" << firstTs_ << ",\"lastFrameNs\":" << lastTs_
       << ",\"copyMsAvg\":" << (copies_ ? copyMsTotal_ / double(copies_) : 0.0) << ",\"copyMsPeak\":" << copyMsMax_
       << ",\"workers\":" << workerCount_ << ",\"nice\":" << workerNice_ << ",\"perfHint\":" << (hintCreated_ ? 1 : 0)
       << ",\"viewfinderEvery\":" << vfEvery_.load()
@@ -880,6 +951,7 @@ std::string RawVideoWriter::stop() {
         cv_.notify_all();
     }
     writer_.join();
+    if (grow_.joinable()) grow_.join();
     workersStop_.store(true);
     {
         std::lock_guard lock(mutex_);

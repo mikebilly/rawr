@@ -10,6 +10,14 @@ internal object LoficMerge {
     /** Black-subtracted Long value where Long clips (16383 - 1024 = 15359). */
     const val LONG_CLIP = 15359.0
 
+    /**
+     * Rawr 17U fork: the float DNG's pedestal, in Long DN: values under black (to -64 DN, past the read noise at every
+     * ISO) stay in the file. Normalized for LoficDngWriter: [pedestal].
+     */
+    const val PEDESTAL_DN = 64.0
+
+    fun pedestal(k: Double): Double = PEDESTAL_DN / (k * SHORT_RANGE)
+
     /** Black-subtracted Short value where Short clips (1023 - 64 = 959). */
     const val SHORT_RANGE = 959.0
 
@@ -46,8 +54,14 @@ internal object LoficMerge {
         return false
     }
 
-    /** One RAW14 row (7 bytes per 4 pixels) to black-subtracted values, clipped at the Long clip. */
-    fun unpackLong(src: ByteArray, row: Int, out: IntArray) {
+    /**
+     * One RAW14 row (7 bytes per 4 pixels) to black-subtracted values, clipped at the Long clip. Rawr 17U fork: the
+     * black is per channel ([black], LoficBlack) and values under it stay negative, so the noise around black
+     * averages out instead of lifting the shadows.
+     */
+    fun unpackLong(src: ByteArray, row: Int, out: IntArray, black: IntArray = LoficBlack.long()) {
+        val b0 = black[(row and 1) shl 1]
+        val b1 = black[((row and 1) shl 1) or 1]
         var o = row * LoficSetup.LONG_ROW_BYTES
         var x = 0
         while (x < LoficSetup.RAW_WIDTH) {
@@ -55,22 +69,24 @@ internal object LoficMerge {
                 ((src[o + 6].toInt() and 0xff) shl 16)
             for (i in 0 until 4) {
                 val v = ((src[o + i].toInt() and 0xff) shl 6) or ((lsb shr (6 * i)) and 63)
-                out[x + i] = (v - LoficSetup.LONG_BLACK).coerceIn(0, LONG_CLIP.toInt())
+                out[x + i] = (v - (if (i and 1 == 0) b0 else b1)).coerceIn(-1024, LONG_CLIP.toInt())
             }
             o += 7
             x += 4
         }
     }
 
-    /** One RAW10 row (5 bytes per 4 pixels) to black-subtracted values. */
-    fun unpackShort(src: ByteArray, row: Int, out: IntArray) {
+    /** One RAW10 row (5 bytes per 4 pixels) to black-subtracted values (per channel, negatives kept: see unpackLong). */
+    fun unpackShort(src: ByteArray, row: Int, out: IntArray, black: IntArray = LoficBlack.short()) {
+        val b0 = black[(row and 1) shl 1]
+        val b1 = black[((row and 1) shl 1) or 1]
         var o = row * LoficSetup.SHORT_ROW_BYTES
         var x = 0
         while (x < LoficSetup.RAW_WIDTH) {
             val lsb = src[o + 4].toInt() and 0xff
             for (i in 0 until 4) {
                 val v = ((src[o + i].toInt() and 0xff) shl 2) or ((lsb shr (2 * i)) and 3)
-                out[x + i] = (v - LoficSetup.SHORT_BLACK).coerceAtLeast(0)
+                out[x + i] = (v - (if (i and 1 == 0) b0 else b1)).coerceAtLeast(-64)
             }
             o += 5
             x += 4
@@ -91,9 +107,11 @@ internal object LoficMerge {
         var sumS = 0.0
         var n = 0L
         var row = 0
+        val lb = LoficBlack.long()
+        val sb = LoficBlack.short()
         while (row < rows) {
-            unpackLong(long, row, l)
-            unpackShort(short, row, s)
+            unpackLong(long, row, l, lb)
+            unpackShort(short, row, s, sb)
             for (x in 0 until LoficSetup.RAW_WIDTH) {
                 val lv = l[x]
                 if (lv in 2001..14499) {
@@ -108,29 +126,65 @@ internal object LoficMerge {
         else Ratio(LoficSetup.modelK(iso), false, n)
     }
 
+    /** The merge band, in black-subtracted Long values: Long alone below [lo], k x Short above [hi]. */
+    class Ramp(val lo: Double, val hi: Double)
+
+    // Fallback defaults (ISO 50) when no ISO is passed; noise-adaptive ramp(iso) matches imaging/LoficMergeCore.h.
+    const val RAMP_LO = 13000.0
+    const val RAMP_HI = 14800.0
+
+    private fun debugProp(key: String): String? = try {
+        com.rawr.camera.integration.SystemPropertiesUtil.get(key)?.takeIf { it.isNotBlank() }
+    } catch (e: Throwable) {
+        null
+    }
+
     /**
-     * One merged row on the Long scale, normalised so 1.0 = k x 959 (the Short clip): the Long value below the merge
-     * band, k x Short above it, a linear ramp between 11000 and 14000 (black-subtracted Long values).
+     * Noise-adaptive merge band in black-subtracted Long DN, matching native `lofic_merge::adaptiveRamp(gain)`:
+     * `hi = clamp(LONG_CLIP - 2.2 * sigmaL1(15000, gain), 14550, 15200)` (so low ISO uses Long almost up to 15359
+     * while high ISO avoids single-frame clipping bias), `lo = max(10000, hi - 2200)`.
+     * Overridable via adb properties `debug.rawr.lofic_ramp_lo` / `debug.rawr.lofic_ramp_hi`.
      */
-    fun mergeRow(l: IntArray, s: IntArray, k: Double, out: FloatArray) {
+    fun ramp(iso: Int = 50): Ramp {
+        val gain = minOf(maxOf(iso, 50) / 50.0, 15.94)
+        val readSd = 0.45 + 0.45 * gain
+        val sdClip = kotlin.math.sqrt(0.43 * gain * 15000.0 + readSd * readSd)
+        val defaultHi = (LONG_CLIP - 2.2 * sdClip).coerceIn(14550.0, 15200.0)
+        val defaultLo = maxOf(10000.0, defaultHi - 2200.0)
+        val lo = (debugProp("debug.rawr.lofic_ramp_lo")?.toDoubleOrNull() ?: defaultLo).coerceIn(1000.0, 15100.0)
+        val hi = (debugProp("debug.rawr.lofic_ramp_hi")?.toDoubleOrNull() ?: defaultHi).coerceIn(lo + 200.0, 15300.0)
+        return Ramp(lo, hi)
+    }
+
+    /** Cross-channel Long-guided merge on by default; `debug.rawr.lofic_guided 0` disables it for A/B testing. */
+    fun guidedEnabled(): Boolean = debugProp("debug.rawr.lofic_guided") != "0"
+
+    /**
+     * Fallback single-row merge on the Long scale, normalised so 1.0 = k x 959 (the Short clip): used only when the
+     * native guided merge (`LoficNative.stackPrepare`) is unavailable. Uses cubic smoothstep between [lo] and [hi].
+     */
+    fun mergeRow(l: IntArray, s: IntArray, k: Double, out: FloatArray, lo: Double = RAMP_LO, hi: Double = RAMP_HI) {
         val scale = 1.0 / (k * SHORT_RANGE)
+        val span = maxOf(1.0, hi - lo)
         for (x in 0 until LoficSetup.RAW_WIDTH) {
             val lv = l[x].toDouble()
-            val w = ((lv - 11000.0) / 3000.0).coerceIn(0.0, 1.0)
+            val t = ((lv - lo) / span).coerceIn(0.0, 1.0)
+            val w = t * t * (3.0 - 2.0 * t)
             out[x] = (((1.0 - w) * lv + w * k * s[x]) * scale).toFloat()
         }
     }
 
     /**
-     * DNG NoiseProfile (S, O) of the merged frame, normalized (1.0 = k x 959 Long DN),
-     * for its Long part: variance = (0.007 x ISO + 0.1) x L + 4 x (ISO / 100)^2 in Long DN,
-     * measured on flat areas of the 27 Nov test DNGs (ISO 51-631). The k x Short part is
-     * noisier than this (a model for it is still to come).
+     * DNG NoiseProfile (S, O) of the merged frame, normalized (1.0 = k x 959 Long DN), for its Long part, in Long DN
+     * with gain = ISO / 50: variance = 0.43 x gain x L + (0.45 + 0.45 x gain)^2. Measured 29 Nov 2026 on dark frames
+     * (read noise 0.88 / 1.40 / 2.34 / 4.20 / 7.56 DN at ISO 50 / 100 / 200 / 400 / 797) and flat frames (shot noise
+     * 0.43 at ISO 50, 3.46 at ISO 400). The k x Short part is noisier than this (the Renderer adds its own term).
      */
     fun noiseProfile(k: Double, iso: Int): DoubleArray {
         val scale = k * SHORT_RANGE
-        val shot = 0.007 * iso + 0.1
-        val read = 4.0 * (iso / 100.0) * (iso / 100.0)
-        return doubleArrayOf(shot / scale, read / (scale * scale))
+        val gain = minOf(iso / 50.0, 15.94)
+        val shot = 0.43 * gain
+        val readSd = 0.45 + 0.45 * gain
+        return doubleArrayOf(shot / scale, readSd * readSd / (scale * scale))
     }
 }

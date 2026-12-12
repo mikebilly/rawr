@@ -17,24 +17,24 @@ namespace rawrcam::imaging {
 //
 // Convert keeps the pixel's own value and only changes its colour: out = v * L_wanted / L_own, where L_c is the
 // smooth colour plane (Gaussian, sigma 2 cells = 8 px) of the block means. It is exact where chroma is smooth
-// (neutral wires, lines on a wall) and wrong at colour edges, so it is gated per cell:
+// (neutral wires, lines on a wall, flat areas) and wrong at colour edges, so it is gated per cell:
 //  * colour: the fine (sigma 1.25 cells) and coarse colour-ratio maps must agree (|rf / rs - 1| < delta);
-//  * orientation: lines on the pixel axes are exact in Detail and beaded by Convert, so the weight falls with
-//    |sin 2 theta| of the cell-luminance structure tensor (0.2 .. 0.5);
-//  * structure: only near luminance gradients clearly above the noise (flat areas keep Detail's smoother
-//    foreign sites: Convert there would add 40-60% high-frequency noise);
 //  * not near clipped samples, and a signal ramp (10 .. 40 DN) against noise.
-// Near structure where Convert is off, R and B sites are pulled to G_hat * L_c / L_G (fine ratio) wherever the
-// colour ratios are consistent (|rf / rs - 1| < delta_c): the green/cyan/yellow dots of aliased thin lines.
+// It runs on flat areas and on every line orientation too: on real quad frames that keeps Detail's detail and luma
+// grain (0.94-0.99x) with 17-32% less colour noise, and on synthetic lines it is as good or better at every angle
+// (an earlier orientation and structure gate on the weight cost 7-10% fine detail; tmp/detq).
+// Where Convert is off (colour edges) and near luminance structure clearly above the noise, R and B sites are
+// pulled to G_hat * L_c / L_G (fine ratio) wherever the colour ratios are consistent (|rf / rs - 1| < delta_c):
+// the green/cyan/yellow dots of aliased thin lines.
 //
 // A cell is 4 x 4 pixels (2 x 2 blocks: one R, two G, one B), so every smoothing runs on a grid 16x smaller
 // than the pixels. Windows start on a multiple of 4 rows (strips: 8) and have width, height multiple of 4.
-// Mirrors native/raw_ingress/shaders/raw_convert.comp; prototype and measurements in tmp/ocl (chain_cell.py).
+// Mirrors native/raw_ingress/shaders/raw_convert.comp (cell grids) and raw_remosaic.comp passes 8 and 9 (cell
+// statistics, pixel pass fused into Detail); prototype and measurements in tmp/ocl (chain_cell.py), tmp/detq.
 struct QuadConvert {
-    static constexpr float kSigmaCoarse = 2.0f, kSigmaFine = 1.25f, kSigmaTensor = 1.0f;
-    static constexpr int kRadCoarse = 6, kRadFine = 4, kRadTensor = 3;  // int(3 sigma + 0.5)
+    static constexpr float kSigmaCoarse = 2.0f, kSigmaFine = 1.25f;
+    static constexpr int kRadCoarse = 6, kRadFine = 4;  // int(3 sigma + 0.5)
     static constexpr float kDelta = 0.08f, kDeltaChroma = 0.15f;
-    static constexpr float kOrientLow = 0.2f, kOrientHigh = 0.5f, kCoherence = 0.4f;
     static constexpr float kStructureThreshold = 3.0f;
     static constexpr float kNoiseSlope = 0.2f, kNoiseFloor = 0.25f;  // pixel variance model for the cell mean
     static constexpr float kSnrLow = 10.0f, kSnrHigh = 40.0f;        // coarse green level ramp (DN above black)
@@ -166,7 +166,7 @@ inline void quadConvert(const uint16_t* quad, const uint16_t* detailIn, uint16_t
         detail::quadConvertBlur(*planes[c], Ls[c], tmp, cw, ch, Q::kSigmaCoarse, Q::kRadCoarse, threads);
         detail::quadConvertBlur(*planes[c], Lf[c], tmp, cw, ch, Q::kSigmaFine, Q::kRadFine, threads);
     }
-    // ---- colour-ratio disagreement, luminance structure
+    // ---- colour-ratio disagreement, luminance structure (gradient above the cell-mean noise)
     std::vector<float> dis(cells), Y(cells);
     for (size_t c = 0; c < cells; ++c) {
         const float eps = Q::kDarkRatioFloor;
@@ -186,27 +186,15 @@ inline void quadConvert(const uint16_t* quad, const uint16_t* detailIn, uint16_t
             gx[c] = i == 0 ? Y[c + 1] - Y[c] : i == cw - 1 ? Y[c] - Y[c - 1] : 0.5f * (Y[c + 1] - Y[c - 1]);
             gy[c] = j == 0 ? Y[c + cw] - Y[c] : j == ch - 1 ? Y[c] - Y[c - cw] : 0.5f * (Y[c + cw] - Y[c - cw]);
         }
-    // Structure tensor: the gradient products smoothed separably (sigma 1 cell), replicated borders.
-    std::vector<float> gxx(cells), gyy(cells), gxy(cells), sxx, syy, sxy;
-    for (size_t c = 0; c < cells; ++c) gxx[c] = gx[c] * gx[c], gyy[c] = gy[c] * gy[c], gxy[c] = gx[c] * gy[c];
-    detail::quadConvertBlur(gxx, sxx, tmp, cw, ch, Q::kSigmaTensor, Q::kRadTensor, threads);
-    detail::quadConvertBlur(gyy, syy, tmp, cw, ch, Q::kSigmaTensor, Q::kRadTensor, threads);
-    detail::quadConvertBlur(gxy, sxy, tmp, cw, ch, Q::kSigmaTensor, Q::kRadTensor, threads);
-    std::vector<float> orient(cells), structure(cells), clipMask(cells);
+    std::vector<float> structure(cells), clipMask(cells);
     for (size_t c = 0; c < cells; ++c) {
-        const float den = std::sqrt((sxx[c] - syy[c]) * (sxx[c] - syy[c]) + 4.0f * sxy[c] * sxy[c]);
-        const float coh = den / (sxx[c] + syy[c] + 1e-9f);
-        const float s2 = std::fabs(2.0f * sxy[c]) / std::max(den, 1e-9f);
-        float f = std::clamp((s2 - Q::kOrientLow) / (Q::kOrientHigh - Q::kOrientLow), 0.0f, 1.0f);
-        orient[c] = coh > Q::kCoherence ? f : 1.0f;
         const float gm = std::hypot(gx[c], gy[c]) * 2.0f;
         const float sg = std::sqrt(Q::kNoiseSlope * std::max(Y[c], 0.0f) + Q::kNoiseFloor) * 0.25f;
         structure[c] = gm / std::max(sg, 0.15f) > Q::kStructureThreshold ? 1.0f : 0.0f;
     }
     // Clipped: a sample code of 1020 or more (10-bit sensors; the cell maximum is black-subtracted).
     for (size_t c = 0; c < cells; ++c) clipMask[c] = MX[c] + black >= 1020.0f ? 1.0f : 0.0f;
-    std::vector<float> orient3, struct3, struct33, clip3;
-    detail::quadConvertFilter3(orient, orient3, cw, ch, false, true);
+    std::vector<float> struct3, struct33, clip3;
     detail::quadConvertFilter3(structure, struct3, cw, ch, true, false);
     detail::quadConvertFilter3(struct3, struct33, cw, ch, false, false);
     detail::quadConvertFilter3(clipMask, clip3, cw, ch, true, false);
@@ -214,13 +202,10 @@ inline void quadConvert(const uint16_t* quad, const uint16_t* detailIn, uint16_t
     std::vector<float> wMap(cells), sMap(cells), dcMap(cells);
     for (size_t c = 0; c < cells; ++c) {
         float w = std::clamp(1.0f - dis3[c] / Q::kDelta, 0.0f, 1.0f);
-        w = w * orient3[c];
-        const float sm = std::clamp(struct33[c], 0.0f, 1.0f);
-        w = w * sm;
         if (clip3[c] > 0.0f) w = 0.0f;
         w *= std::clamp((Ls[1][c] - Q::kSnrLow) / (Q::kSnrHigh - Q::kSnrLow), 0.0f, 1.0f);
         wMap[c] = w;
-        sMap[c] = sm;
+        sMap[c] = std::clamp(struct33[c], 0.0f, 1.0f);
         dcMap[c] = std::clamp(1.0f - dis3[c] / Q::kDeltaChroma, 0.0f, 1.0f);
     }
     for (auto* v : {&wMap, &sMap, &dcMap}) detail::quadConvertQuantize(*v);

@@ -1,6 +1,7 @@
 #include "color/FilmExposure.h"
 #include "RendererEngine.h"
 #include "capture_sharpening/CaptureSharpening.h"
+#include "develop/demosaic/AmazeFastPolicy.h"
 #include <android/log.h>
 #include <sstream>
 #include <iomanip>
@@ -12,6 +13,9 @@
 #include <unistd.h>
 
 #include <algorithm>
+#include <exception>
+#include <mutex>
+#include <atomic>
 #include <amaze/Amaze.hpp>
 #include <chrono>
 #include <cmath>
@@ -415,6 +419,7 @@ void RendererEngine::prepare(DngSource& source, const std::string& path, const R
             if (!ok) dualFiltered.reset();  // aligned frame checked above; paranoia only
         }
         const int mainBase = dualFiltered ? 20 : 5, mainSpan = dualFiltered ? 25 : 40;
+        double readMs = 0.0;  // Rawr 17U fork: the RAW read and normalisation of the tiles (WORKING_RAW_READ)
         for (uint32_t y = 0; y < h; y += tile)
             for (uint32_t x = 0; x < w; x += tile) {
                 check();
@@ -453,8 +458,11 @@ void RendererEngine::prepare(DngSource& source, const std::string& path, const R
                     vkCmdPipelineBarrier(commands.command, VK_PIPELINE_STAGE_TRANSFER_BIT,
                                          VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 0, nullptr, 1, &bb, 0, nullptr);
                 } else {
+                    const auto readBegin = std::chrono::steady_clock::now();
                     auto raw = normalized(left, top, tw, th);
                     std::memcpy(upload.data, raw.data(), raw.size() * 4);
+                    readMs += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - readBegin)
+                                  .count();
                 }
                 barrier(commands.command, output.value.image, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL);
                 std::unique_ptr<vng4::Vng4Pipeline> vng;
@@ -469,6 +477,8 @@ void RendererEngine::prepare(DngSource& source, const std::string& path, const R
                     cfg.height = th;
                     cfg.pattern = static_cast<amaze::BayerPattern>(source.cfa);
                     cfg.inputMode = amaze::InputMode::NormalizedFloatBuffer;
+                    cfg.halfScratch = vulkan_.float16ComputeEnabled();
+                    rawrcam::develop::applyAmazeFastPolicy(cfg);
                     auto& pipeline = amazePipelines[{tw, th}];
                     if (!pipeline)
                         pipeline = std::make_unique<amaze::AmazePipeline>(
@@ -566,11 +576,16 @@ void RendererEngine::prepare(DngSource& source, const std::string& path, const R
                 if (rcdPipeline) rcdPipeline->forgetExternalImageView(output.value.view);
                 progress = mainBase + int(double(mainSpan) * (size_t(y) * w + x) / (size_t(w) * h));
             }
+        const auto writeBegin = std::chrono::steady_clock::now();
         if (msync(file.data, file.size, MS_SYNC) || fsync(file.fd))
             throw std::runtime_error("Cannot persist renderer cache");
         std::filesystem::rename(temporary, path);
         lastDemosaicMs_ =
             std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - demosaicBegin).count();
+        __android_log_print(ANDROID_LOG_INFO, "RawrRenderer", "WORKING_RAW_READ %ux%u demosaic=%s readMs=%.0f syncMs=%.0f totalMs=%.0f",
+                            w, h, options.demosaic.c_str(), readMs,
+                            std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - writeBegin).count(),
+                            lastDemosaicMs_);
     } catch (...) {
         std::filesystem::remove(temporary);
         throw;
@@ -776,8 +791,17 @@ std::vector<uint8_t> RendererEngine::render(DngSource& source, const std::string
         if (!options.distortion || source.info().raw.warp_count == 0)
             std::memcpy(dst, pixels, size_t(w) * h * 8);
         else {
-            for (uint32_t y = 0; y < h; ++y) {
-                check();
+            // Rawr 17U fork: the warp (DngCreator DNGs carry the lens distortion: the multi-lens camera's) ran on
+            // one core, ~10 s on 12 MP; rows are independent, so they are shared among the cores.
+            const auto warpBegin = std::chrono::steady_clock::now();
+            std::atomic<uint32_t> nextRow{0};
+            std::atomic<bool> failed{false};
+            std::exception_ptr failure;
+            std::mutex failureMutex;
+            auto warpRows = [&] {
+              try {
+                for (uint32_t y = nextRow++; y < h && !failed.load(std::memory_order_relaxed); y = nextRow++) {
+                if ((y & 63u) == 0u) check();
                 for (uint32_t x = 0; x < w; ++x) {
                     double px = crop[0] + (x + .5) * crop[2] / w, py = crop[1] + (y + .5) * crop[3] / h;
                     for (size_t i = 0; i < source.info().raw.warp_count; ++i) {
@@ -813,7 +837,22 @@ std::vector<uint8_t> RendererEngine::render(DngSource& source, const std::string
                         dst[(size_t(y) * w + x) * 4 + c] = _Float16(std::clamp(float(sum[c] / weights), lo[c], hi[c]));
                     dst[(size_t(y) * w + x) * 4 + 3] = 1;
                 }
-            }
+                }
+              } catch (...) {
+                std::lock_guard<std::mutex> lock(failureMutex);
+                if (!failure) failure = std::current_exception();
+                failed = true;
+              }
+            };
+            const unsigned cores = std::clamp(std::thread::hardware_concurrency(), 1u, 8u);
+            std::vector<std::thread> workers;
+            for (unsigned i = 1; i < cores; ++i) workers.emplace_back(warpRows);
+            warpRows();
+            for (auto& worker : workers) worker.join();
+            if (failure) std::rethrow_exception(failure);
+            __android_log_print(ANDROID_LOG_INFO, "RawrRenderer", "RENDER_WARP %ux%u threads=%u ms=%lld", w, h, cores,
+                                static_cast<long long>(std::chrono::duration_cast<std::chrono::milliseconds>(
+                                    std::chrono::steady_clock::now() - warpBegin).count()));
         }
         transientImage = std::make_unique<Image>(vulkan_, w, h);
         Commands commands(vulkan_);
@@ -846,6 +885,9 @@ std::vector<uint8_t> RendererEngine::render(DngSource& source, const std::string
     // Retain its reduction; only moving detail crops should be transient.
     if (!fullFrame) std::filesystem::remove(reducedPath);
     lastDemosaicMs_ += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - preBegin).count();
+    __android_log_print(ANDROID_LOG_INFO, "RawrRenderer", "RENDER_PRE %ux%u overview=%d ms=%.0f", w, h,
+                        options.overview ? 1 : 0,
+                        std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - preBegin).count());
     auto context = options.context;
     context.width = w;
     context.height = h;
@@ -873,8 +915,9 @@ std::vector<uint8_t> RendererEngine::render(DngSource& source, const std::string
                                                 float(black), float(white), na, nb)) {
             context.denoiseNoiseA = na;
             context.denoiseNoiseB = nb;
-            // Rawr 17U fork: LOFIC merge, second noise part (same normalized domain: black 0, white 1.0).
-            if (source.loficNoiseThreshold > 0.0 && black == 0.0) {
+            // Rawr 17U fork: LOFIC merge, second noise part (same normalized domain: black subtracted,
+            // white 1.0). The pedestal DNGs (02/12 on) have a black level: no longer required to be 0.
+            if (source.loficNoiseThreshold > 0.0) {
                 context.denoiseNoiseB2 = float(source.loficNoiseB2);
                 context.denoiseNoiseThreshold = float(source.loficNoiseThreshold);
             }
@@ -916,7 +959,7 @@ std::vector<uint8_t> RendererEngine::render(DngSource& source, const std::string
         << context.denoiseStrength << ',' << context.denoiseDetail << ',' << context.denoiseForceY << ','
         << context.denoiseMaxScale << ',' << context.denoiseNoiseA << ',' << context.denoiseNoiseB << ',' << context.denoiseEdgeK
         << ',' << context.denoiseWbColourAxes << ',' << context.denoiseNoiseThresholdUv << ','
-        << context.denoiseGarrote;
+        << context.denoiseGarrote << ',' << context.denoiseShadingAware;
     if (context.highlightReconstructionEnabled && context.highlightReconstructionMethod == 1u)
         linearKey << ',' << (context.filmEnabled ? color::filmExposureEv(context.filmLook, context.tonemapParams.aePostGain,
                                                                 context.tonemapParams.exposureEV)
@@ -927,6 +970,8 @@ std::vector<uint8_t> RendererEngine::render(DngSource& source, const std::string
                   << ',' << context.tonemapParams.localTone.sigma << ',' << context.tonemapParams.localTone.coarsestMip
                   << ',' << context.tonemapParams.localTone.boostLocalContrast << ',' << context.tonemapParams.localTone.shadowDetail
                   << ',' << context.tonemapParams.aePostGain << ',' << context.tonemapParams.exposureEV;
+    // A linear result rendered without the SDR tone tap cannot serve a profile that reads it.
+    linearKey << ",tap:" << develop::rendered::sdrToneTapUnused(context);
     context.reuseLinearResult = options.overview && linearResultKey_ == linearKey.str();
     linearResultKey_.clear();
     if (options.overview && !context.reuseLinearResult) {

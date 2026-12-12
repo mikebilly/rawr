@@ -27,6 +27,16 @@ enum class TransferFunction : uint32_t {
     VLog = 8,
     FLog2C = 9,
     Rec709 = 10,
+    // Rawr 17U fork: HLG (ITU-R BT.2100) for HDR video. Scene-linear with diffuse white at 1.0 lands on the
+    // reference-white code 0.75 (BT.2408); above 0.5 of the HLG range it rolls off smoothly instead of clipping.
+    Hlg = 11,
+    // Rawr 17U fork: PQ (SMPTE ST 2084) for HDR10 video. Scene-linear diffuse white 1.0 is 203 cd/m2 (BT.2408),
+    // linear up to 400 cd/m2, then a smooth roll-off towards a 1000 cd/m2 peak instead of clipping.
+    Pq = 12,
+    // Rawr 17U fork: HLG / PQ video rendered by OpenDRT (Jed Smith, GPL-3; tonemap shader color/opendrt.glsl). As a
+    // plain transfer they are the Hlg / Pq curves.
+    HlgOpenDrt = 13,
+    PqOpenDrt = 14,
 };
 
 struct ColorSpace {

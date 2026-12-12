@@ -143,6 +143,14 @@ void fillDngExif(TinyDngWriteParams& p, const rawrcam::imaging::RawSnapshot& fra
             ex.has_digital_zoom = 1;
         }
     }
+    if (captureContext.digitalZoom > 1.001f) {
+        // Rawr 17U fork: the app's digital zoom, on top of the camera's. Only a record: the DNG itself is not cropped.
+        const float camera = ex.has_digital_zoom && ex.digital_zoom_rational[1]
+                                 ? float(ex.digital_zoom_rational[0]) / float(ex.digital_zoom_rational[1])
+                                 : 1.0f;
+        quantizeURational(camera * captureContext.digitalZoom, ex.digital_zoom_rational[0], ex.digital_zoom_rational[1]);
+        ex.has_digital_zoom = 1;
+    }
     auto time = metadata::exifTime(captureContext.wallClockUnixMillis, captureContext.utcOffsetMinutes);
     if (!time.dateTime.empty()) {
         p.datetime = std::move(time.dateTime);

@@ -656,6 +656,11 @@ void PostDemosaicProcessor::record(VkCommandBuffer cmd, VkImage sourceImage, VkI
         dp.wbColourAxes = denoise.wbColourAxes;
         dp.noiseThresholdUv = std::isfinite(denoise.noiseThresholdUv) ? std::clamp(denoise.noiseThresholdUv, 0.0f, 8.0f) : 0.0f;
         dp.garrote = denoise.garrote;
+        if (denoise.shadingAwareNoise && shading.valid()) {
+            dp.shadingGains = shading.gains;
+            dp.shadingWidth = shading.width;
+            dp.shadingHeight = shading.height;
+        }
         denoise_->setTileBoundary(denoiseTileBoundary_);
         denoise_->record(cmd, sourceView, wbImage_.view, width_, height_, dp, timingPool);
         denoise_->setTileBoundary({});

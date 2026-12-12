@@ -10,7 +10,9 @@
 #include <array>
 #include <chrono>
 #include <cmath>
+#include <cstdio>
 #include <cstring>
+#include <limits>
 #include <future>
 #include <optional>
 #include <sstream>
@@ -29,6 +31,7 @@
 #include "geometry/LensDistortion.h"
 #include "capture/FullSizeFallbacks.h"
 #include "capture/BurstLimits.h"
+#include "capture/multiframe/FullSizeBaseFrame.h"
 #include "imaging/BinnedCorner.h"
 #include "imaging/CfaRemosaic.h"
 #include "imaging/CfaRemosaicFast.h"
@@ -37,6 +40,7 @@
 #include "imaging/RawFrameLease.h"
 #include "metadata/MetadataDiagnostics.h"
 #include "session/SessionEngine.h"
+#include "video/VideoPathState.h"
 #include "video/VideoResamplePolicy.h"
 #include "video/ContextKeptArea.h"
 #include "video_pipeline/VideoCrop.h"
@@ -49,6 +53,19 @@ bool stillGpuDirectEnabled() {
     char value[PROP_VALUE_MAX]{};
     __system_property_get("debug.rawr.still_gpu_direct", value);
     return std::strcmp(value, "0") != 0;
+}
+// `adb shell setprop debug.rawr.fullres_zero_copy 0` keeps quad 50 MP bursts on the CPU copy into the GPU remosaic.
+bool fullResZeroCopyEnabled() {
+    char value[PROP_VALUE_MAX]{};
+    __system_property_get("debug.rawr.fullres_zero_copy", value);
+    return std::strcmp(value, "0") != 0;
+}
+// `adb shell setprop debug.rawr.fullres_zero_copy_verify 1`: the first zero-copy frames of a burst also take the CPU
+// copy path; the diagnostics file gets how many samples differ (expected 0).
+bool fullResZeroCopyVerify() {
+    char value[PROP_VALUE_MAX]{};
+    __system_property_get("debug.rawr.fullres_zero_copy_verify", value);
+    return std::strcmp(value, "1") == 0;
 }
 int64_t steadyMillis() {
     return std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch())
@@ -82,10 +99,19 @@ SessionEngine::SessionEngine(std::string filesDir) : filesDir_(std::move(filesDi
         LOGI("CONFIGURE_PREVIEW_LOCKED generation=%llu", static_cast<unsigned long long>(generation));
         if (generation < cameraSetupGeneration_) return false;
         cameraSetupGeneration_ = generation;
+        capture_.multiframe().setFullSizeExpected(metadata.photoStream);
         const bool configured = realtime_.configureCamera(generation, metadata);
         lastCameraContext_ = std::make_shared<const rawrcam::metadata::CameraContextMetadata>(metadata);
         // Recordings frame inside the image area: padded raw edges stay out.
         videoSession_.setKeptArea(videoKeptAreaLocked(metadata));
+        // Rawr 17U fork, lens switch while recording: the recording keeps its encoder and rebuilds its RAW stage
+        // for this lens (and turns a front/back frame to the orientation it began with).
+        videoSession_.setSensorOrientation(metadata.geometry.sensorOrientationDegrees);
+        if (configured && videoSession_.ready()) {
+            (void)videoSession_.switchLens(metadata.geometry.rawBufferWidth, metadata.geometry.rawBufferHeight);
+            // The new lens's first frames follow in ~0.3-0.4 s; until then losses are still the switch's.
+            if (lensSwitchDropBase_) lensSwitchUntilMs_ = steadyMillis() + 800;
+        }
         // An Open Gate aspect crop follows the new lens's image area.
         if (configured && videoCropBaseWidth_ == 0 && videoAspectNum_ != 0) applyVideoCropLocked();
         profileReaderUsage_ = metadata.rawReaderUsage;
@@ -122,6 +148,11 @@ SessionEngine::SessionEngine(std::string filesDir) : filesDir_(std::move(filesDi
     callbacks.destroyRawWindow = [this](uint64_t generation) {
         std::lock_guard<std::mutex> lock(mu_);
         if (generation != cameraReaderGeneration_) return;
+        if (videoSession_.ready() && !lensSwitchDropBase_) {
+            // A camera restart while recording not announced by noteLensSwitch: its pause is set aside too.
+            lensSwitchDropBase_ = videoDropTotalLocked();
+            lensSwitchUntilMs_ = steadyMillis() + 3000;
+        }
         rawReaderUsage_.readerDestroyed(generation);
         destroyRawInput();
         cameraReaderGeneration_ = 0;
@@ -290,6 +321,9 @@ bool SessionEngine::setVideoSurface(JNIEnv* env, jobject surfaceObj, uint32_t wi
         look_.suppressForVideo(true);
         realtime_.coordinator().resetVideoCounters();
         videoIngressDrops_.store(0, std::memory_order_relaxed);
+        lensSwitchDrops_ = 0;
+        lensSwitches_ = 0;
+        lensSwitchDropBase_.reset();
         realtime_.timing().resetVideoTiming();
         const auto renderLut = look_.videoRenderLut();
         if (!videoSession_.start(env, surfaceObj, width, height, realtime_.rawWidth(), realtime_.rawHeight(), bitDepth,
@@ -420,6 +454,43 @@ rawrcam::geometry::SourceCropRect SessionEngine::previewVideoCropRectLocked() co
     return crop;
 }
 
+bool SessionEngine::videoLensFits(const std::string& lensId) {
+    VkExtent2D extent{};
+    {
+        std::lock_guard<std::mutex> lock(mu_);
+        if (!videoSession_.ready()) return true;
+        extent = videoSession_.extent();
+    }
+    // Outside mu_: the controller must never nest under it.
+    const auto size = cameraControls_.lensRawSize(lensId);
+    return !size || (size->first >= extent.width && size->second >= extent.height) ||
+           rawrcam::video::videoRawUnderfits(size->first, size->second, extent.width, extent.height);
+}
+
+void SessionEngine::noteLensSwitch(const std::string& lensId) {
+    std::lock_guard<std::mutex> lock(mu_);
+    if (!videoSession_.ready() || (lastCameraContext_ && lastCameraContext_->lensId == lensId)) return;
+    // From here the old lens's last frames in flight are dropped while its session closes.
+    settleLensSwitchDropsLocked();
+    if (!lensSwitchDropBase_) lensSwitchDropBase_ = videoDropTotalLocked();
+    lensSwitchUntilMs_ = steadyMillis() + 3000;
+    ++lensSwitches_;
+}
+
+uint64_t SessionEngine::videoDropTotalLocked() {
+    const auto& reasons = realtime_.coordinator().videoDropReasons();
+    // Every camera frame that never reached the encoder, whatever the stage.
+    return videoIngressDrops_.load(std::memory_order_relaxed) + reasons.noSlot + reasons.encoderBusy +
+           reasons.presentFail + reasons.pairer + reasons.stale + reasons.submitFail + reasons.geometry;
+}
+
+void SessionEngine::settleLensSwitchDropsLocked() {
+    if (!lensSwitchDropBase_ || steadyMillis() < lensSwitchUntilMs_) return;
+    const uint64_t total = videoDropTotalLocked();
+    if (total > *lensSwitchDropBase_) lensSwitchDrops_ += total - *lensSwitchDropBase_;
+    lensSwitchDropBase_.reset();
+}
+
 std::string SessionEngine::videoStats() {
     std::lock_guard<std::mutex> lock(mu_);
     const auto timing = realtime_.timing().snapshot();
@@ -427,15 +498,21 @@ std::string SessionEngine::videoStats() {
     const auto& reasons = realtime_.coordinator().videoDropReasons();
     const auto yuv = videoSession_.encoderYuvStats();
     const uint64_t ingressDrops = videoIngressDrops_.load(std::memory_order_relaxed);
-    // Every camera frame that never reached the encoder, whatever the stage.
-    const uint64_t dropped = ingressDrops + reasons.noSlot + reasons.encoderBusy + reasons.presentFail +
-                             reasons.pairer + reasons.stale + reasons.submitFail + reasons.geometry;
+    // Rawr 17U fork: frames lost in a lens switch's pause are reported apart (lensSwitchDrops), not as drops.
+    settleLensSwitchDropsLocked();
+    const uint64_t total = videoDropTotalLocked();
+    const uint64_t pending = lensSwitchDropBase_ && total > *lensSwitchDropBase_ ? total - *lensSwitchDropBase_ : 0;
+    const uint64_t dropped = total - std::min(total, lensSwitchDrops_ + pending);
     return std::string("{\"submitted\":") + std::to_string(realtime_.coordinator().videoSubmitted()) +
            ",\"dropped\":" + std::to_string(dropped) +
+           ",\"lensSwitches\":" + std::to_string(lensSwitches_) +
+           ",\"lensSwitchDrops\":" + std::to_string(lensSwitchDrops_ + pending) +
            ",\"ptsSource\":\"" + (videoSession_.stampsPresentTime() ? "sensor" : "queue") + "\"" +
            ",\"previewDropped\":" + std::to_string(timing.dropped) +
            ",\"previewSkippedDuringVideo\":" + std::to_string(realtime_.coordinator().previewSkippedDuringVideo()) +
            ",\"gpuMs\":" + std::to_string(timing.avgTotalGpuMs) +
+           // Rawr 17U fork: "fast" or why the frame took the full path (highlight, denoise, fcc_defringe, dcp, ...).
+           ",\"videoPath\":\"" + std::string(rawrcam::video::videoPathState().load(std::memory_order_relaxed)) + "\"" +
            ",\"videoProcessMs\":" + std::to_string(timing.avgVideoProcessMs) +
            ",\"videoDemosaicMs\":" + std::to_string(timing.avgVideoDemosaicMs) +
            ",\"videoPostMs\":" + std::to_string(timing.avgVideoPostMs) +
@@ -552,6 +629,7 @@ void SessionEngine::consumeIngress(imaging::FrameIngressQueue::Event event, imag
         // Paused presentation still receives metadata. Retire completed image
         // leases on those events rather than depending on an idle ingress poll.
         realtime_.coordinator().releaseCompletedSlots(false);
+        if (realtime_.coordinator().takeBridgeRequest()) realtime_.ensureMultiframeBridge(/*frameNeedsIt=*/true);
         if (raw)
             realtime_.coordinator().onRawFrame(std::move(std::get<imaging::RawFrameLease>(event.payload)));
         else if (const auto* metadata = std::get_if<metadata::FrameMetadataSnapshot>(&event.payload))
@@ -734,6 +812,13 @@ void SessionEngine::observeFullSizeBurstFrame(const rawrcam::metadata::FrameMeta
 uint32_t SessionEngine::prepareFullSizeBurst(uint32_t maxFrames) {
     auto* controller = cameraControls_.controller();
     if (!controller) return 0u;
+    // Rawr 17U fork: corner-photo lenses take their own burst (session/SessionCornerBurst.cpp).
+    bool keepsCorner = false;
+    {
+        std::lock_guard<std::mutex> lock(fullSize_.mutex);
+        keepsCorner = fullSize_.context && fullSize_.context->photoKeepsCorner;
+    }
+    if (keepsCorner) return prepareCornerBurst(maxFrames);
     uint32_t count = std::clamp<uint32_t>(maxFrames, 2u, capture::kMaxBurstFrames);
     rawrcam::metadata::CameraContextMetadataPtr context;
     uint64_t tag = 0;
@@ -782,6 +867,10 @@ uint32_t SessionEngine::prepareFullSizeBurst(uint32_t maxFrames) {
         if (released) captureFrameIngress_.resumeAfterRelease(context->cameraContextGeneration);
     }};
     const bool gpuDirect = reduced && stillGpuDirectEnabled();
+    // The capture reader's usage (GPU_DATA_BUFFER unless the profile names another) decides whether the AImage plane
+    // queries can lock; the buffers' own usage bits (0x20103) claim CPU read even when the reader has none.
+    const bool captureReaderCpuReadable =
+        context->photoBufferUsage && (*context->photoBufferUsage & AHARDWAREBUFFER_USAGE_CPU_READ_MASK) != 0;
     std::unique_ptr<capture::ReducedRaw> reducer;
     if (reduced) reducer = std::make_unique<capture::ReducedRaw>(vulkanContext_, *context, width, height);
     std::vector<uint8_t> reducedPixels;
@@ -800,6 +889,19 @@ uint32_t SessionEngine::prepareFullSizeBurst(uint32_t maxFrames) {
     // The plain path alternates two buffers: frame N is copied and remosaiced while frame N-1 is still being written
     // to the journal. The writes are declared after the buffers, so they are waited for before the buffers go.
     std::array<std::vector<uint8_t>, 2> packedBuffers;
+    // Bayer sharpness of each kept frame (multiframe::bayerSharpness) for the base choice, written by the journal
+    // write that reads the same buffer; NaN when not measured (reduced bursts, frames past the base window). Sized
+    // up front and declared before the writes, which may still fill it until they are waited for.
+    std::vector<float> sharpness(count, std::numeric_limits<float>::quiet_NaN());
+    // Per-frame costs (ms) for the diagnostics file, where vivo's log muting cannot hide them: journal backpressure,
+    // copy, remosaic on the burst thread; sharpness score and journal append on the write task.
+    struct FrameCost {
+        float journalWait = 0, copy = 0, remosaic = 0, score = 0, append = 0;
+    };
+    std::vector<FrameCost> costs(count);
+    const auto msSince = [](std::chrono::steady_clock::time_point t) {
+        return std::chrono::duration<float, std::milli>(std::chrono::steady_clock::now() - t).count();
+    };
     std::array<std::future<void>, 2> journalWrites;
     size_t writeSeq = 0;  // journal writes launched; slot = writeSeq & 1
     // A second buffer costs one more frame of RAM: only frames up to 128 MiB (a 50 MP RAW16 is 100 MB) overlap. A
@@ -809,6 +911,22 @@ uint32_t SessionEngine::prepareFullSizeBurst(uint32_t maxFrames) {
         if (journalWrites[slot].valid()) journalWrites[slot].get();
     };
     std::unique_ptr<capture::BlockRemosaicGpu> gpuRemosaic;  // created at the first block-CFA frame
+    // Journal writes may read gpuRemosaic's zero-copy results: they finish before it goes, on every exit.
+    Cleanup finishWrites{[&] {
+        for (auto& write : journalWrites)
+            if (write.valid()) write.wait();
+    }};
+    bool zeroCopy = fullResZeroCopyEnabled();  // off for the rest of the burst after a refusal
+    // Debug check of one zero-copy frame against the copy path, compared once the burst is in.
+    const bool verifyPending = zeroCopy && fullResZeroCopyVerify();
+    struct ZeroCopyVerify {
+        uint32_t frame = 0;
+        bool copied = false;
+        std::vector<uint8_t> raw, result;
+        decltype(rawrcam::metadata::FrameMetadataSnapshot{}.blackLevelPhysicalRggb) black{};
+        decltype(rawrcam::metadata::FrameMetadataSnapshot{}.effectiveWhiteLevel) white{};
+    };
+    std::optional<ZeroCopyVerify> verify;
     std::optional<imaging::QuadGainField> gainField;  // quad per-position response, fitted on the first frame
     bool gpuRemosaicTried = false;
     allocationTiming.finish();
@@ -832,12 +950,16 @@ uint32_t SessionEngine::prepareFullSizeBurst(uint32_t maxFrames) {
             return UINT32_MAX;  // acquisition failed; never submit a replacement capture
     }
     const auto exposure = controller->deferredCaptureExposure();
-    const auto budgetMs = count * (8000 + (exposure ? exposure->exposureTimeNs / 1'000'000 : 0));
+    const int64_t exposureMs = exposure ? exposure->exposureTimeNs / 1'000'000 : 0;
+    const auto budgetMs = count * (8000 + exposureMs);
     const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(budgetMs);
     const auto remainingMs = [&] {
         return std::max<int64_t>(0, std::chrono::duration_cast<std::chrono::milliseconds>(
                                         deadline - std::chrono::steady_clock::now()).count());
     };
+    // After a failed request, how long the burst waits for a next frame while the camera's sequence still runs.
+    const auto failureGrace = std::chrono::milliseconds(1500 + exposureMs);
+    std::string waitMsList;  // per-frame waits for the diagnostics file (stage timers are logcat only)
     for (uint32_t index = 0; index < count; ++index) {
         diagnostics::CaptureStageTimer frameTiming("fullres_frame", tag, index + 1);
         diagnostics::CaptureStageTimer waitTiming("fullres_wait_buffer_and_result", tag, index + 1);
@@ -852,9 +974,42 @@ uint32_t SessionEngine::prepareFullSizeBurst(uint32_t maxFrames) {
             }
             return n;
         };
-        const bool received = fullSize_.arrived.wait_until(lock, deadline, [&] {
-            return ready() >= 1 || fullSize_.failed || fullSize_.failures.count(tag) || fullSize_.context != context;
+        const auto waitBegin = std::chrono::steady_clock::now();
+        const auto outcome = [&] { return ready() >= 1 || fullSize_.failed || fullSize_.context != context; };
+        bool received = fullSize_.arrived.wait_until(lock, deadline, [&] {
+            return outcome() || fullSize_.failures.count(tag) != 0;
         });
+        // A failed request does not end the burst: the camera can fail some requests and still deliver the ones
+        // after them, their results well over a second behind the images. While its sequence runs, wait until the
+        // grace passes with no new image or result; salvage only after that.
+        if (received && !outcome()) {
+            const auto progress = [&] {
+                return fullSize_.burstResults.size() + fullSizeFrames_.load(std::memory_order_relaxed);
+            };
+            auto seen = progress();
+            auto graceEnd = std::min(deadline, std::chrono::steady_clock::now() + failureGrace);
+            while (!outcome() && std::chrono::steady_clock::now() < graceEnd) {
+                lock.unlock();  // the controller takes its own lock; never nest it under fullSize_
+                const bool running = controller->fullSizeSequenceRunning();
+                lock.lock();
+                if (!running) break;
+                if (const auto now = progress(); now != seen) {
+                    seen = now;
+                    graceEnd = std::min(deadline, std::chrono::steady_clock::now() + failureGrace);
+                }
+                fullSize_.arrived.wait_until(
+                    lock, std::min(graceEnd, std::chrono::steady_clock::now() + std::chrono::milliseconds(100)),
+                    outcome);
+            }
+        }
+        {
+            char item[24];
+            std::snprintf(item, sizeof item, "%s%lld", index ? "," : "",
+                          static_cast<long long>(std::chrono::duration_cast<std::chrono::milliseconds>(
+                                                     std::chrono::steady_clock::now() - waitBegin)
+                                                     .count()));
+            waitMsList += item;
+        }
         // A flushed, failed or timed-out burst keeps every frame the camera already delivered: frames in hand are
         // still processed, and a burst that ends early with two or more saved frames merges those.
         const bool contextLost = fullSize_.context != context;
@@ -865,7 +1020,7 @@ uint32_t SessionEngine::prepareFullSizeBurst(uint32_t maxFrames) {
             if (!contextLost && frames.size() >= 2u) {
                 appendDiagnostic("FULL_SIZE_BURST_SALVAGED tag=" + std::to_string(tag) +
                                  " requested=" + std::to_string(requestedCount) + " kept=" + std::to_string(frames.size()) +
-                                 " binnedCorners=" + std::to_string(binnedCorners));
+                                 " binnedCorners=" + std::to_string(binnedCorners) + " waitMs=" + waitMsList);
                 for (; count > index; --count) journal->dropExpected();
                 salvaged = true;
                 break;
@@ -908,15 +1063,59 @@ uint32_t SessionEngine::prepareFullSizeBurst(uint32_t maxFrames) {
         }
         nextSubmitTiming.finish();
         auto& lease = frames.back().lease;
-        // Zero copy: a reduced RAW10 frame is imported and reduced in place by the GPU; only the 128 binned-corner
+        // Scores (base candidates only) and journals one finished Bayer frame. With overlapping writes this runs beside
+        // the next frame: `pixels` (slot writeSeq & 1) stays untouched until waitWrite of that slot.
+        const auto journalFrame = [&](const uint8_t* pixels) {
+            // Only frames that can be the base are scored (FullSizeBaseFrame.h): those within the window of the first.
+            const auto& black = frames.back().metadata.blackLevelPhysicalRggb;
+            const float blackMean = 0.25f * (black[0] + black[1] + black[2] + black[3]);
+            const size_t kept = frames.size() - 1;  // this frame's index among the kept frames (later drops are newer)
+            const bool scored = kept < sharpness.size() &&
+                                static_cast<int64_t>(frames.back().metadata.timestampNs) -
+                                        static_cast<int64_t>(frames.front().metadata.timestampNs) <=
+                                    capture::multiframe::kFullSizeBaseWindowNs;
+            const auto score = [&sharpness, pixels, width, height, blackMean, tag, kept] {
+                diagnostics::CaptureStageTimer sharpnessTiming("fullres_sharpness", tag, static_cast<uint32_t>(kept + 1));
+                sharpness[kept] = capture::multiframe::bayerSharpness(reinterpret_cast<const uint16_t*>(pixels),
+                                                                      width, height, blackMean);
+            };
+            // The journal takes frames in order: the previous write finishes first, then this one runs beside the next
+            // frame's copy and remosaic. The score reads the same buffer on the same thread, off the burst's path.
+            if (overlapWrites) {
+                const auto orderBegin = std::chrono::steady_clock::now();
+                waitWrite((writeSeq + 1u) & 1u);
+                costs[index].journalWait += msSince(orderBegin);
+                journalWrites[writeSeq & 1u] = std::async(
+                    std::launch::async, [&journal, pixels, bytes, &costs, &msSince, tag, frame = index + 1, scored, score] {
+                        auto& cost = costs[frame - 1];
+                        auto begin = std::chrono::steady_clock::now();
+                        if (scored) score();
+                        cost.score = msSince(begin);
+                        begin = std::chrono::steady_clock::now();
+                        diagnostics::CaptureStageTimer journalTiming("fullres_journal_append", tag, frame);
+                        journal->append(pixels, bytes);
+                        cost.append = msSince(begin);
+                    });
+                ++writeSeq;
+            } else {
+                if (scored) score();
+                diagnostics::CaptureStageTimer journalTiming("fullres_journal_append", tag, index + 1);
+                journal->append(pixels, bytes);
+            }
+        };
+        // Zero copy: a reduced RAW10 or RAW16 frame is imported and reduced in place by the GPU; only the 128 binned-corner
         // samples are read on the CPU. Any refusal (fence, layout, import) falls back to the CPU decode below.
-        if (gpuDirect && lease.fence() < 0 &&
-            imaging::rawPixelFormatOf(lease.image()) == imaging::RawPixelFormat::Raw10) {
+        // A RAW16 frame (F35/F85's 200 MP stream) takes the same route into the Bayer bin.
+        const auto cameraFormat = imaging::rawPixelFormatOf(lease.image());
+        const bool inPlaceFormat =
+            reducer && ((cameraFormat == imaging::RawPixelFormat::Raw10 && reducer->readsRaw10InPlace()) ||
+                        (cameraFormat == imaging::RawPixelFormat::Raw16 && reducer->readsRaw16InPlace()));
+        if (gpuDirect && lease.fence() < 0 && inPlaceFormat) {
             diagnostics::CaptureStageTimer directTiming("fullres_gpu_direct", tag, index + 1);
             const uint32_t slot = reducedSubmitted % 2;
             const auto sampled = imaging::sampleFullSizeBinnedCorner(
                 lease.image(), lease.ahb(), width, height, context->geometry.pixelArrayWidth,
-                context->geometry.pixelArrayHeight, frames.back().metadata.vendorSeamlessMode);
+                context->geometry.pixelArrayHeight, frames.back().metadata.vendorSeamlessMode, captureReaderCpuReadable);
             if (sampled && sampled->check.divisor > 1) {
                 appendDiagnostic("FULL_SIZE_BINNED_CORNER tag=" + std::to_string(tag) +
                                  " timestampNs=" + std::to_string(frames.back().metadata.timestampNs) +
@@ -930,7 +1129,7 @@ uint32_t SessionEngine::prepareFullSizeBurst(uint32_t maxFrames) {
             }
             std::string error = sampled ? std::string() : std::string("binned_corner_sample_failed");
             if (sampled && reducer->submitImported(slot, lease.ahb(), sampled->rowStrideBytes, frames.back().metadata,
-                                                   &error)) {
+                                                   &error, cameraFormat == imaging::RawPixelFormat::Raw10)) {
                 CAPTURE_DEBUG_LOG("FULLRES_GPU_DIRECT tag=%llu frame=%u rowStride=%u slot=%u",
                      static_cast<unsigned long long>(tag), index + 1, sampled->rowStrideBytes, slot);
                 heldLeases[slot].emplace(std::move(lease));
@@ -942,19 +1141,95 @@ uint32_t SessionEngine::prepareFullSizeBurst(uint32_t maxFrames) {
             appendDiagnostic("FULLRES_GPU_DIRECT_FALLBACK tag=" + std::to_string(tag) +
                              " frame=" + std::to_string(index + 1) + " reason=" + error);
         }
+        // Zero copy (quad RAW16, GPU remosaic): the GPU reads the camera buffer in place and writes the Bayer frame
+        // into the buffer the journal writes from: no CPU copy in or out, and the camera buffer goes back as soon as
+        // the GPU is done. The first frame takes the copy below (it fits the gain field and creates the GPU
+        // remosaic); a refusal falls back to the copy for this and every later frame of the burst.
+        if (zeroCopy && overlapWrites && !reducer && gpuRemosaic && context->cfaBlock > 1u &&
+            (gainField.has_value() || !(context->photoPhaseFit && context->cfaBlock == 2u)) && lease.fence() < 0 &&
+            imaging::rawPixelFormatOf(lease.image()) == imaging::RawPixelFormat::Raw16 &&
+            capture::BlockRemosaicGpu::supports(context->cfaBlock, capture::photoRemosaicQuality(*context))) {
+            const auto sampled = imaging::sampleFullSizeBinnedCorner(
+                lease.image(), lease.ahb(), width, height, context->geometry.pixelArrayWidth,
+                context->geometry.pixelArrayHeight, frames.back().metadata.vendorSeamlessMode, captureReaderCpuReadable);
+            if (sampled && sampled->check.divisor > 1) {
+                appendDiagnostic("FULL_SIZE_BINNED_CORNER tag=" + std::to_string(tag) +
+                                 " timestampNs=" + std::to_string(frames.back().metadata.timestampNs) +
+                                 " burst=1 reason=" + sampled->check.reason + " seamlessMode=" +
+                                 std::to_string(frames.back().metadata.vendorSeamlessMode.value_or(-1)));
+                frames.pop_back();
+                captureFrameIngress_.resumeAfterRelease(context->cameraContextGeneration);
+                journal->dropExpected();
+                ++binnedCorners;
+                continue;
+            }
+            std::string error = sampled ? std::string() : std::string("binned_corner_sample_failed");
+            if (sampled) {
+                diagnostics::CaptureStageTimer zeroCopyTiming("fullres_zero_copy_remosaic", tag, index + 1);
+                auto zeroCopyBegin = std::chrono::steady_clock::now();
+                waitWrite(writeSeq & 1u);  // the result slot's previous journal write
+                costs[index].journalWait += msSince(zeroCopyBegin);
+                // That write may have read this slot's copy buffer (the first frame's): zero copy never uses it, so
+                // its 100 MB goes back now rather than at the end of the burst. A fallback reallocates it.
+                std::vector<uint8_t>().swap(packedBuffers[writeSeq & 1u]);
+                zeroCopyBegin = std::chrono::steady_clock::now();
+                const auto quality = capture::photoRemosaicQuality(*context);
+                const bool disparity = capture::quadDisparityFor(*context);
+                const auto& black = frames.back().metadata.blackLevelPhysicalRggb;
+                try {
+                    gpuRemosaic->runImported(lease.ahb(), sampled->rowStrideBytes, writeSeq & 1u, context->cfaBlock,
+                                             context->rawPreviewCfa, quality,
+                                             0.25f * (black[0] + black[1] + black[2] + black[3]),
+                                             gainField ? &*gainField : nullptr, disparity,
+                                             capture::photoThinStage(*context));
+                } catch (const std::exception& e) {
+                    error = e.what();
+                }
+                if (error.empty()) {
+                    costs[index].remosaic = msSince(zeroCopyBegin);
+                    if (verifyPending && !verify) {
+                        // Keep the camera frame and the zero-copy result (~20 ms of copies); the reference remosaic
+                        // and the comparison run after the burst, so the check never stalls the camera.
+                        verify.emplace();
+                        verify->frame = index + 1;
+                        verify->black = black;
+                        verify->white = frames.back().metadata.effectiveWhiteLevel;
+                        verify->raw.resize(bytes);
+                        verify->copied = imaging::copyCompletedRaw16AhbToPacked(lease.ahb(), width, height, verify->raw,
+                                                                                lease.fence(), lease.image())
+                                             .success;
+                        const auto* result = gpuRemosaic->result(writeSeq & 1u);
+                        verify->result.assign(result, result + bytes);
+                    }
+                    lease = imaging::RawFrameLease(imaging::AcquiredRawFrame{});
+                    captureFrameIngress_.resumeAfterRelease(context->cameraContextGeneration);
+                    journalFrame(gpuRemosaic->result(writeSeq & 1u));
+                    continue;
+                }
+            }
+            zeroCopy = false;
+            appendDiagnostic("FULLRES_ZERO_COPY_FALLBACK tag=" + std::to_string(tag) + " frame=" +
+                             std::to_string(index + 1) + " reason=" + error);
+        }
         diagnostics::CaptureStageTimer copyTiming("fullres_copy_raw_to_u16", tag, index + 1);
-        // RAW10 codes never exceed 1023, so a reduced RAW10 frame needs no copy-and-scan pass: it is decoded
-        // once, into the upload buffer the reduce reads.
+        // A reduced frame is decoded once, straight into the upload buffer the reduce reads: no CPU frame buffer
+        // and no second pass over it. RAW10 codes never exceed 1023; a RAW16 frame's largest code is taken while
+        // its rows are copied.
         uint16_t* upload = nullptr;
-        if (reducer && imaging::rawPixelFormatOf(lease.image()) == imaging::RawPixelFormat::Raw10)
+        if (reducer && imaging::rawPixelFormatOf(lease.image()).has_value())
             upload = reducer->uploadBuffer(reducedSubmitted % 2);
+        auto costBegin = std::chrono::steady_clock::now();
         if (overlapWrites) waitWrite(writeSeq & 1u);
+        costs[index].journalWait += msSince(costBegin);
+        costBegin = std::chrono::steady_clock::now();
         if (!upload && packed.size() != bytes) packed.resize(bytes);
         const auto copy = upload ? imaging::copyCompletedRaw16AhbToMemory(lease.ahb(), width, height, upload, bytes,
-                                                                          lease.fence(), lease.image())
+                                                                          lease.fence(), lease.image(), true, captureReaderCpuReadable)
                                  : imaging::copyCompletedRaw16AhbToPacked(lease.ahb(), width, height, packed,
-                                                                          lease.fence(), lease.image());
+                                                                          lease.fence(), lease.image(),
+                                                                          captureReaderCpuReadable);
         copyTiming.finish();
+        costs[index].copy = msSince(costBegin);
         CAPTURE_DEBUG_LOG("FULLRES_COPY tag=%llu frame=%u lockMs=%.3f decodeMs=%.3f unlockMs=%.3f rowStride=%d success=%d target=%s",
              static_cast<unsigned long long>(tag), index + 1, copy.lockMs, copy.copyMs, copy.unlockMs,
              copy.sourceRowStrideBytes, copy.success ? 1 : 0, upload ? "upload" : "packed");
@@ -991,7 +1266,7 @@ uint32_t SessionEngine::prepareFullSizeBurst(uint32_t maxFrames) {
             diagnostics::CaptureStageTimer reduceTiming("fullres_reduce_gpu_submit", tag, index + 1);
             try {
                 if (upload)
-                    reducer->submitUploaded(reducedSubmitted % 2, frames.back().metadata, 1023);
+                    reducer->submitUploaded(reducedSubmitted % 2, frames.back().metadata, copy.sourceMaximum);
                 else
                     reducer->submit(reducedSubmitted % 2, packed, frames.back().metadata);
             } catch (const std::exception& e) {
@@ -1012,6 +1287,7 @@ uint32_t SessionEngine::prepareFullSizeBurst(uint32_t maxFrames) {
         }
         if (context->cfaBlock > 1u) {
             diagnostics::CaptureStageTimer remosaicTiming("fullres_remosaic", tag, index + 1);
+            const auto remosaicBegin = std::chrono::steady_clock::now();
             // 4x4 blocks (Xiaomi 200 MP): the fast path, as single stills use (~0.7 s instead of ~16 s a frame).
             if (context->cfaBlock == 4u && packed.size() >= size_t(width) * height * 2u) {
                 const auto threads = std::clamp(std::thread::hardware_concurrency(), 1u, 8u);
@@ -1040,37 +1316,81 @@ uint32_t SessionEngine::prepareFullSizeBurst(uint32_t maxFrames) {
                                   static_cast<unsigned long long>(tag), index + 1, context->cfaBlock,
                                   capture::remosaicQualityName(capture::photoRemosaicQuality(*context)), onGpu ? 1 : 0);
             }
+            costs[index].remosaic = msSince(remosaicBegin);
         }
-        // The journal takes frames in order: the previous write finishes first, then this one runs beside the next
-        // frame's copy and remosaic.
-        if (overlapWrites) {
-            waitWrite((writeSeq + 1u) & 1u);
-            journalWrites[writeSeq & 1u] = std::async(std::launch::async, [&journal, &packed, tag, frame = index + 1] {
-                diagnostics::CaptureStageTimer journalTiming("fullres_journal_append", tag, frame);
-                journal->append(packed);
-            });
-            ++writeSeq;
-        } else {
-            diagnostics::CaptureStageTimer journalTiming("fullres_journal_append", tag, index + 1);
-            journal->append(packed);
-        }
+        journalFrame(packed.data());
     }
     waitWrite(0);
     waitWrite(1);
+    {
+        std::string line = "FULL_SIZE_BURST_COSTS tag=" + std::to_string(tag) + " frames(jwait/copy/remosaic/score/append)=";
+        for (size_t i = 0; i < costs.size() && i < frames.size() + binnedCorners; ++i) {
+            char item[64];
+            const auto& c = costs[i];
+            std::snprintf(item, sizeof item, "%s%.0f/%.0f/%.0f/%.0f/%.0f", i ? "," : "", c.journalWait, c.copy,
+                          c.remosaic, c.score, c.append);
+            line += item;
+        }
+        appendDiagnostic(line);
+    }
     while (reducedCollected < reducedSubmitted) collectReduced();
     reducer.reset();
-    gpuRemosaic.reset();
     std::vector<uint8_t>().swap(reducedPixels);
     // Completion belongs to the whole burst, never to each individual frame.
     diagnostics::CaptureStageTimer idleTiming("fullres_wait_sequence_end", tag);
-    if (!controller->waitFullSizeIdle(remainingMs())) {
+    int64_t idleBudgetMs = remainingMs();
+    if (salvaged) {
+        // A salvaged burst already holds its frames. Frames still arriving would fill the reader and stall the
+        // camera before its sequence ends: hand them back while it finishes, and never hold the press for the
+        // whole burst budget.
+        idleBudgetMs = std::min<int64_t>(idleBudgetMs, 3000 + exposureMs);
+        const auto idleEnd = std::chrono::steady_clock::now() + std::chrono::milliseconds(idleBudgetMs);
+        size_t late = 0;
+        while (controller->fullSizeSequenceRunning() && std::chrono::steady_clock::now() < idleEnd) {
+            {
+                std::unique_lock<std::mutex> lock(fullSize_.mutex);
+                late += fullSize_.frames.size();
+                fullSize_.frames.clear();
+                fullSize_.arrived.wait_until(
+                    lock, std::min(idleEnd, std::chrono::steady_clock::now() + std::chrono::milliseconds(50)));
+            }
+            captureFrameIngress_.resumeAfterRelease(context->cameraContextGeneration);
+        }
+        idleBudgetMs = std::max<int64_t>(0, std::chrono::duration_cast<std::chrono::milliseconds>(
+                                                idleEnd - std::chrono::steady_clock::now()).count());
+        appendDiagnostic("FULL_SIZE_BURST_LATE_FRAMES tag=" + std::to_string(tag) + " released=" + std::to_string(late) +
+                         " sequenceRunning=" + (controller->fullSizeSequenceRunning() ? "1" : "0"));
+    }
+    if (!controller->waitFullSizeIdle(idleBudgetMs)) {
         failedCameraGeneration_.store(context->cameraContextGeneration);
         if (!salvaged) return UINT32_MAX;
     }
     idleTiming.finish();
+    if (verify) {
+        size_t differing = 0;
+        int maxDiff = 0;
+        if (verify->copied && gpuRemosaic) {
+            capture::remosaicBlockCfaBuffer(verify->raw, width, height, *context, verify->black, gpuRemosaic.get(),
+                                            verify->white, &gainField);
+            const auto* a = reinterpret_cast<const uint16_t*>(verify->raw.data());
+            const auto* b = reinterpret_cast<const uint16_t*>(verify->result.data());
+            for (size_t i = 0; i < bytes / 2; ++i)
+                if (a[i] != b[i]) {
+                    ++differing;
+                    maxDiff = std::max(maxDiff, std::abs(int(a[i]) - int(b[i])));
+                }
+        }
+        appendDiagnostic("FULLRES_ZERO_COPY_VERIFY tag=" + std::to_string(tag) + " frame=" +
+                         std::to_string(verify->frame) + " copied=" + (verify->copied ? "1" : "0") +
+                         " differing=" + std::to_string(differing) + " maxDiff=" + std::to_string(maxDiff) +
+                         " of=" + std::to_string(bytes / 2));
+        verify.reset();
+    }
+    gpuRemosaic.reset();
     forget();
     appendDiagnostic("FULL_SIZE_BURST_FRAMES tag=" + std::to_string(tag) + " requested=" + std::to_string(requestedCount) +
-                     " received=" + std::to_string(frames.size()) + " binnedCorners=" + std::to_string(binnedCorners));
+                     " received=" + std::to_string(frames.size()) + " binnedCorners=" + std::to_string(binnedCorners) +
+                     " waitMs=" + waitMsList);
     if (frames.size() + binnedCorners != count) return UINT32_MAX;
     // Fewer than two full-size frames is no merge: the press falls back to a
     // single still, which also retries the sensor switch.
@@ -1097,10 +1417,29 @@ uint32_t SessionEngine::prepareFullSizeBurst(uint32_t maxFrames) {
         pending->colors.push_back(f.color);
     }
     pending->acquiredJournal = std::move(journal);
-    // The first frame is the closest to the press (FrozenBurst::firstFrameBase); the frames are on the CPU, so
-    // there is no GPU sharpness scoring to pick among them.
-    pending->referenceIndex = 0;
-    pending->firstFrameBase = true;
+    // The sharpest frame just after the press is the base (FrozenBurst::pressWindowBase): the first frames are the
+    // closest to the moment, but the press can shake them.
+    std::vector<float> scores;
+    std::vector<int64_t> timestamps;
+    for (size_t i = 0; i < frames.size(); ++i) {
+        scores.push_back(i < sharpness.size() ? sharpness[i] : std::numeric_limits<float>::quiet_NaN());
+        timestamps.push_back(static_cast<int64_t>(frames[i].metadata.timestampNs));
+    }
+    pending->referenceIndex = capture::multiframe::pickFullSizeBase(scores, timestamps);
+    pending->pressWindowBase = true;
+    pending->pressWindowScores = scores;
+    {
+        std::string line = "FULL_SIZE_BASE tag=" + std::to_string(tag) + " base=" +
+                           std::to_string(pending->referenceIndex + 1) + " windowMs=" +
+                           std::to_string(capture::multiframe::kFullSizeBaseWindowNs / 1'000'000) + " frames=";
+        for (size_t i = 0; i < frames.size(); ++i) {
+            char item[48];
+            std::snprintf(item, sizeof item, "%s%zu@%lldms:%.4f", i ? "," : "", i + 1,
+                          static_cast<long long>((timestamps[i] - timestamps[0]) / 1'000'000), scores[i]);
+            line += item;
+        }
+        appendDiagnostic(line);
+    }
     pending->referenceMetadata = pending->metadata[pending->referenceIndex];
     pending->referenceColor = pending->colors[pending->referenceIndex];
     const auto prepared = static_cast<uint32_t>(pending->frames.size());

@@ -74,7 +74,18 @@ internal fun RawVideoMonitorSurface(coordinator: RawPreviewCoordinator, fps: Int
         // One view tree either way (the SurfaceView is not moved between parents); 1 dp outside a recording.
         // aspectRatio alone (the largest box of that shape that fits): after fillMaxSize the size is fixed and the
         // monitor filled the whole viewfinder box, stretched and over the info row.
-        val active = RawVideoMonitor.active
+        // Rawr 17U fork (Dec 7): the monitor keeps the last picture of the previous recording (nothing feeds it between
+        // recordings); shown at once, that old picture flashed for ~0.3 s at the start (Paulo's screen recordings).
+        // It takes the viewfinder's place once the camera has had time to send fresh frames.
+        var fresh by remember { mutableStateOf(false) }
+        androidx.compose.runtime.LaunchedEffect(RawVideoMonitor.active) {
+            fresh = false
+            if (RawVideoMonitor.active) {
+                kotlinx.coroutines.delay(FRESH_DELAY_MS)
+                fresh = true
+            }
+        }
+        val active = RawVideoMonitor.active && fresh
         Box(if (active) Modifier.aspectRatio(shape.recordedRows.toFloat() / shape.recordedWidth.toFloat())
             else Modifier.size(1.dp), contentAlignment = Alignment.Center) {
             AndroidView(factory = { view }, modifier = if (active)
@@ -82,6 +93,9 @@ internal fun RawVideoMonitorSurface(coordinator: RawPreviewCoordinator, fps: Int
         }
     }
 }
+
+/** Time for the camera's first fresh frames in the monitor after a recording starts (stale frame seen for ~0.3 s). */
+private const val FRESH_DELAY_MS = 450L
 
 /** The monitor's camera output and the recorded area (sensor orientation) it shows. */
 private class MonitorShape(val output: Size, val recordedWidth: Int, val recordedRows: Int)

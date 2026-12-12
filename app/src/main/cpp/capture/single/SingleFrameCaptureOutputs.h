@@ -3,6 +3,8 @@
 #include "encoding/dng/DngCaptureWriter.h"
 #include "encoding/jpeg/JpegCaptureWriter.h"
 namespace rawrcam::capture {
+// The develop's stage timings (and the flags their lines depend on) into the JPEG's TIMINGS fields.
+void applySingleFrameDevelopTimings(encoding::jpeg::JpegCaptureContext& output, const SingleFrameDevelopResult& result);
 class SingleFrameCaptureOutputs final {
    public:
     SingleFrameCaptureOutputs(std::string filesDir, CaptureDiagnostic diagnostic)

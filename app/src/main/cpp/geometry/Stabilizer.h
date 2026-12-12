@@ -167,7 +167,7 @@ struct StabilizerSample {
     int64_t timeNs = 0;  // CLOCK_BOOTTIME (SensorEvent.timestamp)
     Quat qCam{};
     Quat qSmooth{};
-    // The attitude the warp cancels: qCam, or under the OIS hybrid qCam without the fast pitch/yaw the lens removes.
+    // The attitude the warp cancels (qCam).
     Quat qEis{};
     float horizonTilt = 0.0f;  // Tilt of world-up from image -y (radians), complementary-filtered.
     bool horizonValid = false;
@@ -263,22 +263,6 @@ class StabilizerEngine {
         return stabZoom_;
     }
 
-    // Approximate OIS+EIS hybrid (no lens-position feedback): the lens OIS stays on and removes fast
-    // pitch/yaw tremor optically, so the warp corrects only slow pitch/yaw (below ~1.5 Hz) plus all roll,
-    // which the lens cannot correct. Switching resets the integration.
-    void setOisHybrid(bool on) noexcept {
-        std::lock_guard<std::mutex> lock(mutex_);
-        if (oisHybrid_ != on) {
-            oisHybrid_ = on;
-            resetLocked();
-        }
-    }
-
-    [[nodiscard]] bool oisHybrid() const noexcept {
-        std::lock_guard<std::mutex> lock(mutex_);
-        return oisHybrid_;
-    }
-
     [[nodiscard]] bool levelHorizon() const noexcept {
         std::lock_guard<std::mutex> lock(mutex_);
         return levelHorizon_;
@@ -370,18 +354,8 @@ class StabilizerEngine {
         // 1. Exact SO(3) body-frame camera integration: q_cam(t + dt) = q_cam(t) * exp(w * dt).
         qCam_ = (qCam_ * Quat::expMap(w * dt)).normalized();
 
-        // 1b. What the warp has to cancel. Under the OIS hybrid the lens removes fast pitch/yaw optically:
-        //     keep only the slow part of pitch/yaw (geodesic low-pass, ~1.5 Hz crossover) and all of roll.
-        if (oisHybrid_) {
-            constexpr float kOisCrossoverTau = 0.10f;
-            const float lowAlpha = 1.0f - std::exp(-dt / kOisCrossoverTau);
-            const Vec3 toCam = (qCamLow_.conj() * qCam_).logMap();
-            qCamLow_ = (qCamLow_ * Quat::expMap(toCam * lowAlpha)).normalized();
-            const Vec3 fast = (qCamLow_.conj() * qCam_).logMap();
-            qEis_ = (qCamLow_ * Quat::expMap({0.0f, 0.0f, fast.z})).normalized();
-        } else {
-            qEis_ = qCam_;
-        }
+        // 1b. What the warp has to cancel: the whole camera attitude (the lens OIS is off while frames are warped).
+        qEis_ = qCam_;
 
         // 2. Complementary gyro + gravity horizon tilt update (zero lag on roll, zero footstep bounce).
         if (gravityValid_) {
@@ -568,7 +542,6 @@ class StabilizerEngine {
         lastGyroNs_ = 0;
         lastGravityNs_ = 0;
         qCam_ = {};
-        qCamLow_ = {};
         qEis_ = {};
         qStage1_ = {};
         qSmooth_ = {};
@@ -685,9 +658,7 @@ class StabilizerEngine {
     int64_t lastGyroNs_ = 0;
     int64_t lastGravityNs_ = 0;
     Quat qCam_{};
-    Quat qCamLow_{};
     Quat qEis_{};
-    bool oisHybrid_ = false;
     Quat qStage1_{};
     Quat qSmooth_{};
     Vec3 wShort_{};
@@ -916,6 +887,13 @@ struct StabilizerGeometryInput {
     plan.evenShiftX = int32_t(std::lround(std::clamp(plan.midShiftX, -maxEvenX, maxEvenX) * 0.5f)) * 2;
     plan.evenShiftY = int32_t(std::lround(std::clamp(plan.midShiftY, -maxEvenY, maxEvenY) * 0.5f)) * 2;
     return plan;
+}
+
+// Rawr 17U fork: CLOCK_MONOTONIC time of the last recorded frame the stabilisation was applied to (a warp in the fast
+// path); 0 = never. The lens OIS is turned off only while this is recent (video/NativeStabilizer.kt).
+inline std::atomic<int64_t>& stabilizerAppliedNs() noexcept {
+    static std::atomic<int64_t> value{0};
+    return value;
 }
 
 // Compute optimal fixed horizon-levelling scale (1/zoom) for a take's sensor margins.

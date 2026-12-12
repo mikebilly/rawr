@@ -110,6 +110,28 @@ extern "C" JNIEXPORT jstring JNICALL Java_com_rawr_camera_video_RawVideoConvertN
         p.focalLengthMm = d[62];
         p.aperture = d[63];
     }
+    // Rawr 17U fork: [64] 1 = write the lens distortion, then width, height, fx, fy, cx, cy, k[8], outputScale of the
+    // profile's model and the raw frame's width and height.
+    if (env->GetArrayLength(doubles) >= 82) {
+        jdouble d[18];
+        env->GetDoubleArrayRegion(doubles, 64, 18, d);
+        if (d[0] > 0.5 && d[1] > 0 && d[2] > 0 && d[16] > 0 && d[17] > 0) {
+            rawrcam::geometry::LensDistortionModel m;
+            m.width = uint32_t(d[1]);
+            m.height = uint32_t(d[2]);
+            m.fx = d[3];
+            m.fy = d[4];
+            m.cx = d[5];
+            m.cy = d[6];
+            for (int k = 0; k < 8; ++k) m.k[size_t(k)] = d[7 + k];
+            m.outputScale = d[15] > 0 ? d[15] : 1.0;
+            if (rawrcam::geometry::isValid(m)) {
+                p.distortion = m;
+                p.rawWidth = uint32_t(d[16]);
+                p.rawHeight = uint32_t(d[17]);
+            }
+        }
+    }
     std::string* s[4] = {&p.make, &p.model, &p.uniqueModel, &p.software};
     const jsize n = std::min<jsize>(4, env->GetArrayLength(strings));
     for (jsize k = 0; k < n; ++k) {

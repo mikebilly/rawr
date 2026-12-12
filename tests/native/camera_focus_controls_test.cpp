@@ -375,7 +375,8 @@ void sensorModeFpsCeilingHoldsVideoCadence() {
     state.capabilities.sensorModeFpsCeiling = 30;
     assert(cameraVideoPreviewFps(state) == 30);
     assert(state.videoPreviewFps == 60);
-    assert(cameraTargetFpsRange(state, false) == (std::array<int32_t, 2>{15, 30}));
+    // Rawr 17U fork: idle video at 30 fps and below holds the fixed rate too (no range change at the press).
+    assert(cameraTargetFpsRange(state, false) == (std::array<int32_t, 2>{30, 30}));
     state.videoPreviewFps = 24;
     assert(cameraVideoPreviewFps(state) == 24);
     state.capabilities.sensorModeFpsCeiling = 120;

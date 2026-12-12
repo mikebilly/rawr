@@ -154,6 +154,9 @@ struct LensRoute {
     // Most full-size stills one merge may request (1 = none: the HAL fails
     // bursts); 0 = the app's own cap.
     uint32_t mergeFrameLimit = 0;
+    // Rawr 17U fork: the photo stream returns the wanted frame in its top-left corner (15U 95mm 50MP HR: 8160x6144 in
+    // a 16320x12288 buffer); merged bursts keep that corner (session/SessionCornerBurst.cpp) instead of dropping it.
+    bool photoKeepsCorner = false;
     // Submit a burst one still at a time, each after the previous frame is in
     // (the HAL fails queued full-size stills but takes them back to back).
     bool mergeFramesOneByOne = false;
@@ -227,9 +230,9 @@ struct LensRoute {
     bool photoPhaseFit = false;
     // Remosaic quality (imaging::CfaRemosaicQuality): live = viewfinder, video
     // and merge frames (GPU: Fast 0 / Standard 1); photo = single stills
-    // (CPU: Standard 1 / High 2).
+    // (Detail 3 / Detail+ 4 = Detail and the thin-feature stage; 4x4 lenses run High for Detail).
     uint32_t liveRemosaic = 1;
-    uint32_t photoRemosaic = 2;
+    uint32_t photoRemosaic = 3;
     // Raw rows/columns the HAL delivers but that hold no image (some vendor
     // modes pad an edge). All four are multiples of the CFA period
     // (2 * sensorLayoutBlock), so the colour order of the kept area is the
