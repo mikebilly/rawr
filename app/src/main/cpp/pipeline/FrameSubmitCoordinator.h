@@ -374,6 +374,10 @@ class FrameSubmitCoordinator final {
     // and then the delayed ones replayed the first 0.17 s and snapped by the warp difference at the switch.
     uint32_t lookaheadWarmupFrames_ = 0;
     bool lookaheadHoldMonitor_ = false;
+    // VIDEO_START_DIAG (submit): the first 1.5 s of each recording.
+    int64_t startDiagRecording_ = -1, startDiagBeginNs_ = 0, startDiagLastNs_ = 0, lookaheadBuildMs_ = -1;
+    bool startDiagDone_ = true;
+    std::string startDiagLine_;
     // RAW16 through GLES when the driver's Vulkan refuses the camera buffer (vulkan/GlesRawBridge.h).
     rawrcam::vulkan::GlesRawBridge bridge_;
     // Set in configure(), read and cleared on the ingest thread.

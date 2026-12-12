@@ -79,11 +79,12 @@ int64_t encoderTimestampNs(const rawrcam::metadata::FrameMetadataSnapshot& metad
 
 // Gyro stabilisation looks up the 3D rotation across each frame's rolling-shutter readout window on CLOCK_BOOTTIME,
 // updates camera sensor orientation / facing, and resolves live focal length in RAW pixels (supporting continuous zoom).
+// recorded: false for a viewfinder-only frame, which stays out of the diagnostic log (one F row per video frame).
 void markStabilizerFrame(const rawrcam::metadata::FrameMetadataSnapshot& metadata, uint64_t sensorNs,
-                         uint32_t rawWidth, uint32_t rawHeight) {
+                         uint32_t rawWidth, uint32_t rawHeight, bool recorded = true) {
     auto& engine = rawrcam::geometry::stabilizerEngine();
     auto& diag = rawrcam::geometry::stabilizerDiag();
-    const bool logging = diag.active();
+    const bool logging = recorded && diag.active();
     if (!engine.enabled() && !logging) return;
     const auto* c = metadata.cameraContext.get();
     if (c && engine.enabled()) {
@@ -290,8 +291,10 @@ rawrcam::video::VideoLookahead* FrameSubmitCoordinator::lookaheadForRecording() 
                 lookahead_.reset();
             }
             lookaheadWarmupFrames_ = 0;  // a new ring fills again
+            const int64_t buildStartNs = clockNs(CLOCK_MONOTONIC);
             lookahead_ = std::make_unique<rawrcam::video::VideoLookahead>(
                 vulkanContext_.physicalDevice(), vulkanContext_.device(), config_.rawWidth, config_.rawHeight, count);
+            lookaheadBuildMs_ = (clockNs(CLOCK_MONOTONIC) - buildStartNs) / 1'000'000;
             lifecyclePort_.postDiagnostic("STAB_LOOKAHEAD active frames=" + std::to_string(count) +
                                           " raw=" + std::to_string(config_.rawWidth) + "x" +
                                           std::to_string(config_.rawHeight));
@@ -1398,11 +1401,17 @@ FrameSubmitCoordinator::RecordedSubmit FrameSubmitCoordinator::recordSubmitComma
         };
     }
     // Rawr 17U fork: the idle video viewfinder is stabilised too (RawDevelopRecorder): its frame timing and focal.
-    // Only with no recording at all (not a dropped recording frame): the recorder owns the engine's room then.
+    // With no recording, or before its first frame (the encoder starting: 0.2 s of unstabilised, 1.2x wider
+    // viewfinder at the press otherwise), not for a frame dropped mid-recording: the recorder owns the engine's
+    // room then.
+    const bool recordingStarted =
+        videoOutput_ && videoOutput_->ready() &&
+        !(videoOutput_->stampsPresentTime() &&
+          encoderTimestampNs(metadata, params.timestampNs) < videoOutput_->startedAtNs());
     recordInput.idleVideoStabilize = !recordInput.recordPrimaryVideo && recordInput.videoCropOutWidth != 0 &&
-                                     config_.diagnosticMode == 0u && !(videoOutput_ && videoOutput_->ready());
+                                     config_.diagnosticMode == 0u && !recordingStarted;
     if (recordInput.idleVideoStabilize)
-        markStabilizerFrame(metadata, params.timestampNs, config_.rawWidth, config_.rawHeight);
+        markStabilizerFrame(metadata, params.timestampNs, config_.rawWidth, config_.rawHeight, false);
     const auto recordResult = resources_.recorder()->record(recordInput, pipelineAuditSubmitCount_);
     if (capturePort_.multiframeEnabled() && !recordResult.multiframePushed && !ringStarved) {
         capturePort_.recordMultiframeFrame(slot->command, slot->rawCopy.image, params.timestampNs, metadata,
@@ -1719,6 +1728,37 @@ bool FrameSubmitCoordinator::submitAhb(uint64_t timestampNs, rawrcam::imaging::R
     auto& trace = rawrcam::diagnostics::RuntimeTraceRecorder::instance();
     trace.record(rawrcam::diagnostics::RuntimeTraceStage::SubmitBegin, timestampNs, metadata.frameOrdinal, -1,
                  metadata.exposureTimeNs, metadata.sensitivity);
+    // Rawr 17U fork: every clip lost 2-17 frames in its first 0.1-0.3 s (round 3, Dec 13). For the first 1.5 s of
+    // each recording: which frames reached this point (ordinal gaps were lost before it), how long after the
+    // previous one, and the drop reasons counted meanwhile; logged once (logcat VIDEO_START_DIAG).
+    if (videoReady && videoOutput_) {
+        const int64_t rec = videoOutput_->startedAtNs();
+        const int64_t wallNs = clockNs(CLOCK_MONOTONIC);
+        if (rec != startDiagRecording_) {
+            startDiagRecording_ = rec;
+            startDiagBeginNs_ = wallNs;
+            startDiagLastNs_ = 0;
+            startDiagDone_ = false;
+            startDiagLine_.clear();
+        }
+        if (!startDiagDone_) {
+            if (startDiagLine_.size() < 3000) {
+                startDiagLine_ += " " + std::to_string(metadata.frameOrdinal % 10000) + "@" +
+                                  std::to_string(startDiagLastNs_ ? (wallNs - startDiagLastNs_) / 1'000'000 : 0);
+            }
+            startDiagLastNs_ = wallNs;
+            if (wallNs - startDiagBeginNs_ > 1'500'000'000) {
+                startDiagDone_ = true;
+                const auto& r = videoDropReasons_;
+                LOGI("VIDEO_START_DIAG noSlot=%llu encoderBusy=%llu presentFail=%llu pairer=%llu stale=%llu "
+                     "submitFail=%llu geometry=%llu ringBuildMs=%lld frames(ordinal@msSincePrev):%s",
+                     (unsigned long long)r.noSlot, (unsigned long long)r.encoderBusy,
+                     (unsigned long long)r.presentFail, (unsigned long long)r.pairer, (unsigned long long)r.stale,
+                     (unsigned long long)r.submitFail, (unsigned long long)r.geometry,
+                     (long long)lookaheadBuildMs_, startDiagLine_.c_str());
+            }
+        }
+    }
     const SubmitParams params{timestampNs, ahb, acquireFenceFd, &lease,    black,
                               white,       wb,  sensorToSrgb,   &metadata, &colorState};
     uint32_t slotIndex = 0;
