@@ -334,6 +334,16 @@ class StabilizerEngine {
     }
 
     // Feeds raw Android TYPE_GYROSCOPE sample (rad/s) in device coordinates.
+    // Rawr 17U fork: the integrated raw gyro (camera axes, rad) at a time, from the sample history; for the image
+    // stabiliser's fallback on frames the image tracker cannot read (fast motion: OIS out of travel).
+    [[nodiscard]] bool rawIntegratedAt(int64_t timeNs, Vec3& out) const noexcept {
+        std::lock_guard<std::mutex> lock(mutex_);
+        StabilizerSample sample;
+        if (!atLocked(timeNs, sample)) return false;
+        out = sample.rawIntegrated;
+        return true;
+    }
+
     void pushGyro(int64_t timeNs, float gx, float gy, float gz) noexcept {
         if (!std::isfinite(gx) || !std::isfinite(gy) || !std::isfinite(gz)) return;
         // Beyond any phone gyroscope's range (~35 rad/s): a corrupt sample, which would wreck the attitude.

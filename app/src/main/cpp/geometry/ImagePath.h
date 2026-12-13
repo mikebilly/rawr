@@ -40,6 +40,7 @@
 #include "geometry/StabilizerTuning.h"
 
 #include <algorithm>
+#include <atomic>
 #include <array>
 #include <chrono>
 #include <cstdint>
@@ -67,6 +68,7 @@ struct ImageStabSettings {
     float taurMs = 600.0f;
     float adapt = 1.0f, lo = 0.65f, lin = 0.95f, center = 1.0f;
     float rollRoomRad = 0.0698f;
+    bool gyroFill = true;
 };
 
 [[nodiscard]] inline ImageStabSettings imageStabSettings() noexcept {
@@ -108,6 +110,7 @@ struct ImageStabSettings {
         cached.roll = std::clamp(readInt("debug.rawr.img_roll", 2), 0, 2);
         cached.clamp = float(std::clamp(readInt("debug.rawr.img_clamp", v2 ? 90 : 80), 0, 100)) / 100.0f;
         cached.hold = readInt("debug.rawr.img_hold", 1) != 0;
+        cached.gyroFill = readInt("debug.rawr.img_gyrofill", 1) != 0;
     }
     return cached;
 }
@@ -125,8 +128,13 @@ class ImagePathLog {
 
     // The motion from the frame at previousT to the one at t. A frame that does not follow the last one starts a
     // new run (its position is 0).
+    // gyroDx/gyroDy: the body motion over the same interval from the gyro (RAW px; gyroValid false if unknown).
+    // An unreadable frame keeps the last speed (fading); when the body moves fast (OIS out of travel, so the
+    // picture follows the gyro: measured on the Dec 13 clips, gain 0.13 at 5 thumbnail px a frame up to 0.85 at 20)
+    // it is the mean of that and the gyro's estimate (error 40 -> 25 px on fast frames; hold stays better below).
     void add(int64_t previousT, int64_t t, float dx, float dy, float dr, float confidence, bool valid,
-             float minConfidence, bool hold) {
+             float minConfidence, bool hold, float gyroDx = 0.0f, float gyroDy = 0.0f, bool gyroValid = false,
+             float block = 8.0f, float gyroDr = 0.0f, bool gyroRollValid = false) {
         std::lock_guard<std::mutex> lock(mutex_);
         const bool usable = valid && confidence >= minConfidence;
         if (!entries_.empty() && entries_.back().t != previousT && previousT > entries_.back().t &&
@@ -146,7 +154,8 @@ class ImagePathLog {
             lastDx_ = lastDy_ = 0.0f;
             entries_.push_back({previousT, 0.0f, 0.0f, 0.0f, true});
         }
-        if (!usable) dr = 0.0f;
+        // Roll on an unreadable frame: the gyro's (OIS does not turn the picture; Dec 13 clips: gain ~1.1, corr 0.7).
+        if (!usable) dr = gyroRollValid ? gyroDr : 0.0f;
         if (usable) {
             lastDx_ = dx;
             lastDy_ = dy;
@@ -156,6 +165,12 @@ class ImagePathLog {
             lastDy_ *= 0.8f;
             dx = hold ? lastDx_ : 0.0f;
             dy = hold ? lastDy_ : 0.0f;
+            const float speed = std::hypot(gyroDx, gyroDy) / std::max(1.0f, block);  // thumbnail px a frame
+            if (gyroValid && speed > 12.0f) {
+                const float gain = std::min(0.9f, 0.47f + (speed - 12.5f) * (0.85f - 0.47f) / 7.5f);
+                dx = 0.5f * dx + 0.5f * gain * gyroDx;
+                dy = 0.5f * dy + 0.5f * gain * gyroDy;
+            }
         }
         const auto& last = entries_.back();
         entries_.push_back({t, last.x + dx, last.y + dy, last.r + dr, usable});
@@ -290,7 +305,11 @@ class ImagePathLog {
         return w;
     }
 
+    void setFocal(float focalPx) { focal_.store(focalPx); }
+    [[nodiscard]] float focal() const { return focal_.load(); }
+
    private:
+    std::atomic<float> focal_{0.0f};
     mutable std::mutex mutex_;
     std::deque<Entry> entries_;
     uint32_t run_ = 0;
@@ -507,8 +526,13 @@ class ImageStabFollower {
         const float roomY = std::max(30.0f, halfH + marginY - scale * halfH - std::fabs(out.r) * halfW) * share;
         if (img.algo == 3 && L >= 1 && L <= PathQp::kMaxL) {
             if (restart) histN_ = 0;
-            qpX_.configure(L, img.mu);
-            qpY_.configure(L, img.mu);
+            // The weight is per frame step; the smoothness term scales with the step^4, so it is tuned at 60 fps and
+            // scaled by the nominal rate (rounded: the matrices are rebuilt only when the rate changes). Without this
+            // 30 fps drifted 6x more (synthetic walks, tmp/sim/syn).
+            const float fps = std::clamp(std::round(1.0e9f / std::max(1.0f, win.frameNs)), 15.0f, 240.0f);
+            const float muEff = img.mu * std::pow(60.0f / fps, 4.0f);
+            qpX_.configure(L, muEff);
+            qpY_.configure(L, muEff);
             const auto axis = [&](PathQp& qp, const float* P, float* hist, float room) {
                 constexpr int K = PathQp::K, T = PathQp::T;
                 double p[K + PathQp::kMaxL + 1 + T], vp[K];

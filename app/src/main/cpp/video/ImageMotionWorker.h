@@ -7,6 +7,9 @@
 // with dx/dy in RAW pixels (thumbnail pixels x block). Step 1: measurement only, nothing is corrected yet.
 
 #include <chrono>
+#include <cmath>
+#include <sys/system_properties.h>
+
 #include <condition_variable>
 #include <cstdint>
 #include <cstdio>
@@ -16,6 +19,7 @@
 #include <vector>
 
 #include "geometry/ImagePath.h"
+#include "geometry/Stabilizer.h"
 #include "geometry/StabilizerDiag.h"
 #include "video/ImageMotion.h"
 
@@ -85,6 +89,7 @@ class ImageMotionWorker final {
                 job = std::move(queue_.front());
                 queue_.pop_front();
             }
+            dumpThumbnail(job);
             if (havePrevious && previous.w == job.w && previous.h == job.h && job.t > previous.t &&
                 job.t - previous.t < 120'000'000) {
                 const auto start = std::chrono::steady_clock::now();
@@ -92,9 +97,31 @@ class ImageMotionWorker final {
                 const double ms =
                     std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
                 // The measured path for OIS + image stabilisation (geometry/ImagePath.h), in RAW px.
+                // Body motion from the gyro over the same interval (camera axes; the gyro's clock runs ~16 ms behind
+                // the frames' row-0 times: measured on the Dec 13 clips), in RAW px as the picture would move.
+                float gdx = 0.0f, gdy = 0.0f, gdr = 0.0f;
+                bool gyroOk = false, rollOk = false;
+                const float focal = geometry::imagePathLog().focal();
+                if (geometry::imageStabSettings().gyroFill && focal > 0.0f) {
+                    geometry::Vec3 a{}, b{};
+                    constexpr int64_t kGyroLagNs = 16'000'000;
+                    if (geometry::stabilizerEngine().rawIntegratedAt(job.t - kGyroLagNs, a) &&
+                        geometry::stabilizerEngine().rawIntegratedAt(previous.t - kGyroLagNs, b)) {
+                        gdx = -(a.y - b.y) * focal;
+                        gdy = (a.x - b.x) * focal;
+                        gyroOk = std::isfinite(gdx) && std::isfinite(gdy);
+                    }
+                    constexpr int64_t kRollLeadNs = 4'000'000;  // roll lines up 4 ms the other way (same clips)
+                    if (geometry::stabilizerEngine().rawIntegratedAt(job.t + kRollLeadNs, a) &&
+                        geometry::stabilizerEngine().rawIntegratedAt(previous.t + kRollLeadNs, b)) {
+                        gdr = -(a.z - b.z);
+                        rollOk = std::isfinite(gdr);
+                    }
+                }
                 geometry::imagePathLog().add(previous.t, job.t, r.dx * job.block, r.dy * job.block, r.rotation, r.confidence,
                                              r.valid, geometry::imageStabSettings().minConfidence,
-                                             geometry::imageStabSettings().hold);
+                                             geometry::imageStabSettings().hold, gdx, gdy, gyroOk, job.block, gdr,
+                                             rollOk);
                 auto& diag = geometry::stabilizerDiag();
                 if (diag.active()) {
                     char row[160];
@@ -109,6 +136,44 @@ class ImageMotionWorker final {
             havePrevious = true;
         }
     }
+
+    // debug.rawr.img_dump=1: every thumbnail to the app's private files (adb exec-out run-as <pkg> cat files/...),
+    // so tracker changes can be replayed offline on the phone's real thumbnails. Debug only; at most 3000 frames
+    // (~50 s, ~600 MB) per file; a new file whenever the stream restarts or jumps by more than 0.5 s.
+    void dumpThumbnail(const Job& job) {
+        char value[PROP_VALUE_MAX] = {};
+        const bool on = __system_property_get("debug.rawr.img_dump", value) > 0 && value[0] == '1';
+        if (!on) {
+            if (dumpFile_) {
+                std::fclose(dumpFile_);
+                dumpFile_ = nullptr;
+            }
+            return;
+        }
+        if (dumpFile_ && (job.t < dumpLastT_ || job.t - dumpLastT_ > 500'000'000 || dumpFrames_ >= 3000)) {
+            std::fclose(dumpFile_);
+            dumpFile_ = nullptr;
+        }
+        if (!dumpFile_) {
+            if (dumpFrames_ >= 3000 && job.t - dumpLastT_ <= 500'000'000) return;  // capped: wait for the next recording
+            char path[256];
+            std::snprintf(path, sizeof path, "/data/data/x17u.rawr.camera.debug/files/thumbs_%lld.bin",
+                          static_cast<long long>(job.t));
+            dumpFile_ = std::fopen(path, "wb");
+            dumpFrames_ = 0;
+            if (!dumpFile_) return;
+        }
+        const int64_t t = job.t;
+        const int32_t dims[3] = {int32_t(job.w), int32_t(job.h), int32_t(job.block)};
+        std::fwrite(&t, sizeof t, 1, dumpFile_);
+        std::fwrite(dims, sizeof dims, 1, dumpFile_);
+        std::fwrite(job.pixels.data(), 1, job.pixels.size(), dumpFile_);
+        dumpLastT_ = job.t;
+        ++dumpFrames_;
+    }
+    std::FILE* dumpFile_ = nullptr;
+    int64_t dumpLastT_ = 0;
+    int dumpFrames_ = 0;
 
     std::mutex mutex_;
     std::condition_variable cv_;

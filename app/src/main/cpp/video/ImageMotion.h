@@ -194,8 +194,70 @@ inline ImageMotionResult estimateImageMotion(const uint8_t* previous, const uint
             bdy = ty;
         }
     }
-    // Refine: rigid fit (rotation + translation about the centroid) on the inliers, two rounds.
     const float cx = 0.5f * float(w), cy = 0.5f * float(h);
+#ifdef RAWR_TRACKER_RSFIT  // opt-in: not proven better (tmp/sim/trk benchmark: neutral; real video: mixed)
+    // Refine with rolling shutter in the model (Dec 13 walk: on fast vertical jolts the rows, read ~9 ms apart,
+    // stretch the frame by a few px top to bottom; a rigid fit then rejects most points and measures wrong).
+    // About the frame centre (X, Y):  dx = tx - rot*Y + kx*Y,  dy = ty + rot*X + ky*Y. Linear least squares,
+    // inliers re-chosen each round with a tightening threshold. (tx, ty) is the centre row's motion; rotation comes
+    // from the rot*X term alone, which rolling shutter (a function of Y) cannot fake.
+    {
+        double p[5] = {bdx, bdy, 0.0, 0.0, 0.0};  // tx, ty, rot, kx, ky  (kx absorbs -rot*Y + shear in x)
+        std::vector<char> in(n, 0);
+        int count = 0;
+        const float thr[4] = {9.0f, 4.0f, 2.25f, 1.0f};
+        for (int round = 0; round < 4; ++round) {
+            double A[5][5] = {}, b[5] = {};
+            count = 0;
+            for (size_t i = 0; i < n; ++i) {
+                const double X = tracks[i][0] - cx, Y = tracks[i][1] - cy;
+                const double mx = tracks[i][2] - tracks[i][0], my = tracks[i][3] - tracks[i][1];
+                const double ex = mx - (p[0] + p[3] * Y), ey = my - (p[1] + p[2] * X + p[4] * Y);
+                in[i] = ex * ex + ey * ey < thr[round] * thr2;
+                if (!in[i]) continue;
+                ++count;
+                // rows: x-eq [1,0,0,Y,0], y-eq [0,1,X,0,Y]
+                const double rx[5] = {1, 0, 0, Y, 0}, ry[5] = {0, 1, X, 0, Y};
+                for (int u = 0; u < 5; ++u) {
+                    b[u] += rx[u] * mx + ry[u] * my;
+                    for (int v = 0; v < 5; ++v) A[u][v] += rx[u] * rx[v] + ry[u] * ry[v];
+                }
+            }
+            if (count < 8) return r;
+            // solve 5x5 (Gaussian elimination with partial pivoting)
+            double M[5][6];
+            for (int u = 0; u < 5; ++u) {
+                for (int v = 0; v < 5; ++v) M[u][v] = A[u][v];
+                M[u][5] = b[u];
+            }
+            bool singular = false;
+            for (int c = 0; c < 5 && !singular; ++c) {
+                int piv = c;
+                for (int u = c + 1; u < 5; ++u)
+                    if (std::fabs(M[u][c]) > std::fabs(M[piv][c])) piv = u;
+                if (std::fabs(M[piv][c]) < 1e-9) {
+                    singular = true;
+                    break;
+                }
+                for (int v = 0; v < 6; ++v) std::swap(M[c][v], M[piv][v]);
+                for (int u = 0; u < 5; ++u) {
+                    if (u == c) continue;
+                    const double f = M[u][c] / M[c][c];
+                    for (int v = c; v < 6; ++v) M[u][v] -= f * M[c][v];
+                }
+            }
+            if (singular) return r;
+            for (int u = 0; u < 5; ++u) p[u] = M[u][5] / M[u][u];
+        }
+        r.confidence = float(count) / float(n);
+        r.valid = true;
+        r.dx = float(p[0]);
+        r.dy = float(p[1]);
+        r.rotation = float(p[2]);
+        return r;
+    }
+#endif
+    // Refine: rigid fit (rotation + translation about the centroid) on the inliers, two rounds.
     float rot = 0.0f, tx = bdx, ty = bdy;
     std::vector<char> inlier(n, 0);
     for (int round = 0; round < 2; ++round) {

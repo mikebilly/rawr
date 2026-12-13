@@ -200,6 +200,7 @@ std::optional<VideoFastPath::Warp> VideoRecorder::computeStabilizerWarp(bool fas
         // to need more of the crop's room than `lo` (so it follows slow sway early and keeps room for the footstep
         // shake: no edge jerks), and is pulled gently toward the actual camera (`center`, keeps the subject
         // centred). Roll has its own follower and room; its corner use is taken from the translation room.
+        imagePathLog().setFocal(geom.focalPx);
         static ImageStabFollower follower;
         float logR = 0.0f, logUseX = 0.0f, logUseY = 0.0f;
         if (const auto win = imagePathLog().window(timing.row0MidExposureNs, img.look)) {
