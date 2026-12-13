@@ -140,37 +140,50 @@ std::optional<VideoFastPath::Warp> VideoRecorder::computeStabilizerWarp(bool fas
     float splitOisX = 0.0f, splitOisY = 0.0f;
     bool splitOisFound = false;
     if (const auto fusion = oisFusionSettings(); fusion.split && motion.valid && geom.focalPx > 0.0f) {
-        static std::array<Vec3, kStabilizerSlices> lp{};
-        static Vec3 oisLp{};
-        static int64_t lastNs = 0;
-        const bool restart = lastNs == 0 || query.midTimeNs < lastNs || query.midTimeNs - lastNs > 500'000'000;
-        const float dt = restart ? 0.0f : float(query.midTimeNs - lastNs) * 1.0e-9f;
-        lastNs = query.midTimeNs;
-        const float a = fusion.lowpassMs <= 0.0f ? 1.0f : (restart ? 1.0f : 1.0f - std::exp(-dt * 1000.0f / fusion.lowpassMs));
-        // The OIS angle at the frame's middle row (interpolated report at that time + offset).
+        // Centred low-pass, no lag: the frame is rendered ~10 frames late, so the gyro (and the lens reports) around
+        // it are known; the correction and the OIS angle are averaged over +-lowpassMs (weights 1 2 3 2 1).
+        static constexpr float kOffsets[5] = {-1.0f, -0.5f, 0.0f, 0.5f, 1.0f};
+        static constexpr float kWeights[5] = {1.0f / 9.0f, 2.0f / 9.0f, 3.0f / 9.0f, 2.0f / 9.0f, 1.0f / 9.0f};
+        std::array<Vec3, kStabilizerSlices> avg{};
         Vec3 ois{};
-        const int64_t at = query.midTimeNs + int64_t(fusion.offsetMs * 1.0e6f);
-        if (const auto shift = oisCentreLog().shiftAt(at)) {
-            splitOisFound = true;
-            splitOisX = (*shift)[0] * fusion.kx;
-            splitOisY = (*shift)[1] * fusion.ky;
-            ois.y = -splitOisX / geom.focalPx;
-            ois.x = splitOisY / geom.focalPx;
+        float oisWeight = 0.0f;
+        for (int j = 0; j < 5; ++j) {
+            const int64_t shiftNs = int64_t(kOffsets[j] * fusion.lowpassMs * 1.0e6f);
+            StabilizerFrameMotion other = motion;
+            if (shiftNs != 0) {
+                auto q = query;
+                q.midTimeNs += shiftNs;
+                q.rowStartTimeNs += shiftNs;
+                q.rowEndTimeNs += shiftNs;
+                const auto sampled = engine.sampleFrame(q, std::max<int64_t>(0, timing.lookaheadNs - shiftNs));
+                if (sampled.valid) other = sampled;
+            }
+            for (std::size_t k = 0; k < kStabilizerSlices; ++k) {
+                const Vec3 rv = other.sliceQuats[k].logMap();
+                avg[k].x += rv.x * kWeights[j];
+                avg[k].y += rv.y * kWeights[j];
+            }
+            const int64_t at = query.midTimeNs + shiftNs + int64_t(fusion.offsetMs * 1.0e6f);
+            if (const auto shift = oisCentreLog().shiftAt(at)) {
+                ois.y += -((*shift)[0] * fusion.kx) / geom.focalPx * kWeights[j];
+                ois.x += ((*shift)[1] * fusion.ky) / geom.focalPx * kWeights[j];
+                oisWeight += kWeights[j];
+            }
         }
-        if (restart) oisLp = ois;
-        oisLp.x += (ois.x - oisLp.x) * a;
-        oisLp.y += (ois.y - oisLp.y) * a;
+        if (oisWeight > 0.0f) {
+            ois.x /= oisWeight;
+            ois.y /= oisWeight;
+            splitOisFound = true;
+            splitOisX = -ois.y * geom.focalPx;
+            splitOisY = ois.x * geom.focalPx;
+        }
         for (std::size_t k = 0; k < kStabilizerSlices; ++k) {
             Vec3 rv = motion.sliceQuats[k].logMap();
-            if (restart) lp[k] = rv;
-            lp[k].x += (rv.x - lp[k].x) * a;
-            lp[k].y += (rv.y - lp[k].y) * a;
-            rv.x = lp[k].x - oisLp.x;
-            rv.y = lp[k].y - oisLp.y;  // rv.z (roll) whole
+            rv.x = avg[k].x - ois.x;
+            rv.y = avg[k].y - ois.y;  // rv.z (roll) whole
             motion.sliceQuats[k] = Quat::expMap(rv);
         }
-        Vec3 mid = motion.sliceQuats[kStabilizerSlices / 2].logMap();
-        motion.midShake = mid;
+        motion.midShake = motion.sliceQuats[kStabilizerSlices / 2].logMap();
     }
 
     float roomX = 0.0f, roomY = 0.0f, roomRoll = 0.0f;
