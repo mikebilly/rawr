@@ -7,6 +7,7 @@
 
 #include "geometry/DisplayToSensorMapper.h"
 #include "geometry/OrientationTransform.h"
+#include "geometry/Stabilizer.h"
 namespace rawrcam::presentation {
 namespace {
 struct PresentPush {
@@ -135,6 +136,18 @@ void PresentRecorder::record(const RecordInfo& i) {
         pcWarp.lensFxOut = float(m.fx * m.outputScale / m.width);
         pcWarp.lensFyOut = float(m.fy * m.outputScale / m.height);
         for (size_t k = 0; k < 8; ++k) pcWarp.k[k] = float(m.k[k]);
+    } else if (const auto& stab = rawrcam::geometry::presentStabilizerWarp();
+               stab.active && i.exifOrientation == 0u && i.diagnosticMode == 0u) {
+        // Rawr 17U fork: the idle video viewfinder's stabilisation in the lens fields (present.frag stabSource).
+        pcWarp.lensWarp = 2u;
+        pcWarp.lensCx = stab.cu;
+        pcWarp.lensCy = stab.cv;
+        pcWarp.lensFx = stab.fu;
+        pcWarp.lensFy = stab.fv;
+        pcWarp.lensFxOut = stab.rows[0];
+        pcWarp.lensFyOut = stab.rows[1];
+        for (size_t k = 0; k < 7; ++k) pcWarp.k[k] = stab.rows[k + 2];
+        pcWarp.k[7] = 0.0f;
     }
     static_assert(sizeof(PresentPush) <= 128, "push constants beyond the guaranteed minimum");
     vkCmdPushConstants(i.command, i.layout, VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(pcWarp), &pcWarp);

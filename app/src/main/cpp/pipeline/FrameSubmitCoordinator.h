@@ -8,10 +8,12 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <condition_variable>
 #include <cstdint>
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <deque>
 #include <string>
 #include <utility>
 
@@ -45,8 +47,12 @@ class VulkanContext;
 }  // namespace rawrcam::vulkan
 namespace rawrcam::video {
 class VideoSession;
+class VideoLookahead;
 }
 
+namespace rawrcam::video {
+class ImageMotionWorker;
+}
 namespace rawrcam::pipeline {
 struct FrameSlot;
 class FrameSlotPool;
@@ -97,6 +103,10 @@ class FrameSubmitCoordinator final {
     void resetConfiguration() noexcept;
     // Destroy device-owned background still resources before VulkanContext.
     void shutdownDeviceResources() noexcept;
+    // Stopping a recording with stabiliser look-ahead: lets the frames still in the ring reach the encoder (the
+    // frames that keep arriving push them out; they are not encoded themselves). Blocks, bounded by the window
+    // plus a margin; returns at once when the recording has no look-ahead. Any thread; call before the stop.
+    void drainLookahead() noexcept;
     void clearPairing() noexcept;
 
     void setDisplayRotationDegrees(int value) noexcept { displayRotationDegrees_ = value; }
@@ -159,6 +169,9 @@ class FrameSubmitCoordinator final {
     void setHighlightReconstructionEnabled(bool enabled) noexcept { highlightReconstructionEnabled_ = enabled; }
     void setDistortionCorrectionEnabled(bool enabled) noexcept {
         distortionCorrectionEnabled_.store(enabled, std::memory_order_relaxed);
+    }
+    [[nodiscard]] bool distortionCorrectionEnabled() const noexcept {
+        return distortionCorrectionEnabled_.load(std::memory_order_relaxed);
     }
     void setHighlightMethod(uint32_t method, float threshold, float compression) noexcept {
         highlightMethod_ = method;
@@ -292,6 +305,13 @@ class FrameSubmitCoordinator final {
     // not flash dark while they pass through.
     float previewPostGain(const rawrcam::metadata::FrameMetadataSnapshot& metadata);
     void submitSplitVideoAndMonitor(const SubmitParams& params, const AcquiredSubmit& acquired, bool& submitted);
+    // Rawr 17U fork: while a look-ahead recording renders a frame from 0.17 s ago, the viewfinder shows the live
+    // frame through the preview pass (stabilised in real time), as the stock camera does. Submitted last, it carries
+    // the slot fence. debug.rawr.live_monitor 0: the delayed recorded frame, as before.
+    void submitLiveMonitor(const SubmitParams& params, const AcquiredSubmit& acquired);
+    [[nodiscard]] static bool liveMonitorEnabled() noexcept;
+    // Stabiliser look-ahead ring for the current recording, or nullptr when off (video/VideoLookahead.h).
+    rawrcam::video::VideoLookahead* lookaheadForRecording();
     // Sets submitted=true once the queue submit succeeds; a later present
     // failure still leaves the slot submitted (recovered by fence retire).
     void submitAndPresent(const SubmitParams& params, const AcquiredSubmit& acquired, const RecordedSubmit& recorded,
@@ -348,6 +368,45 @@ class FrameSubmitCoordinator final {
     std::string lastSubmitFailure_;
     uint64_t repeatedSubmitFailures_ = 0;
     RawCpuUploadPool cpuUpload_;
+    // Stabiliser look-ahead (debug.rawr.stab_lookahead): latched per recording (videoOutput_->startedAtNs()).
+    std::unique_ptr<rawrcam::video::VideoLookahead> lookahead_;
+    int64_t lookaheadRecording_ = -1;
+    bool lookaheadFailed_ = false;
+    int64_t lookaheadLastRow0Ns_ = 0;
+    double lookaheadIntervalNs_ = 0.0;  // smoothed frame interval: sizes the look-ahead window
+    int lookaheadIntervalRejects_ = 0;  // consecutive intervals rejected as dropped frames
+    uint32_t lookaheadIdleFrames_ = 0;  // frames since the last recorded one (frees the ring)
+    void releaseLookahead() noexcept;
+    // Stop drain (drainLookahead): 0 none, 1 requested, 2 draining up to lookaheadDrainLastPts_, 3 done.
+    std::mutex lookaheadDrainMutex_;
+    std::condition_variable lookaheadDrainCv_;
+    std::atomic<int> lookaheadDrain_{0};
+    std::atomic<int64_t> lookaheadDrainBudgetNs_{0};  // > 0 while a recording runs with a ring
+    uint64_t lookaheadDrainLastPts_ = 0;
+    bool lookaheadDrained_ = false;  // the stop point was reached: later ring output is not encoded
+    // Rawr 17U fork: warm-up frames pushed so far in this recording, and whether the next frame is one too. While
+    // the ring fills the viewfinder keeps its last picture (acquireSubmitSlot): showing the live warm-up frames
+    // and then the delayed ones replayed the first 0.17 s and snapped by the warp difference at the switch.
+    uint32_t lookaheadWarmupFrames_ = 0;
+    bool lookaheadHoldMonitor_ = false;
+    bool liveMonitorPass_ = false;  // recordSubmitCommands is rendering the live viewfinder of a recording frame
+    bool liveMonitorFenceQueued_ = false;  // submitLiveMonitor queued the slot fence (its failure path must not)
+    // Image-motion tracker (debug.rawr.img_motion): ring thumbnails waiting for their frame's fence, and the worker.
+    struct PendingThumb {
+        const rawrcam::video::VideoLookahead* ring = nullptr;
+        uint32_t slot = 0;
+        VkFence fence = VK_NULL_HANDLE;
+        int64_t row0Ns = 0;
+        uint64_t seq = 0;
+    };
+    std::deque<PendingThumb> pendingThumbs_;
+    uint64_t thumbSeq_ = 0;
+    std::unique_ptr<rawrcam::video::ImageMotionWorker> imageMotion_;
+    void drainThumbnails() noexcept;
+    // VIDEO_START_DIAG (submit): the first 1.5 s of each recording.
+    int64_t startDiagRecording_ = -1, startDiagBeginNs_ = 0, startDiagLastNs_ = 0, lookaheadBuildMs_ = -1;
+    bool startDiagDone_ = true;
+    std::string startDiagLine_;
     // RAW16 through GLES when the driver's Vulkan refuses the camera buffer (vulkan/GlesRawBridge.h).
     rawrcam::vulkan::GlesRawBridge bridge_;
     // Set in configure(), read and cleared on the ingest thread.

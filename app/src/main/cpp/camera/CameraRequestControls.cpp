@@ -1,3 +1,4 @@
+#include <sys/system_properties.h>
 #include "camera/CameraRequestControls.h"
 
 #include <camera/NdkCameraMetadataTags.h>
@@ -12,6 +13,8 @@
 #include "camera/CameraWorkarounds.h"
 #include "camera/CameraRequestCadence.h"
 #include "camera/StillFocus.h"
+#include "geometry/Stabilizer.h"
+#include "geometry/StabilizerTuning.h"
 #include "camera/ViewfinderExposure.h"
 #include "camera/WhiteBalanceMath.h"
 #include "color/WbDisplayEstimate.h"
@@ -316,7 +319,13 @@ CameraControlApplyResult applyCameraControlState(CameraRequest* request, const C
     else
         (void)request->setU8(ACAMERA_STATISTICS_FACE_DETECT_MODE, 1, &faceDetect);
 
-    const uint8_t ois = (state.capabilities.oisSupported && state.oisEnabled)
+    // The app turns OIS off while the gyro stabilisation is applied to recorded frames (OIS + full EIS doubled the
+    // fine jitter): CaptureSettingsSync, StabilizerState.applied.
+    // Optical + image stabilisation (geometry/ImagePath.h) keeps OIS on: the app's setting does that through
+    // oisEnabled (CaptureSettingsSync, respecting the OIS setting); debug.rawr.img_stab=1 forces it for tests.
+    char imgStabValue[PROP_VALUE_MAX] = {};
+    const bool imgStab = __system_property_get("debug.rawr.img_stab", imgStabValue) > 0 && imgStabValue[0] == '1';
+    const uint8_t ois = (state.capabilities.oisSupported && (state.oisEnabled || imgStab))
                             ? ACAMERA_LENS_OPTICAL_STABILIZATION_MODE_ON
                             : ACAMERA_LENS_OPTICAL_STABILIZATION_MODE_OFF;
     (void)request->setU8(ACAMERA_LENS_OPTICAL_STABILIZATION_MODE, 1, &ois);

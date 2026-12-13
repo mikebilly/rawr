@@ -154,6 +154,7 @@ class NativeVideoRecorder(private val context: Context, private val preview: Raw
     private var settings = Settings()
     private var displayName = ""
     private var gyroLog: GyroflowLogger? = null
+    private var stabDiag = false
     override val isRecording: Boolean get() = handle != 0L
     override val outputUri: Uri? get() = uri
 
@@ -230,6 +231,10 @@ class NativeVideoRecorder(private val context: Context, private val preview: Raw
             if (request.gyroflowLog) {
                 gyroLog = GyroflowLogger(context).takeIf { it.start(displayName, "RAWR ${BuildConfig.VERSION_NAME}") }
             }
+            // Rawr 17U fork: stabilisation diagnostic log (Settings > Video encoder > Stabilisation lab).
+            stabDiag = StabilizerSensor.lab(context).diagLog && runCatching {
+                NativeStabilizer.diagBegin(stabDiagHeader(request.width, request.height, fps))
+            }.isSuccess
             surface = engine.nativeSurface(handle)
             check(preview.setVideoSurface(surface, request.width, request.height, request.bitDepth, fps)) {
                 "GPU encoder surface unavailable at ${request.width}×${request.height}"
@@ -262,6 +267,7 @@ class NativeVideoRecorder(private val context: Context, private val preview: Raw
         } catch (error: Throwable) {
             gyroLog?.abort()
             gyroLog = null
+            abortStabDiag()
             runCatching { preview.setVideoSurface(null) }
             runCatching { preview.endVideoFps() }
             surface?.release()
@@ -331,6 +337,9 @@ class NativeVideoRecorder(private val context: Context, private val preview: Raw
         if (active == 0L) return
         var failure: Throwable? = null
         try {
+            // Audio ends at the stop press; detaching the surface may first finish the stabiliser look-ahead's
+            // buffered frames (native drains them), which takes a few hundred ms.
+            runCatching { engine.nativeMarkStop(active) }
             val detached = preview.setVideoSurface(null)
             // nativeStop frees the recorder whatever happens next: never hand this handle out again.
             handle = 0L
@@ -344,6 +353,7 @@ class NativeVideoRecorder(private val context: Context, private val preview: Raw
             uri?.let(outputStore::publish)
             append(JSONObject().put("event", "published"))
             saveGyroLog(result.optJSONObject("stats"))
+            saveStabDiag(result.optJSONObject("stats"))
             index?.delete()
             // A back-to-back recording finds the encoder already configured for the same
             // window and settings: the pool rebuilds it off the stop path, so the shutter
@@ -357,6 +367,7 @@ class NativeVideoRecorder(private val context: Context, private val preview: Raw
         } finally {
             gyroLog?.abort()
             gyroLog = null
+            abortStabDiag()
             if (handle != 0L) {
                 runCatching { engine.nativeStop(handle) }
                 handle = 0L
@@ -366,6 +377,59 @@ class NativeVideoRecorder(private val context: Context, private val preview: Raw
             surface = null
         }
         if (failure != null) throw requireNotNull(failure)
+    }
+
+    private fun stabDiagHeader(width: Int, height: Int, fps: Int): String {
+        val mode = StabilizerSensor.mode(context)
+        val lab = StabilizerSensor.effectiveLab(context) ?: StabilizerSensor.lab(context)
+        val crop = StabilizerSensor.lab(context).cropZoom.takeIf { it > 0f } ?: StabilizerSensor.zoomFactor(mode)
+        return buildString {
+            append("# device=${Build.MANUFACTURER} ${Build.MODEL} (${Build.DEVICE}) android=${Build.VERSION.RELEASE} ")
+            append("build=${Build.DISPLAY}\n")
+            append("# app=RAWR ${BuildConfig.VERSION_NAME} debug=${BuildConfig.DEBUG}\n")
+            append("# video=${width}x${height}@$fps name=$displayName codec=${VideoCodecSettings.codec.label}\n")
+            append("# stab mode=$mode tau=${StabilizerSensor.smoothingSeconds(mode)} crop=$crop ")
+            append("horizon=${StabilizerSensor.levelHorizon(context)} active=${StabilizerState.active.value} ")
+            append("ois_requested=${StabilizerState.ois.value}\n")
+            append("# lab wide_roll=${lab.wideRoll} lookahead=${lab.lookaheadFrames} la_cap_ms=${lab.lookaheadCapMs} ")
+            append("gyro_offset_us=${lab.gyroOffsetUs} video_ae_responsive=${lab.videoAeResponsive}\n")
+            append("# boot_ns_at_start=${SystemClock.elapsedRealtimeNanos()} ")
+            append("monotonic_ns_at_start=${System.nanoTime()}\n")
+        }
+    }
+
+    /** Saves the stabilisation diagnostic log beside the Gyroflow log (<name>.stab.csv); never fails the recording. */
+    private fun saveStabDiag(stats: JSONObject?) {
+        if (!stabDiag) return
+        stabDiag = false
+        val bytes = runCatching { NativeStabilizer.diagFinish() }.getOrNull()
+        val video = uri
+        if (bytes == null || bytes.isEmpty() || video == null) {
+            append(JSONObject().put("event", "stabDiag").put("saved", false))
+            return
+        }
+        val file = File.createTempFile("stabdiag_", ".csv", context.cacheDir)
+        runCatching {
+            file.outputStream().use { out ->
+                stats?.let {
+                    out.write(("# stats firstVideoPtsUs=${it.optLong("firstVideoPtsUs", -1)} " +
+                        "lastVideoPtsUs=${it.optLong("lastVideoPtsUs", -1)} " +
+                        "lastFileVideoPtsUs=${it.optLong("lastFileVideoPtsUs", -1)} " +
+                        "frames=${it.optLong("frames", -1)}\n").toByteArray())
+                }
+                out.write(bytes)
+            }
+            outputStore.saveSidecar(video, settings.saveLocationId,
+                displayName.substringBeforeLast('.', displayName) + ".stab.csv", file)
+        }.onSuccess { append(JSONObject().put("event", "stabDiag").put("saved", true).put("uri", it.toString())) }
+            .onFailure { append(JSONObject().put("event", "stabDiag").put("saved", false).put("error", it.toString())) }
+        file.delete()
+    }
+
+    private fun abortStabDiag() {
+        if (!stabDiag) return
+        stabDiag = false
+        runCatching { NativeStabilizer.diagFinish() }
     }
 
     /** The video is saved; a failed gyro log never fails the recording, the journal notes it. */

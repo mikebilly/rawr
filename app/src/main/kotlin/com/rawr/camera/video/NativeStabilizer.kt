@@ -3,33 +3,44 @@ package com.rawr.camera.video
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 
-/** JNI side of the gyro video stabilisation (app/src/main/cpp/geometry/Stabilizer.h). */
+/** JNI side of the 3D quaternion gyro video stabilisation (app/src/main/cpp/geometry/Stabilizer.h). */
 internal object NativeStabilizer {
     init {
         System.loadLibrary("rawrcam_native")
     }
 
     external fun setEnabled(enabled: Boolean)
-    /** Horizon levelling: the recorder zooms 1.1x to 1.25x (room for a 9 degree turn) and turns by the tilt from level before shifting. */
-    external fun setLevelHorizon(enabled: Boolean)
-    /** Rawr 17U fork: Strong zooms 1.1x whenever the frame turns, for more room to move it (without Level horizon too). */
-    external fun setStrongZoom(enabled: Boolean)
-    /** The shake (corrected) and the camera's integrated turn (raw, for the RawrStab trace), radians. */
-    external fun push(timeNs: Long, pitch: Float, yaw: Float, roll: Float, rawPitch: Float, rawYaw: Float, rawRoll: Float)
-    /** Room of the current recording as angles {x, y, roll} in radians; zeros when there is none. */
+    /** Rawr 17U fork: Optical + image stabilisation (cpp geometry/ImagePath.h); debug.rawr.img_stab overrides. */
+    external fun setImageStab(on: Boolean)
+    external fun configure(smoothingSeconds: Float, levelHorizon: Boolean, zoom: Float)
+    external fun pushGyro(timeNs: Long, gx: Float, gy: Float, gz: Float)
+    external fun pushGravity(timeNs: Long, gx: Float, gy: Float, gz: Float)
     external fun room(): FloatArray
+    external fun setTuning(
+        wideRoll: Boolean,
+        lookaheadFrames: Int,
+        oisDiagnostics: Boolean,
+        videoAeResponsive: Boolean,
+        gyroOffsetUs: Int,
+        lookaheadCapMs: Int
+    )
     /**
-     * Rawr 17U fork: the lens OIS can be off - the last recorded frame got the stabilisation, or no take has run since
-     * it was switched on. Kept between takes, so OIS goes off already in the viewfinder (Dec 15: going off a quarter
-     * second into the take, the lens re-centring showed as a jump).
+     * What is used: {wideRoll, lookaheadFrames, oisDiagnostics, videoAeResponsive, gyroOffsetUs, lookaheadCapMs};
+     * adb properties win.
      */
+    external fun effectiveTuning(): IntArray
+    /** Rawr 17U fork: starts the stabilisation diagnostic log of a recording (geometry/StabilizerDiag.h). */
+    external fun diagBegin(header: String)
+    /** Ends it: the CSV as UTF-8 bytes, or null when none ran. */
+    external fun diagFinish(): ByteArray?
+    /** Rawr 17U fork: the stabilisation was applied to a recorded frame in the last half second. */
     external fun applied(): Boolean
 }
 
 /**
- * True while the gyro stabilisation runs (video mode, Stabilisation on). The lens OIS is turned off meanwhile
- * (integration/CaptureSettingsSync): the gyro sees the hand's whole turn, but with OIS on the lens has already taken
- * out most of the tremor, so correcting it again doubled it (17U test, Nov 2026). The saved OIS preference is kept.
+ * True while the gyro stabilisation actively owns sensor motion (video mode with spare sensor margin, Stabilisation on).
+ * Hardware lens OIS is turned off meanwhile (integration/CaptureSettingsSync) so OIS and gyro never double-correct;
+ * modes without spare sensor margin (e.g. Open Gate) keep hardware OIS active.
  */
 object StabilizerState {
     private val activeFlow = MutableStateFlow(false)
@@ -37,16 +48,21 @@ object StabilizerState {
     internal fun setActive(on: Boolean) { activeFlow.value = on }
 
     /**
-     * Rawr 17U fork: the stabilisation is really being applied to the recording (not just set on): the full
-     * processing path and zoom-following recordings leave it no room, and turning OIS off there left neither
-     * (reported by Internet Explorer on Telegram). OIS goes off only while this is true. It follows the last recorded
-     * frame and stays between takes (true until a take shows otherwise), so OIS is already off before REC.
+     * Rawr 17U fork: the stabilisation is really being applied (not just set on): no-margin and
+     * zoomed-in recordings leave it no room, and turning OIS off there left neither (reported by Internet
+     * Explorer on Telegram). OIS goes off only while this is true. The stabilised idle viewfinder counts too, so OIS
+     * is already off before REC (no jump as a take starts).
      */
     private val appliedFlow = MutableStateFlow(false)
     val applied: StateFlow<Boolean> = appliedFlow
     internal fun setApplied(on: Boolean) { appliedFlow.value = on }
 
     /** Rawr 17U fork: the lens OIS as last requested (CaptureSettingsSync), for the recording line's STAB value. */
+    /** Rawr 17U fork: Optical + image stabilisation is chosen: OIS stays on while the stabilisation is applied. */
+    private val imageStabFlow = MutableStateFlow(true)
+    val imageStab: StateFlow<Boolean> = imageStabFlow
+    internal fun setImageStab(on: Boolean) { imageStabFlow.value = on }
+
     private val oisFlow = MutableStateFlow(true)
     val ois: StateFlow<Boolean> = oisFlow
     fun setOis(on: Boolean) { oisFlow.value = on }

@@ -620,21 +620,35 @@ internal fun StabilizerEffect(isVideo: Boolean, openGate: Boolean = false) {
     var levelHorizon by androidx.compose.runtime.remember {
         androidx.compose.runtime.mutableStateOf(com.rawr.camera.video.StabilizerSensor.levelHorizon(context))
     }
+    var resumed by androidx.compose.runtime.remember {
+        androidx.compose.runtime.mutableStateOf(false)
+    }
     androidx.lifecycle.compose.LifecycleResumeEffect(Unit) {
         mode = com.rawr.camera.video.StabilizerSensor.mode(context)
         levelHorizon = com.rawr.camera.video.StabilizerSensor.levelHorizon(context)
-        onPauseOrDispose { }
+        resumed = true
+        onPauseOrDispose { resumed = false }
     }
     // Dock layout: the STAB cell changes the mode on the capture screen.
     val cellMode = DockLayout.stabMode
     androidx.compose.runtime.LaunchedEffect(cellMode) { if (cellMode >= 0) mode = cellMode }
     val sensor = androidx.compose.runtime.remember { com.rawr.camera.video.StabilizerSensor(context) }
-    androidx.compose.runtime.DisposableEffect(isVideo, mode, levelHorizon, openGate) {
-        // Rawr 17U fork: Open Gate gets its room from a crop (video/VideoStabCrop, 1:1 pixels), so Strong does not
-        // zoom 1.1x there.
-        sensor.configure(isVideo && mode > 0, com.rawr.camera.video.StabilizerSensor.smoothingSeconds(mode), levelHorizon,
-            strongZoom = mode >= 2 && !openGate)
-        com.rawr.camera.video.VideoStabCrop.setMode(if (isVideo && sensor.available) mode else 0)
+    // RAW video records sensor frames with no warp: the stabiliser stays off so OIS keeps the user's setting.
+    val rawCodec = com.rawr.camera.video.VideoCodecSettings.codec == com.rawr.camera.video.VideoCodecSettings.Codec.Raw
+    androidx.compose.runtime.LaunchedEffect(resumed, isVideo, mode, levelHorizon, rawCodec, openGate) {
+        sensor.configure(
+            resumed && isVideo && mode > 0 && !rawCodec,
+            com.rawr.camera.video.StabilizerSensor.smoothingSeconds(mode),
+            levelHorizon,
+            // Open Gate gets its room from a crop (video/VideoStabCrop, 1:1 pixels), so the stabilisation does not
+            // zoom there.
+            if (openGate) 1f else com.rawr.camera.video.StabilizerSensor.zoomFactor(mode)
+        )
+    }
+    androidx.compose.runtime.LaunchedEffect(isVideo, mode, rawCodec) {
+        com.rawr.camera.video.VideoStabCrop.setMode(if (isVideo && sensor.available && !rawCodec) mode else 0)
+    }
+    androidx.compose.runtime.DisposableEffect(Unit) {
         onDispose { sensor.close() }
     }
 }

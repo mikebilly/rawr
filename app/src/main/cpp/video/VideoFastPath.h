@@ -9,6 +9,7 @@
 
 #include <tonemap/TonemapEngine.h>
 
+#include "geometry/Stabilizer.h"
 #include "imaging/FrameLimits.h"
 #include "video_pipeline/VideoDemosaic.h"
 #include "vulkan/ImageResources.h"
@@ -26,8 +27,8 @@ class VideoFastPath final {
     static constexpr uint32_t kSlots = rawrcam::imaging::kRealtimeFramesInFlight;
 
     // tenBit: P010 encoder input, otherwise NV12.
-    // half (Rawr 17U fork): the output is the source reduced 2x in the pass itself (1080p from the 4K crop); no
-    // turned variant then.
+    // half (Rawr 17U fork): the output is the source reduced 2x in the pass itself (1080p from the 4K crop), with its
+    // own warped variants.
     VideoFastPath(VkPhysicalDevice physical, VkDevice device, uint32_t width, uint32_t height, bool tenBit,
                   bool half = false);
     bool half() const noexcept { return half_; }
@@ -35,15 +36,11 @@ class VideoFastPath final {
     VideoFastPath(const VideoFastPath&) = delete;
     VideoFastPath& operator=(const VideoFastPath&) = delete;
 
-    // Stabilisation for one frame. With turn: rotation (cos and sin times a zoom scale <= 1) about the record crop's
-    // centre, then a sub-pixel shift, in the turned shader variant. Without: shiftX/Y are even crop shifts.
-    struct Warp {
-        float cosAngle = 1.0f, sinAngle = 0.0f, shiftX = 0.0f, shiftY = 0.0f;
-        bool turn = false;  // turned/zoomed variant (horizon levelling); otherwise an even crop shift
-        // Rawr 17U fork, rolling shutter (turned variant only): each sensor row's extra shift, per row away from
-        // rsCentreRow (the row read at the frame's stabilisation time), in sensor pixels.
-        float rsPerRowX = 0.0f, rsPerRowY = 0.0f, rsCentreRow = 0.0f;
-    };
+    // Stabilisation for one frame (geometry/Stabilizer.h, Rawr 17U fork, mikebilly): with a sub-pixel plan, the 3D
+    // homography per rolling-shutter slice in the warped variant (the turned one, wider, for horizon levelling);
+    // otherwise evenShiftX/Y move the crop.
+    using Warp = rawrcam::geometry::StabilizerWarpPlan;
+    bool warpAvailable() const noexcept { return warpPipeline_ != VK_NULL_HANDLE; }
     bool turnAvailable() const noexcept { return turnPipeline_ != VK_NULL_HANDLE; }
 
     // Rawr 17U fork: film in video inside this pass. A small pass bins the RAW into a [width]x[height] linear,
@@ -112,7 +109,8 @@ class VideoFastPath final {
     VkDescriptorSetLayout setLayout_ = VK_NULL_HANDLE;
     VkPipelineLayout pipelineLayout_ = VK_NULL_HANDLE;
     VkPipeline pipeline_ = VK_NULL_HANDLE;
-    VkPipeline turnPipeline_ = VK_NULL_HANDLE;   // turn and zoom (horizon levelling)
+    VkPipeline warpPipeline_ = VK_NULL_HANDLE;   // stabilisation warp: 3D homography + rolling shutter
+    VkPipeline turnPipeline_ = VK_NULL_HANDLE;   // the same with a wider tile ring (horizon levelling: turn and zoom)
     VkPipeline filmPipeline_ = VK_NULL_HANDLE;     // RAW -> YUV with the film sampled (film mode)
     VkPipeline filmTurnPipeline_ = VK_NULL_HANDLE;  // the same, turned and zoomed (film with horizon levelling)
     VkPipeline filmLowPipeline_ = VK_NULL_HANDLE;  // RAW -> the small image the engine films
