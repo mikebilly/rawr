@@ -194,7 +194,58 @@ std::optional<VideoFastPath::Warp> VideoRecorder::computeStabilizerWarp(bool fas
     // (y = -sx/f, x = sy/f), as the solver. A frame not measured yet keeps the gyro correction (state 3, logged).
     float imgCorrX = 0.0f, imgCorrY = 0.0f;
     int imgState = 0;
-    if (const auto img = imageStabSettings(); img.on && motion.valid && geom.focalPx > 0.0f) {
+    if (const auto img = imageStabSettings(); img.on && img.algo == 2 && motion.valid && geom.focalPx > 0.0f) {
+        // Algorithm 2 (tuned offline on the Dec 13 clips, tmp/sim): the virtual camera is a critically damped
+        // follower of the centred mean of the measured path. It stiffens when the look-ahead says the path is about
+        // to need more of the crop's room than `lo` (so it follows slow sway early and keeps room for the footstep
+        // shake: no edge jerks), and is pulled gently toward the actual camera (`center`, keeps the subject
+        // centred). Roll has its own follower and room; its corner use is taken from the translation room.
+        static ImageStabFollower follower;
+        float logR = 0.0f, logUseX = 0.0f, logUseY = 0.0f;
+        if (const auto win = imagePathLog().window(timing.row0MidExposureNs, img.look)) {
+            const auto c = follower.step(*win, query.midTimeNs, 0.5f * float(geom.sourceWidth),
+                                         0.5f * float(geom.sourceHeight), marginX, marginY, geom.stabZoom, img);
+            const float corrR = c.r;
+            logR = c.r;
+            logUseX = c.useX;
+            logUseY = c.useY;
+            imgCorrX = c.x * img.kx;
+            imgCorrY = c.y * img.ky;
+            imgState = win->measured ? 1 : 2;
+            const Vec3 mid = motion.sliceQuats[kStabilizerSlices / 2].logMap();
+            const float readoutFrames =
+                float(std::max<int64_t>(0, query.rowEndTimeNs - query.rowStartTimeNs)) / std::max(1.0f, win->frameNs);
+            for (std::size_t k = 0; k < kStabilizerSlices; ++k) {
+                const Vec3 rv = motion.sliceQuats[k].logMap();
+                float cx = imgCorrX, cy = imgCorrY;
+                if (img.rollingShutter == 2) {
+                    const float frac = float(k) / float(kStabilizerSlices - 1) - 0.5f;
+                    cx += win->vx * frac * readoutFrames * img.kx;
+                    cy += win->vy * frac * readoutFrames * img.ky;
+                }
+                Vec3 out{};
+                out.y = -cx / geom.focalPx;
+                out.x = cy / geom.focalPx;
+                if (img.rollingShutter == 1) {
+                    out.x += rv.x - mid.x;
+                    out.y += rv.y - mid.y;
+                }
+                out.z = img.roll == 2 ? -corrR * img.kr : (img.roll == 1 ? rv.z : 0.0f);
+                motion.sliceQuats[k] = Quat::expMap(out);
+            }
+            motion.midShake = motion.sliceQuats[kStabilizerSlices / 2].logMap();
+        } else {
+            imgState = 3;
+        }
+        auto& diag = stabilizerDiag();
+        if (diag.active()) {
+            char row[128];
+            std::snprintf(row, sizeof row, "I,%lld,%.2f,%.2f,%d,%.5f,%.3f,%.3f",
+                          static_cast<long long>(timing.row0MidExposureNs), imgCorrX, imgCorrY, imgState, logR,
+                          logUseX, logUseY);
+            diag.vendor(row);
+        }
+    } else if (img.on && motion.valid && geom.focalPx > 0.0f) {
         static uint32_t lastRun = ~0u;
         static float slowX = 0.0f, slowY = 0.0f, slowR = 0.0f;
         static float fuseX = 0.0f, fuseY = 0.0f, fuseR = 0.0f;  // low-passed (gyro path - image path)

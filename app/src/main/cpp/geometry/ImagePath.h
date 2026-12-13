@@ -22,6 +22,14 @@
 //                         smooth path follows instead of the crop solver scaling the whole warp down (walking)
 //   debug.rawr.img_hold   1: a frame without a usable measurement keeps the last measured speed (decaying)
 //                         instead of counting as no motion (default 1)
+//   debug.rawr.img_algo   2 (default): look-ahead adaptive follower (tuned offline on the Dec 13 clips: walking
+//                         footstep shake 2.5-10 Hz at or below the stock camera's, roll 3-5x lower than algo 1);
+//                         1: the round-2/3 smoother (centred mean + one-pole + tanh limit, gyro fusion)
+//   algo 2 knobs: img_tau_ms (default 250) follower time constant; img_taur_ms (600) roll's; img_adapt (100 %)
+//                         how strongly a look-ahead that needs the crop's room stiffens the follower; img_lo (65 %)
+//                         room use where that starts; img_lin (95 %) linear share of the soft limit; img_center
+//                         (100 = 1.0/s) pull of the virtual camera toward the actual one (keeps the subject
+//                         centred); img_rroom (40 = 4.0 deg) roll room; img_clamp (90 %) share of the crop's room
 
 #include <sys/system_properties.h>
 
@@ -32,6 +40,7 @@
 #include <cstdlib>
 #include <deque>
 #include <mutex>
+#include <cmath>
 #include <optional>
 
 namespace rawrcam::geometry {
@@ -47,6 +56,10 @@ struct ImageStabSettings {
     float crossoverMs = 400.0f;
     float clamp = 0.8f;
     bool hold = true;
+    int algo = 2;
+    float taurMs = 600.0f;
+    float adapt = 1.0f, lo = 0.65f, lin = 0.95f, center = 1.0f;
+    float rollRoomRad = 0.0698f;
 };
 
 [[nodiscard]] inline ImageStabSettings imageStabSettings() noexcept {
@@ -70,13 +83,21 @@ struct ImageStabSettings {
         cached.kx = float(std::clamp(readInt("debug.rawr.img_kx", 100), -300, 300)) / 100.0f;
         cached.ky = float(std::clamp(readInt("debug.rawr.img_ky", 100), -300, 300)) / 100.0f;
         cached.kr = float(std::clamp(readInt("debug.rawr.img_kr", 100), -300, 300)) / 100.0f;
-        cached.tauMs = float(std::clamp(readInt("debug.rawr.img_tau_ms", 1000), 100, 20000));
-        cached.crossoverMs = float(std::clamp(readInt("debug.rawr.img_xover_ms", 400), 0, 5000));
-        cached.look = std::clamp(readInt("debug.rawr.img_look", 6), 0, 9);
-        cached.minConfidence = float(std::clamp(readInt("debug.rawr.img_conf", 50), 0, 100)) / 100.0f;
+        cached.algo = std::clamp(readInt("debug.rawr.img_algo", 2), 1, 2);
+        const bool v2 = cached.algo == 2;
+        cached.tauMs = float(std::clamp(readInt("debug.rawr.img_tau_ms", v2 ? 250 : 1000), 50, 20000));
+        cached.taurMs = float(std::clamp(readInt("debug.rawr.img_taur_ms", 600), 50, 20000));
+        cached.adapt = float(std::clamp(readInt("debug.rawr.img_adapt", 100), 0, 300)) / 100.0f;
+        cached.lo = float(std::clamp(readInt("debug.rawr.img_lo", 65), 0, 95)) / 100.0f;
+        cached.lin = float(std::clamp(readInt("debug.rawr.img_lin", 95), 10, 100)) / 100.0f;
+        cached.center = float(std::clamp(readInt("debug.rawr.img_center", 100), 0, 1000)) / 100.0f;
+        cached.rollRoomRad = float(std::clamp(readInt("debug.rawr.img_rroom", 40), 0, 150)) / 10.0f * 0.017453293f;
+        cached.crossoverMs = float(std::clamp(readInt("debug.rawr.img_xover_ms", v2 ? 0 : 400), 0, 5000));
+        cached.look = std::clamp(readInt("debug.rawr.img_look", v2 ? 10 : 6), 0, 10);
+        cached.minConfidence = float(std::clamp(readInt("debug.rawr.img_conf", v2 ? 25 : 50), 0, 100)) / 100.0f;
         cached.rollingShutter = std::clamp(readInt("debug.rawr.img_rs", 2), 0, 2);
         cached.roll = std::clamp(readInt("debug.rawr.img_roll", 2), 0, 2);
-        cached.clamp = float(std::clamp(readInt("debug.rawr.img_clamp", 80), 0, 100)) / 100.0f;
+        cached.clamp = float(std::clamp(readInt("debug.rawr.img_clamp", v2 ? 90 : 80), 0, 100)) / 100.0f;
         cached.hold = readInt("debug.rawr.img_hold", 1) != 0;
     }
     return cached;
@@ -99,6 +120,17 @@ class ImagePathLog {
              float minConfidence, bool hold) {
         std::lock_guard<std::mutex> lock(mutex_);
         const bool usable = valid && confidence >= minConfidence;
+        if (!entries_.empty() && entries_.back().t != previousT && previousT > entries_.back().t &&
+            previousT - entries_.back().t < 300'000'000) {
+            // A gap (a thumbnail the worker could not take): bridge it at the held speed instead of restarting, so
+            // the frames the recorder has not rendered yet keep their path (no snap, no fallback).
+            const auto last = entries_.back();
+            const float frameNs = entries_.size() >= 2
+                                      ? float(last.t - entries_[entries_.size() - 2].t)
+                                      : 16'666'667.0f;
+            const float steps = std::max(1.0f, std::round(float(previousT - last.t) / std::max(1.0f, frameNs)));
+            entries_.push_back({previousT, last.x + lastDx_ * steps, last.y + lastDy_ * steps, last.r, false});
+        }
         if (entries_.empty() || entries_.back().t != previousT) {
             entries_.clear();
             ++run_;
@@ -174,11 +206,185 @@ class ImagePathLog {
         return s;
     }
 
+    // The path around the frame at t, one value per frame step k = -look..+look (index k + look): positions found by
+    // time (interpolated between neighbours when the frame itself has no entry) and, past the newest measured frame,
+    // extrapolated at the recent speed (a fixed window: no jumps when the worker runs a frame or two behind).
+    struct Window {
+        static constexpr int kMax = 10;
+        float x[2 * kMax + 1] = {}, y[2 * kMax + 1] = {}, r[2 * kMax + 1] = {};
+        int look = 0;
+        int future = 0;  // measured frames after t
+        uint32_t run = 0;
+        bool measured = false;
+        float vx = 0.0f, vy = 0.0f;   // px per frame at t (central difference)
+        float frameNs = 16'666'667.0f;
+    };
+    [[nodiscard]] std::optional<Window> window(int64_t t, int look) const {
+        std::lock_guard<std::mutex> lock(mutex_);
+        look = std::clamp(look, 0, Window::kMax);
+        const int n = int(entries_.size());
+        if (n < 2 || t < entries_.front().t - 2'000'000 || t > entries_.back().t + 2'000'000) return std::nullopt;
+        int index = n - 1;
+        while (index > 0 && entries_[size_t(index)].t > t + 2'000'000) --index;
+        // index: last entry at or before t (within 2 ms)
+        const auto& e = entries_[size_t(index)];
+        Window w;
+        w.look = look;
+        w.run = run_;
+        w.measured = e.measured;
+        const int lo = std::max(0, index - 1), hi = std::min(n - 1, index + 1);
+        w.frameNs = hi > lo ? float(entries_[size_t(hi)].t - entries_[size_t(lo)].t) / float(hi - lo) : 16'666'667.0f;
+        float base[3] = {e.x, e.y, e.r};
+        if (std::llabs(e.t - t) >= 2'000'000 && index + 1 < n) {  // between two entries: interpolate
+            const auto& f = entries_[size_t(index + 1)];
+            const float a = float(t - e.t) / float(std::max<int64_t>(1, f.t - e.t));
+            base[0] = e.x + (f.x - e.x) * a;
+            base[1] = e.y + (f.y - e.y) * a;
+            base[2] = e.r + (f.r - e.r) * a;
+        }
+        w.future = n - 1 - index;
+        // speed over the last few measured frames, for extrapolation
+        const int s0 = std::max(0, n - 4);
+        const float span = float(std::max(1, n - 1 - s0));
+        const float ex = (entries_[size_t(n - 1)].x - entries_[size_t(s0)].x) / span;
+        const float ey = (entries_[size_t(n - 1)].y - entries_[size_t(s0)].y) / span;
+        for (int k = -look; k <= look; ++k) {
+            const int i = index + k;
+            float px, py, pr;
+            if (i < 0) {
+                px = entries_.front().x;
+                py = entries_.front().y;
+                pr = entries_.front().r;
+            } else if (i >= n) {
+                const auto& b = entries_[size_t(n - 1)];
+                px = b.x + ex * float(i - (n - 1));
+                py = b.y + ey * float(i - (n - 1));
+                pr = b.r;
+            } else {
+                px = entries_[size_t(i)].x;
+                py = entries_[size_t(i)].y;
+                pr = entries_[size_t(i)].r;
+            }
+            if (k == 0) {
+                px = base[0];
+                py = base[1];
+                pr = base[2];
+            }
+            w.x[k + look] = px;
+            w.y[k + look] = py;
+            w.r[k + look] = pr;
+        }
+        if (look >= 1) {
+            w.vx = 0.5f * (w.x[look + 1] - w.x[look - 1]);
+            w.vy = 0.5f * (w.y[look + 1] - w.y[look - 1]);
+        }
+        return w;
+    }
+
    private:
     mutable std::mutex mutex_;
     std::deque<Entry> entries_;
     uint32_t run_ = 0;
     float lastDx_ = 0.0f, lastDy_ = 0.0f;
+};
+
+// Algorithm 2's virtual camera (debug.rawr.img_algo=2): a critically damped follower of the centred mean of the
+// measured path, stiffened when the look-ahead says the path is about to need more of the crop's room than `lo` (it
+// follows slow sway early and keeps room for the footstep shake: no edge jerks), pulled gently toward the actual
+// camera (`center`: keeps the subject centred). Roll has its own follower and room; its corner use comes off the
+// translation room. Returns the correction (path - virtual) in source px and rad. Tuned offline on the Dec 13 clips
+// (tmp/sim): walking 2.5-10 Hz shake at or below the stock camera's, roll 3-5x below algorithm 1.
+class ImageStabFollower {
+   public:
+    struct Out {
+        float x = 0.0f, y = 0.0f, r = 0.0f;
+        float useX = 0.0f, useY = 0.0f;  // look-ahead room use (1 = all of it)
+    };
+    Out step(const ImagePathLog::Window& win, int64_t midTimeNs, float halfW, float halfH, float marginX,
+             float marginY, float stabZoom, const ImageStabSettings& img) {
+        const int L = win.look, h = std::max(0, L / 2);
+        const float* X = win.x + L;
+        const float* Y = win.y + L;
+        const float* R = win.r + L;
+        float sx = 0, sy = 0, sr = 0;
+        for (int k = -h; k <= h; ++k) {
+            sx += X[k];
+            sy += Y[k];
+            sr += R[k];
+        }
+        sx /= float(2 * h + 1);
+        sy /= float(2 * h + 1);
+        sr /= float(2 * h + 1);
+        const bool restart =
+            win.run != run_ || lastT_ == 0 || midTimeNs < lastT_ || midTimeNs - lastT_ > 500'000'000;
+        const float dt =
+            restart ? win.frameNs * 1.0e-9f : std::clamp(float(midTimeNs - lastT_) * 1.0e-9f, 0.001f, 0.1f);
+        run_ = win.run;
+        lastT_ = midTimeNs;
+        const float wMax = 0.5f / dt;  // explicit integration stays stable
+        if (restart) {
+            posX_ = sx;
+            posY_ = sy;
+            velX_ = velY_ = 0;
+            posR_ = sr;
+            velR_ = 0;
+            wX_ = wY_ = 1000.0f / img.tauMs;
+        }
+        Out out;
+        if (img.roll == 2) {
+            const float w = std::min(1000.0f / img.taurMs, wMax);
+            velR_ += (w * w * (sr - posR_) - 2.0f * w * velR_) * dt;
+            posR_ += velR_ * dt;
+            const float dev = R[0] - posR_;
+            out.r = softLimit(dev, img.rollRoomRad, 0.8f);
+            posR_ += dev - out.r;
+        }
+        const float scale = 1.0f / std::clamp(stabZoom, 1.0f, 1.25f);
+        const float share = img.clamp > 0.0f ? img.clamp : 1.0f;
+        const float roomX = std::max(30.0f, halfW + marginX - scale * halfW - std::fabs(out.r) * halfH) * share;
+        const float roomY = std::max(30.0f, halfH + marginY - scale * halfH - std::fabs(out.r) * halfW) * share;
+        for (int k = 0; k <= L; ++k) {
+            const float tk = float(k) * dt;
+            out.useX = std::max(out.useX, std::fabs(X[k] - (posX_ + velX_ * tk)) / roomX);
+            out.useY = std::max(out.useY, std::fabs(Y[k] - (posY_ + velY_ * tk)) / roomY);
+        }
+        const auto stiffness = [&](float use) {
+            const float frac =
+                std::clamp(1.0f - img.adapt * (use - img.lo) / std::max(0.05f, 1.0f - img.lo), 0.1f, 1.0f);
+            return 1000.0f / (img.tauMs * frac);
+        };
+        wX_ += (stiffness(out.useX) - wX_) * 0.2f;
+        wY_ += (stiffness(out.useY) - wY_) * 0.2f;
+        const float wx = std::min(wX_, wMax), wy = std::min(wY_, wMax);
+        velX_ += (wx * wx * (sx - posX_) - 2.0f * wx * velX_) * dt;
+        velY_ += (wy * wy * (sy - posY_) - 2.0f * wy * velY_) * dt;
+        posX_ += velX_ * dt;
+        posY_ += velY_ * dt;
+        if (img.center > 0.0f) {
+            const float c = std::min(1.0f, img.center * dt);
+            posX_ += (sx - posX_) * c;
+            posY_ += (sy - posY_) * c;
+        }
+        const float devX = X[0] - posX_, devY = Y[0] - posY_;
+        out.x = softLimit(devX, roomX, img.lin);
+        out.y = softLimit(devY, roomY, img.lin);
+        posX_ += devX - out.x;
+        posY_ += devY - out.y;
+        return out;
+    }
+
+   private:
+    static float softLimit(float dev, float lim, float lin) {
+        lim = std::max(lim, 1.0e-6f);
+        const float l = lim * lin, ad = std::fabs(dev);
+        if (ad <= l) return dev;
+        const float rest = std::max(lim - l, 1.0e-6f);
+        return std::copysign(l + rest * std::tanh((ad - l) / rest), dev);
+    }
+    uint32_t run_ = ~0u;
+    int64_t lastT_ = 0;
+    float posX_ = 0, posY_ = 0, velX_ = 0, velY_ = 0, wX_ = 0, wY_ = 0;
+    float posR_ = 0, velR_ = 0;
 };
 
 inline ImagePathLog& imagePathLog() noexcept {
