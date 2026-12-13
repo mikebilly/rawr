@@ -24,7 +24,6 @@ import com.rawr.camera.settings.model.effectiveLensProfiles
 import com.rawr.camera.integration.NativeCaptureScreenController
 import com.rawr.camera.integration.RawPreviewCoordinator
 import com.rawr.camera.integration.StillCaptureCoordinator
-import com.rawr.camera.integration.tofDistanceForFocus
 import com.rawr.camera.model.FilmSimQuickState
 import com.rawr.camera.model.HighlightQuickMode
 import com.rawr.camera.model.RenderProfileQuickState
@@ -148,13 +147,7 @@ class CaptureViewModel(application: Application) : AndroidViewModel(application)
             onDngPublished = ::refreshLatestGalleryImage,
             gpsSnapshot = cameraLocation::snapshot,
             levelSnapshot = levelSensor::snapshot,
-            // The DNG records the ToF distance the viewfinder offers: none at the sky (tofDistanceForFocus).
-            ambientSnapshot = {
-                auxSensors.snapshot()?.let { reading ->
-                    val state = controller.state.value
-                    reading.copy(tofDistanceMm = tofDistanceForFocus(reading, state.focus, state.capabilities.manualFocus))
-                }
-            },
+            ambientSnapshot = auxSensors::snapshot,
             autoExposure = { controller.state.value.exposureControl.mode == com.rawr.camera.model.ExposureMode.Auto }
         )
     // Rawr 17U fork: the last lens of Photo and of Video (NativeCaptureScreenController).
