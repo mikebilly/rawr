@@ -27,6 +27,11 @@ void SingleFrameCaptureAcquisition::remosaicBlockCfaStillGpu(imaging::RawSnapsho
 }
 
 void SingleFrameCaptureAcquisition::remosaic(imaging::RawSnapshot& frame) {
+    // Rawr 17U fork, a quad "half" lens (1x 50>25 Q): the 50MP Q remosaic first, then the Bayer reduction below.
+    if (frame.metadata.cameraContext && quadHalfRequested(*frame.metadata.cameraContext)) {
+        remosaicBlockCfaStillGpu(frame);
+        frame.metadata.cameraContext = quadHalfBayerContext(*frame.metadata.cameraContext);
+    }
     if (!frame.metadata.cameraContext || !reducedRawRequested(*frame.metadata.cameraContext)) {
         remosaicBlockCfaStillGpu(frame);
         return;
@@ -193,7 +198,8 @@ SingleMatchedFrameResult SingleFrameCaptureAcquisition::processMatchedFrame(
                 try {
                     keepCroppedEdges(*deferred.frame);
                     if (deferred.frame->metadata.cameraContext &&
-                        reducedRawRequested(*deferred.frame->metadata.cameraContext)) remosaic(*deferred.frame);
+                        (reducedRawRequested(*deferred.frame->metadata.cameraContext) ||
+                         quadHalfRequested(*deferred.frame->metadata.cameraContext))) remosaic(*deferred.frame);
                     journal_.commit(deferred);
                 } catch (const std::exception& e) {
                     error = e.what();

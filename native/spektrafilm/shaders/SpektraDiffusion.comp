@@ -17,6 +17,14 @@ const uint kOpDownsampleUpsampleAccumulate = 10u;
 const uint kOpDownsampleGroupBlurX = 11u;
 const uint kOpDownsampleGroupBlurY = 12u;
 const uint kOpDownsampleGroupUpsampleAccumulate = 13u;
+// Realtime (video) diffusion: components blur on a reduced image and accumulate there (14) - the widest on a
+// coarser level first, which then seeds the finer level's sum; one full-resolution pass upsamples the sum and
+// resolves (15). Sums live in plane 1 of the reduced blur buffer at their own scale (the coarse level's plane 1
+// lies inside the fine level's plane 0, which this path leaves unused). componentIndex: bits 0-15 the first
+// component, bits 16-23 the coarse level's scale to seed from (0 = zero), bit 31 the first group (seed).
+const uint kOpReducedGroupBlurYAccumulate = 14u;
+const uint kOpReducedResolve = 15u;
+const uint kReducedFirstGroupBit = 0x80000000u;
 
 layout(std430, binding = 0) readonly buffer SourcePixels {
   vec4 sourcePixels[];
@@ -200,8 +208,10 @@ vec4 downsampleSource(uvec2 gid, uint scale) {
   float weightSum = 0.0;
   const uint baseX = (downsampleStartX(scale) + gid.x) * scale;
   const uint baseY = (downsampleStartY(scale) + gid.y) * scale;
-  for (uint y = 0u; y < scale; ++y) {
-    for (uint x = 0u; x < scale; ++x) {
+  // Above 8 (the realtime path's coarse level only) the block is sampled 4x4, not whole: its blurs are far wider.
+  const uint stride = scale > 8u ? scale / 4u : 1u;
+  for (uint y = stride / 2u; y < scale; y += stride) {
+    for (uint x = stride / 2u; x < scale; x += stride) {
       const uint fullX = min(baseX + x, fullWidthSafe() - 1u);
       const uint fullY = min(baseY + y, fullHeightSafe() - 1u);
       const uint sx = safeIndex(int(fullX) - int(params.tileOriginX), params.width);
@@ -408,6 +418,52 @@ void main() {
     }
     return;
   }
+  if (params.operation == kOpReducedGroupBlurYAccumulate) {
+    uvec2 gid;
+    if (!reducedGid(dispatchGid, gid)) {
+      return;
+    }
+    const uint groupCount = groupCountFromPacked(params._pad2);
+    const uint scale = downsampleScaleFromPacked(params._pad2);
+    const uint reducedWidth = downsampleWidth(scale);
+    const uint reducedHeight = downsampleHeight(scale);
+    if (gid.x >= reducedWidth || gid.y >= reducedHeight) {
+      return;
+    }
+    const uint planePixelCount = reducedWidth * reducedHeight;
+    const uint reducedIndex = gid.y * reducedWidth + gid.x;
+    const bool first = (params.componentIndex & kReducedFirstGroupBit) != 0u;
+    const uint firstComponent = params.componentIndex & 0xffffu;
+    const uint coarseScale = (params.componentIndex >> 16u) & 0xffu;
+    const uint sumIndex = groupedIndex(reducedIndex, 1u, planePixelCount);
+    vec3 accumulated = vec3(0.0);
+    if (!first) {
+      accumulated = loadDownsampleBlurPixel(sumIndex).rgb;
+    } else if (coarseScale > scale) {
+      const uint coarseWidth = downsampleWidth(coarseScale);
+      const uint coarseHeight = downsampleHeight(coarseScale);
+      const vec2 fullPos = (vec2(gid + uvec2(downsampleStartX(scale), downsampleStartY(scale))) + vec2(0.5)) * float(scale);
+      const vec2 coarsePos = fullPos / float(coarseScale) - vec2(0.5);
+      const ivec2 baseGlobal = ivec2(floor(coarsePos));
+      const ivec2 base = baseGlobal - ivec2(int(downsampleStartX(coarseScale)), int(downsampleStartY(coarseScale)));
+      const vec2 t = clamp(coarsePos - vec2(baseGlobal), vec2(0.0), vec2(1.0));
+      const vec4 c00 = sampleDownsampleBlur(base.x, base.y, 1u, coarseWidth, coarseHeight);
+      const vec4 c10 = sampleDownsampleBlur(base.x + 1, base.y, 1u, coarseWidth, coarseHeight);
+      const vec4 c01 = sampleDownsampleBlur(base.x, base.y + 1, 1u, coarseWidth, coarseHeight);
+      const vec4 c11 = sampleDownsampleBlur(base.x + 1, base.y + 1, 1u, coarseWidth, coarseHeight);
+      accumulated = mix(mix(c00, c10, t.x), mix(c01, c11, t.x), t.y).rgb;
+    }
+    float alpha = 1.0;
+    for (uint group = 0u; group < groupCount; ++group) {
+      const uint componentIndex = min(firstComponent + group, max(diffusionInfo.componentCount, 1u) - 1u);
+      const vec4 component = components[componentIndex];
+      const vec4 blurred = gaussianSampleDownsampleTempY(gid, componentIndex, group, scale, reducedWidth, reducedHeight);
+      accumulated += blurred.rgb * component.yzw;
+      alpha = blurred.a;
+    }
+    storeDownsampleBlurPixel(sumIndex, vec4(accumulated, alpha));
+    return;
+  }
   if (params.operation == kOpDownsampleBlurY || params.operation == kOpDownsampleGroupBlurY) {
     uvec2 gid;
     if (!reducedGid(dispatchGid, gid)) {
@@ -509,6 +565,29 @@ void main() {
       alpha = upsampled.a;
     }
     storeAccumPixel(index, vec4(accumulated, alpha));
+    return;
+  }
+  if (params.operation == kOpReducedResolve) {
+    const uint scale = downsampleScaleFromPacked(params._pad2);
+    const uint reducedWidth = downsampleWidth(scale);
+    const uint reducedHeight = downsampleHeight(scale);
+    const vec2 absoluteGid = vec2(gid + uvec2(params.tileOriginX, params.tileOriginY));
+    const vec2 reducedPos = (absoluteGid + vec2(0.5)) / float(scale) - vec2(0.5);
+    const ivec2 baseGlobal = ivec2(floor(reducedPos));
+    const ivec2 base = baseGlobal -
+      ivec2(int(downsampleStartX(scale)), int(downsampleStartY(scale)));
+    const vec2 t = clamp(reducedPos - vec2(baseGlobal), vec2(0.0), vec2(1.0));
+    const vec4 s00 = sampleDownsampleBlur(base.x, base.y, 1u, reducedWidth, reducedHeight);
+    const vec4 s10 = sampleDownsampleBlur(base.x + 1, base.y, 1u, reducedWidth, reducedHeight);
+    const vec4 s01 = sampleDownsampleBlur(base.x, base.y + 1, 1u, reducedWidth, reducedHeight);
+    const vec4 s11 = sampleDownsampleBlur(base.x + 1, base.y + 1, 1u, reducedWidth, reducedHeight);
+    const vec3 scattered = mix(mix(s00, s10, t.x), mix(s01, s11, t.x), t.y).rgb;
+    const vec4 raw = loadSourcePixel(index);
+    const float scatter = clamp(diffusionInfo.scatterFraction, 0.0, 0.99);
+    const vec3 resolved = mix(raw.rgb, scattered, scatter);
+    // componentIndex 1: straight to log density input (the RawToLog pass folded in).
+    storeDestinationPixel(index, vec4(params.componentIndex != 0u
+      ? log(max(resolved, vec3(0.0)) + vec3(1.0e-10)) * kLog10E : resolved, raw.a));
     return;
   }
   if (params.operation == kOpResolve) {

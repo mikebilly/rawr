@@ -1728,7 +1728,8 @@ struct NativeCameraController::Impl final : CameraEventSink {
              std::to_string(submitMs > 0 ? now - submitMs : -1) + " startAfterSubmitMs=" +
              std::to_string(submitMs > 0 ? frameStartMs - submitMs : -1) + " fromSensor=" +
              std::string(frameStartMs != now ? "1" : "0") + " ringTotalMs=" +
-             std::to_string(longExposureTotalMs.load(std::memory_order_relaxed)) + " framesLeft=" +
+             std::to_string(longExposureTotalMs.load(std::memory_order_relaxed)) + " nowMs=" + std::to_string(now) +
+             " endMs=" + std::to_string(longExposureEndMs.load(std::memory_order_relaxed)) + " framesLeft=" +
              std::to_string(framesLeft));
     }
     void cameraCaptureFailed(uint64_t callbackGeneration, int64_t frameNumber) override {
@@ -2008,6 +2009,9 @@ struct NativeCameraController::Impl final : CameraEventSink {
                 control.exposureMode = ExposureControlMode::Auto;
             }
             submitRepeatingLocked();
+        }
+        if (actions.manualWbSeeded) {
+            diag(std::string("CAMERA_WB_MANUAL_SEEDED sent=") + (submitRepeatingLocked() ? "1" : "0"));
         }
         if (actions.expectedStillFocus && actions.frame->optimizedStillRequestId) {
             const auto observed = actions.frame->focusDistanceDiopters;

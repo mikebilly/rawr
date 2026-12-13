@@ -141,6 +141,7 @@ class MainActivity : ComponentActivity() {
         com.rawr.camera.integration.LeitzRing.load(this)  // Rawr 17U fork: the Leitzphone's ring
         com.rawr.camera.video.VideoCodecSettings.load(this)  // Rawr 17U fork: HEVC or APV
         com.rawr.camera.lofic.LoficLensSwitch.load(this)  // Rawr 17U fork: the "1x LOFIC" lens is opt-in
+        com.rawr.camera.model.ComparisonLensSwitch.load(this)  // Rawr 17U fork: 1x 50>25, Tele 200>50 / 200>25 opt-in
         com.rawr.camera.lofic.LoficDngFormat.load(this)
         com.rawr.camera.ui.DockLayout.load(this)
         // Rawr 17U fork: the "1x LOFIC" lens says when the X17U LOFIC RAW module is not active.
@@ -508,6 +509,8 @@ class MainActivity : ComponentActivity() {
 
     override fun onResume() {
         super.onResume()
+        // Rawr 17U fork: opened as Android's camera (CameraIntentActivity): Photo, or Video for the video camera action.
+        CameraIntentRequest.take()?.let { captureViewModel.controller.dispatch(com.rawr.camera.architecture.SetCaptureMode(it)) }
         captureViewModel.foreground.resume(this)
         captureViewModel.setUiPresentationActive(true)
         // Rawr 17U fork: full screen (Settings > Display & Control): no status bar on the capture screen; a swipe

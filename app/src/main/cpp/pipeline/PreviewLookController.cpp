@@ -298,9 +298,20 @@ void PreviewLookController::clearFilmCache() {
     vkQueueWaitIdle(vulkanContext_.queue());
 }
 
+std::shared_ptr<spektrafilm_native::SpektraFilm> PreviewLookController::createVideoFilm(
+    const spektrafilm_native::FilmLook& look, uint32_t width, uint32_t height) const {
+    return prepareFilm(look, width, height, true).engine;
+}
+
 PreviewLookController::PreparedFilm PreviewLookController::prepareFilm(const spektrafilm_native::FilmLook& look,
-                                                                       uint32_t width, uint32_t height) const {
-    SESSION_LOGI("FILM_CREATE_BEGIN arena=%ux%u", filmArenaDim(width), filmArenaDim(height));
+                                                                       uint32_t width, uint32_t height,
+                                                                       bool fullFrameArena) const {
+    // Rawr 17U fork: a video engine's arena is the whole frame (16 px grid), the viewfinder's half the preview.
+    const auto arenaDim = [fullFrameArena](uint32_t d) {
+        return fullFrameArena ? ((std::max(1u, d) + kFilmArenaQuantum - 1u) / kFilmArenaQuantum) * kFilmArenaQuantum
+                              : filmArenaDim(d);
+    };
+    SESSION_LOGI("FILM_CREATE_BEGIN arena=%ux%u", arenaDim(width), arenaDim(height));
     if (!assetManager_) {
         throw std::runtime_error("FilmSim: asset manager not set (call setAssetManager first)");
     }
@@ -331,8 +342,8 @@ PreviewLookController::PreparedFilm PreviewLookController::prepareFilm(const spe
     filmCreate.queue = vulkanContext_.queue();
     filmCreate.queueFamilyIndex = vulkanContext_.queueFamily();
     filmCreate.maxFramesInFlight = rawrcam::imaging::kRealtimeFramesInFlight;
-    filmCreate.maxWidth = filmArenaDim(width);
-    filmCreate.maxHeight = filmArenaDim(height);
+    filmCreate.maxWidth = arenaDim(width);
+    filmCreate.maxHeight = arenaDim(height);
     // Bake with every effect enable forced on (real grain model kept): the
     // preview pre-holds all scratch so on/off toggles and sliders stay
     // instant with no rebuild. Only a grain-model flip reallocates (see

@@ -16,6 +16,20 @@ namespace rawrcam::capture {
 inline bool reducedRawRequested(const metadata::CameraContextMetadata& c) {
     return c.photoReduced && (c.cfaBlock == 4 || c.cfaBlock == 1) && bool(c.binnedFallbackContext);
 }
+// Rawr 17U fork, "half" on a quad (2x2) lens (1x 50>25 Q, Tele 50>25 Q): the frame is first remosaiced to Bayer
+// as the 50MP Q lenses do (Ed's Detail+ with his per-position correction), then reduced as a Bayer "half" frame.
+[[nodiscard]] inline bool quadHalfRequested(const metadata::CameraContextMetadata& c) {
+    return c.photoReduced && c.photoHalf && c.cfaBlock == 2 && bool(c.binnedFallbackContext);
+}
+// The context the Bayer reducer sees once a quad-half frame is remosaiced: Bayer, the correction already applied.
+[[nodiscard]] inline std::shared_ptr<metadata::CameraContextMetadata> quadHalfBayerContext(
+    const metadata::CameraContextMetadata& c) {
+    auto b = std::make_shared<metadata::CameraContextMetadata>(c);
+    b->cfaBlock = 1;
+    b->photoCfaBlock = 1;
+    b->photoPhaseFit = false;
+    return b;
+}
 struct ReducedRawSize {
     uint32_t width = 0, height = 0;
 };

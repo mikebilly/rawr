@@ -80,7 +80,12 @@ class NativeCaptureScreenController(
         // profile lenses then reconcile selectedLensId.
         scope.launch {
             while (isActive) {
-                val snapshot = NativeCameraUiSnapshot.parse(coordinator.cameraControlSnapshot())
+                val snapshotStart = android.os.SystemClock.uptimeMillis()
+                val snapshotJson = coordinator.cameraControlSnapshot()
+                // Rawr 17U fork: a snapshot that waits on a busy lock leaves the hold-still pill behind (Dec 12).
+                val snapshotMs = android.os.SystemClock.uptimeMillis() - snapshotStart
+                if (snapshotMs >= 100L) android.util.Log.i("RawrCamCapture", "UI_SNAPSHOT_SLOW ms=$snapshotMs uptimeMs=$snapshotStart")
+                val snapshot = NativeCameraUiSnapshot.parse(snapshotJson)
                 if (snapshot != null) {
                     // Rawr 17U fork: only a lasting CPU ingress (3 snapshots in a row), not a lens switch's moment.
                     rawCpuIngressSeen = if (snapshot.rawCpuIngress) rawCpuIngressSeen + 1 else 0

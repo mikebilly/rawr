@@ -236,7 +236,7 @@ class NativeVideoRecorder(private val context: Context, private val preview: Raw
                 NativeStabilizer.diagBegin(stabDiagHeader(request.width, request.height, fps))
             }.isSuccess
             surface = engine.nativeSurface(handle)
-            check(preview.setVideoSurface(surface, request.width, request.height, request.bitDepth)) {
+            check(preview.setVideoSurface(surface, request.width, request.height, request.bitDepth, fps)) {
                 "GPU encoder surface unavailable at ${request.width}×${request.height}"
             }
             journal = File(recoveryRoot, "$stem.jsonl")

@@ -5,6 +5,7 @@ import android.content.pm.PackageManager
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
@@ -62,7 +63,7 @@ private class ChannelBallistics {
  * and clears at each record start.
  */
 @Composable
-internal fun AudioMeter(input: VideoAudioInput, recording: Boolean, modifier: Modifier = Modifier) {
+internal fun AudioMeter(input: VideoAudioInput, recording: Boolean, modifier: Modifier = Modifier, stacked: Boolean = false) {
     val context = LocalContext.current
     var monitor by remember { mutableStateOf<AudioLevelMonitor?>(null) }
     // Resume, not start: the permission dialog only pauses, so a grant opens the meter on return.
@@ -102,15 +103,12 @@ internal fun AudioMeter(input: VideoAudioInput, recording: Boolean, modifier: Mo
             }
         }
     }
-    Row(
-        modifier
-            .testTag(CaptureTestTags.VIDEO_AUDIO_METER)
-            .semantics { contentDescription = if (clipLatched) "Audio level meter, clipped" else "Audio level meter" }
-            .clickable { clipLatched = false },
-        verticalAlignment = Alignment.CenterVertically
-    ) {
-        MonitorLabel("MIC")
-        Canvas(Modifier.padding(start = 3.dp).width(64.dp).height(if (channelCount == 2) 7.dp else 3.dp)) {
+    val meterModifier = modifier
+        .testTag(CaptureTestTags.VIDEO_AUDIO_METER)
+        .semantics { contentDescription = if (clipLatched) "Audio level meter, clipped" else "Audio level meter" }
+        .clickable { clipLatched = false }
+    val bars: @Composable (Modifier) -> Unit = { barsModifier ->
+        Canvas(barsModifier.height(if (channelCount == 2) 7.dp else 3.dp)) {
             frame // Redraw on every polled frame.
             val gap = 1.dp.toPx()
             val bar = (size.height - gap * (channelCount - 1)) / channelCount
@@ -130,8 +128,27 @@ internal fun AudioMeter(input: VideoAudioInput, recording: Boolean, modifier: Mo
             }
             for (tick in TICKS_DB) drawRect(CaptureColors.Surface, Offset(x(tick), 0f), Size(1f, size.height))
         }
-        Canvas(Modifier.padding(start = 3.dp).width(5.dp).height(5.dp)) {
+    }
+    val lamp: @Composable (Modifier) -> Unit = { lampModifier ->
+        Canvas(lampModifier.width(5.dp).height(5.dp)) {
             drawCircle(if (clipLatched) CaptureColors.Danger else Color.White.copy(alpha = .18f))
+        }
+    }
+    if (stacked) {
+        // Rawr 17U fork: as the recording margin's bars - the label and the clip lamp on a line, the meter under them.
+        androidx.compose.foundation.layout.Column(meterModifier, verticalArrangement = androidx.compose.foundation.layout.Arrangement.spacedBy(2.dp)) {
+            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                MonitorLabel("MIC")
+                androidx.compose.foundation.layout.Spacer(Modifier.weight(1f))
+                lamp(Modifier)
+            }
+            bars(Modifier.fillMaxWidth())
+        }
+    } else {
+        Row(meterModifier, verticalAlignment = Alignment.CenterVertically) {
+            MonitorLabel("MIC")
+            bars(Modifier.padding(start = 3.dp).width(64.dp))
+            lamp(Modifier.padding(start = 3.dp))
         }
     }
 }

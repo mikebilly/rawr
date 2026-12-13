@@ -27,7 +27,6 @@ import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.unit.dp
-import com.rawr.camera.model.CaptureMode
 import com.rawr.camera.model.FilmStripItem
 import com.rawr.camera.ui.CaptureButton
 import com.rawr.camera.ui.CaptureColors
@@ -44,7 +43,6 @@ internal fun LookStrip(context: DrawerContext, modifier: Modifier = Modifier) {
         context.state, context.dispatch,
         context.renderProfiles.copy(locked = context.renderProfiles.locked || context.videoLocked),
         context.onSelectRenderProfile, context.filmQuick, context.onFilmEvent,
-        videoMode = context.state.captureMode == CaptureMode.Video,
         history = context.lookHistory
     )
     LookStrip(source, modifier)

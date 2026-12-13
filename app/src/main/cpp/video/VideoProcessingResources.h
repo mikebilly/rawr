@@ -112,6 +112,9 @@ class VideoProcessingResources final {
     uint64_t monitorSamples_ = 0;
     std::array<bool, rawrcam::imaging::kRealtimeFramesInFlight> stagePending_{};
     std::array<double, kStageCount> stageSumMs_{};
+    // Rawr 17U fork: film in video timing - the last collected frame of each slot (tone stage = the film; total).
+    std::array<double, rawrcam::imaging::kRealtimeFramesInFlight> lastToneMs_{}, lastTotalMs_{};
+    std::array<bool, rawrcam::imaging::kRealtimeFramesInFlight> lastFresh_{};
     uint64_t stageSamples_ = 0;
     rawrcam::diagnostics::RecentPeak totalPeak_;
     double timestampPeriodNs_ = 1.0;

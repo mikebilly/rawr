@@ -70,11 +70,13 @@ object TeleOpticalZoom {
 
     /**
      * The lens bar's lenses: the fixed tele lenses that have a movable twin are left out, and the LOFIC lens unless
-     * Settings > Photo > Capture > LOFIC Lens is on.
+     * Settings > Photo > Capture > LOFIC Lens is on, and the comparison lenses (1x 50>25, Tele 200>50 and 200>25)
+     * unless Comparison Lenses (test) is on.
      */
     fun visibleLenses(lenses: List<LensCapability>): List<LensCapability> = lenses.filter {
         twinOf(it, lenses) == null &&
-            (com.rawr.camera.lofic.LoficLensSwitch.enabled || !com.rawr.camera.lofic.LoficLensSwitch.isLoficLens(it.id))
+            (com.rawr.camera.lofic.LoficLensSwitch.enabled || !com.rawr.camera.lofic.LoficLensSwitch.isLoficLens(it.id)) &&
+            (ComparisonLensSwitch.enabled || !ComparisonLensSwitch.isComparisonLens(it.id))
     }
 
     /**

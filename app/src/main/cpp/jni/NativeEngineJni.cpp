@@ -251,10 +251,11 @@ extern "C" JNIEXPORT jboolean JNICALL Java_com_rawr_camera_integration_NativePre
     return rawrcam::session::setSurface(handle(h), env, surface, rotation) ? JNI_TRUE : JNI_FALSE;
 }
 extern "C" JNIEXPORT jboolean JNICALL Java_com_rawr_camera_integration_NativePreviewEngine_setVideoSurface(
-    JNIEnv* env, jobject, jlong h, jobject surface, jint width, jint height, jint bitDepth) {
+    JNIEnv* env, jobject, jlong h, jobject surface, jint width, jint height, jint bitDepth, jint fps) {
     return rawrcam::session::setVideoSurface(handle(h), env, surface, static_cast<uint32_t>(std::max(width, 0)),
                                              static_cast<uint32_t>(std::max(height, 0)),
-                                             static_cast<uint32_t>(std::max(bitDepth, 0)))
+                                             static_cast<uint32_t>(std::max(bitDepth, 0)),
+                                             static_cast<uint32_t>(std::max(fps, 0)))
                ? JNI_TRUE
                : JNI_FALSE;
 }

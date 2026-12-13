@@ -333,8 +333,12 @@ internal fun CaptureStatusNotice(
         // A timed hold (a long exposure or stacked burst) counts down; a short
         // wait (a full-size still waiting for the sensor switch) holds still.
         longExposure.active -> {
-            val remainingMs = longExposure.remainingMs(now) ?: 0L
-            if ((longExposure.activeNs >= 1_000_000_000L || longExposure.totalMs >= 1_000L) && remainingMs > 0L)
+            // Rawr 17U fork: never a clock older than the press (the first frame showed 6.6 s or 16.0 s, Dec 12).
+            val remainingMs = longExposure.remainingMs(maxOf(now, android.os.SystemClock.uptimeMillis())) ?: 0L
+            // Rawr 17U fork: a burst of short frames (a 50>25 Q burst at 1/300 s) holds still without seconds: its
+            // total is only known frame by frame and the countdown jumped (3.1 s, 0.7, 1.1, 0.1, 0.6, Dec 12).
+            if ((longExposure.activeNs >= 1_000_000_000L ||
+                    (longExposure.totalMs >= 1_000L && longExposure.activeNs >= 100_000_000L)) && remainingMs > 0L)
                 "%.1f s".format(remainingMs / 1000.0)
             else "Hold still"
         }
@@ -348,6 +352,12 @@ internal fun CaptureStatusNotice(
             if (longExposure.lastHonored == 0) append("\nCamera shortened the last one")
         }
         else -> null
+    }
+    // Rawr 17U fork: when each capture status shows, to line the pill up with the camera log (Dec 12 hold-still timing).
+    LaunchedEffect(text) {
+        android.util.Log.i("RawrCamCapture", "UI_CAPTURE_STATUS text=" + (text ?: "none") +
+            " uptimeMs=" + android.os.SystemClock.uptimeMillis() + " exposureActive=" + longExposure.active +
+            " totalMs=" + longExposure.totalMs + " hold=" + holdActive + " restoring=" + restoringPreview)
     }
     // The fade-out keeps the last text: an emptied pill would flash.
     var shown by remember { mutableStateOf("") }

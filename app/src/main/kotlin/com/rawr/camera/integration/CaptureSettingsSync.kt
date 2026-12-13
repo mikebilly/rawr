@@ -70,7 +70,8 @@ internal class CaptureSettingsSync(
             } else {
                 LiveTonemapState.values.value?.let { previewCoordinator.setTonemapParameters(it) }
                 LiveTonemapState.agx.value?.let { previewCoordinator.setAgxParameters(it) }
-                previewCoordinator.setFilmSimLook(settings.filmSimLook.toFloatArray(), settings.filmSimLook.toIntArray())
+                val shown = settings.filmSimLook.forVideo(settings.isVideo)
+                previewCoordinator.setFilmSimLook(shown.toFloatArray(), shown.toIntArray())
             }
         }
     }
@@ -173,13 +174,19 @@ internal class CaptureSettingsSync(
         syncSetting({ it.renderProfileSyncKey() }) { (profile, id, _) ->
             previewCoordinator.setColorRenderProfile(profile, id)
         }
-        // Film simulation is a photo look; the Video viewfinder must not apply it.
-        syncSetting({ it.filmSimEnabled && !it.isVideo }) { previewCoordinator.setFilmSim(it) }
+        // Rawr 17U fork: in Video the viewfinder shows the film only where a recording runs it - not with LOG / HDR
+        // on and not above 30 fps (VideoRecorder's filmWanted, videoFilmAllowed): it kept showing the film with LOG
+        // on while the recording had the LOG picture (Paulo, Dec 13).
+        syncSetting({ it.filmSimEnabled && !(it.isVideo && (it.videoLogEnabled || it.videoFps > 30)) }) {
+            previewCoordinator.setFilmSim(it)
+        }
         // Rawr 17U fork: Photo and Video each keep their own viewfinder resolution.
         syncSetting({ if (it.isVideo) it.videoViewfinderDivisor else it.viewfinderDivisor }) {
             previewCoordinator.setViewfinderDivisor(it)
         }
-        syncSetting({ it.filmSimLook }) { look ->
+        // Rawr 17U fork: in Video the viewfinder shows the film as a recording runs it (FilmSimLook.forVideo).
+        syncSetting({ it.isVideo }) { com.rawr.camera.ui.FilmVideoLimits.video = it }
+        syncSetting({ it.filmSimLook.forVideo(it.isVideo) }) { look ->
             if (!comparing) previewCoordinator.setFilmSimLook(look.toFloatArray(), look.toIntArray())
         }
         syncSetting({ it.peakingSensitivityId }) { id ->

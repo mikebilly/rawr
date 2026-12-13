@@ -136,6 +136,14 @@ internal fun CaptureSettings(state: SettingsUiState, dispatch: SettingsDispatch)
                     ) notificationPermission.launch(Manifest.permission.POST_NOTIFICATIONS)
                 }
                 SettingDivider()
+                // Rawr 17U fork: the lenses the Q lenses replaced, for comparison tests (off by default).
+                SettingsSwitchRow(
+                    title = "Comparison Lenses (test)",
+                    value = "1x 50>25, Tele 200>50 and 200>25",
+                    checked = com.rawr.camera.model.ComparisonLensSwitch.enabled,
+                    testTag = SettingsTestTags.row("Capture", "comparison_lenses")
+                ) { com.rawr.camera.model.ComparisonLensSwitch.set(context, it) }
+                SettingDivider()
                 // Rawr 17U fork (Anton, Dec 6): float LOFIC DNGs (the default) or Ed's 16-bit integers.
                 androidx.compose.runtime.LaunchedEffect(Unit) { com.rawr.camera.lofic.LoficDngFormat.load(context) }
                 SettingsSwitchRow(

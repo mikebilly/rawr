@@ -373,10 +373,12 @@ internal object LensProfileCodec {
                 choice(layout, "photoRemosaic", PHOTO_REMOSAIC_QUALITIES + listOf("standard", "high"))
                 choice(layout, "photoOutput", PHOTO_OUTPUTS)
                 flags(layout, "photoPhaseFit")
-                if (layout.optString("photoOutput", "full") != "full")
-                    require(layout.optInt("photoBlock", 1) in listOf(1, 4)) { "photoOutput reduced needs photoBlock 1 or 4" }
+                // Rawr 17U fork: half also on a quad 2x2 photo (the 50>25 Q lenses: remosaic, then the 25 MP
+                // reduction), as the native profile reader allows (CameraProfileJson.cpp).
                 if (layout.optString("photoOutput", "full") == "half")
-                    require(layout.optInt("photoBlock", 1) == 1) { "photoOutput half needs photoBlock 1" }
+                    require(layout.optInt("photoBlock", 1) in listOf(1, 2)) { "photoOutput half needs photoBlock 1 or 2" }
+                else if (layout.optString("photoOutput", "full") != "full")
+                    require(layout.optInt("photoBlock", 1) in listOf(1, 4)) { "photoOutput reduced needs photoBlock 1 or 4" }
             }
             objectField(image, "distortion")
             choice(image, "mirror", LensMirror.entries.map { it.wireName })

@@ -12,6 +12,8 @@ namespace rawrcam::camera {
 struct CameraResultActions {
     std::optional<metadata::FrameMetadataSnapshot> frame;
     bool fallbackToAuto = false;
+    // Rawr 17U fork: Manual WB just got the seed it fell back to auto without: resubmit to apply it.
+    bool manualWbSeeded = false;
     bool optimizedStill = false;
     std::optional<float> expectedStillFocus;
     std::optional<uint8_t> requestAfMode, resultAfMode, resultLensState;

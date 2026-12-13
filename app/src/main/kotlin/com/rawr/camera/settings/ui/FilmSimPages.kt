@@ -145,7 +145,10 @@ private fun FilmSubPageDiffusion(look: FilmSimLook, dispatch: SettingsDispatch) 
     SettingsGroup {
         SettingsSwitchRow(
             title = "Print diffusion",
-            checked = look.printDiffusionEnabled
+            checked = look.printDiffusionEnabled,
+            // Rawr 17U fork: not part of the film in video (FilmSimLook.forVideo).
+            value = com.rawr.camera.ui.FilmVideoLimits.PHOTO_ONLY,
+            supportingText = com.rawr.camera.ui.FilmVideoLimits.PRINT_DIFFUSION_NOTE
         ) { dispatch.invoke(SetFilmSimFlag(FilmSimFlag.PrintDiffusionEnabled, it)) }
     }
     SettingsGroup(title = "Print family") {
@@ -270,7 +273,9 @@ private fun FilmSubPageHalation(look: FilmSimLook, dispatch: SettingsDispatch) {
     SettingsGroup {
         SettingsSwitchRow(
             title = "Halation",
-            checked = look.halationEnabled
+            checked = look.halationEnabled,
+            value = com.rawr.camera.ui.FilmVideoLimits.PHOTO_ONLY,
+            supportingText = com.rawr.camera.ui.FilmVideoLimits.HALATION_NOTE
         ) { dispatch.invoke(SetFilmSimFlag(FilmSimFlag.HalationEnabled, it)) }
     }
     SettingsGroup(title = "Scatter") {
@@ -304,7 +309,9 @@ private fun FilmSubPageScanner(state: SettingsUiState, dispatch: SettingsDispatc
     SettingsGroup {
         SettingsSwitchRow(
             title = "Scanner",
-            checked = look.scannerEnabled
+            checked = look.scannerEnabled,
+            value = com.rawr.camera.ui.FilmVideoLimits.PHOTO_ONLY,
+            supportingText = com.rawr.camera.ui.FilmVideoLimits.SCANNER_NOTE
         ) { dispatch.invoke(SetFilmSimFlag(FilmSimFlag.ScannerEnabled, it)) }
         SettingDivider()
         SettingsSwitchRow(

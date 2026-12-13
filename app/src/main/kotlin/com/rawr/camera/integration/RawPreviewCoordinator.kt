@@ -40,10 +40,11 @@ class RawPreviewCoordinator(application: Application) : AutoCloseable {
     fun videoImageSettingsSnapshot(): VideoImageSettings? = currentVideoImageSettings
 
     /** Serializes encoder-Surface ownership with camera/swapchain lifecycle. Call off Main. */
-    fun setVideoSurface(surface: Surface?, width: Int = 1920, height: Int = 1080, bitDepth: Int = 10): Boolean =
+    /** [fps]: the recording's frame rate (0 = unknown); the film in video keeps only what it affords. */
+    fun setVideoSurface(surface: Surface?, width: Int = 1920, height: Int = 1080, bitDepth: Int = 10, fps: Int = 0): Boolean =
         cameraWorker.submit<Boolean> {
             if (synchronized(this) { closed }) false
-            else native.setVideoSurface(nativeHandle, surface, width, height, bitDepth)
+            else native.setVideoSurface(nativeHandle, surface, width, height, bitDepth, fps)
         }.get()
 
     fun videoStats(): String = native.videoStats(nativeHandle)

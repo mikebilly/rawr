@@ -55,7 +55,11 @@ void VideoSession::releaseProcessing() noexcept {
     if (!ready()) resources_.release();
 }
 void VideoSession::updateRenderLut(const tonemap::lut::LutChain* lut) { resources_.updateRenderLut(lut, ready()); }
-void VideoSession::stop() noexcept { output_.stop(); }
+void VideoSession::stop() noexcept {
+    output_.stop();
+    // Rawr 17U fork: film in video - the engine and its frames go with the recording.
+    if (recorder_.filmSet()) recorder_.setFilm(nullptr, {});
+}
 bool VideoSession::acquire(uint32_t slot, uint32_t* index, uint64_t frameOrdinal, uint64_t timestampNs) {
     return output_.acquire(slot, index, frameOrdinal, timestampNs);
 }

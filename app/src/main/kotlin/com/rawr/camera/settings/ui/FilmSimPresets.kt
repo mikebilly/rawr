@@ -156,18 +156,22 @@ private fun filmHubGrainSummary(look: FilmSimLook): String {
     return summary
 }
 
-private fun filmHubHalationSummary(look: FilmSimLook): String {    if (!look.halationEnabled) return "Off"
+// Rawr 17U fork: halation, the scanner and the print diffusion are left out of video (FilmSimLook.forVideo) - the
+// main list says so, not only their own pages (Paulo, Dec 13).
+private fun photoOnly(summary: String): String = tr(summary) + " · " + tr(com.rawr.camera.ui.FilmVideoLimits.PHOTO_ONLY)
+
+private fun filmHubHalationSummary(look: FilmSimLook): String {
+    if (!look.halationEnabled) return photoOnly("Off")
     val parts = mutableListOf<String>()
     if (look.scatterAmount > 0) parts.add("scatter")
     if (look.halationAmount > 0) parts.add("halation")
     if (look.halationBoostEv > 0) parts.add("boost")
-    if (parts.isEmpty()) return "On"
-    return "On · " + parts.joinToString(" + ")
+    if (parts.isEmpty()) return photoOnly("On")
+    return photoOnly("On · " + parts.joinToString(" + "))
 }
 
 private fun filmHubScannerSummary(look: FilmSimLook): String {
-    if (!look.scannerEnabled) return "Off"
-    return "On"
+    return photoOnly(if (look.scannerEnabled) "On" else "Off")
 }
 
 private fun filmHubOutputSummary(look: FilmSimLook): String =
@@ -209,7 +213,8 @@ private fun filmHubDiffusionSummary(look: FilmSimLook): String {
     }
     if (look.printDiffusionEnabled) {
         parts.add(
-            "Print · " + FilmStocks.diffusionFamilies.getOrElse(look.printDiffusionFamily) { "?" }
+            "Print · " + FilmStocks.diffusionFamilies.getOrElse(look.printDiffusionFamily) { "?" } +
+                " (" + tr(com.rawr.camera.ui.FilmVideoLimits.PHOTO_ONLY).lowercase() + ")"
         )
     }
     if (parts.isEmpty()) return "Off"

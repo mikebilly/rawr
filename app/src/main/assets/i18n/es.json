@@ -1936,5 +1936,14 @@
  "Photo aspect ratio": "Relación de aspecto de la foto",
  "Video aspect ratio": "Relación de aspecto del vídeo",
  "Full frame": "Fotograma completo",
- "Digital and IMAX": "Digital e IMAX"
+ "Digital and IMAX": "Digital e IMAX",
+ "Comparison Lenses (test)": "Lentes de comparación (prueba)",
+ "1x 50>25, Tele 200>50 and 200>25": "1x 50>25, Tele 200>50 y 200>25",
+ "Not in Original (Ed's screen).": "No en Original (la pantalla de Ed).",
+  "Not in video: halation is too heavy to run on every frame. Photos keep it.": "No disponible en vídeo: la halación es demasiado pesada para aplicarse en cada fotograma. Las fotos la conservan.",
+  "Not in video: the scanner is too heavy to run on every frame. Photos keep it.": "No disponible en vídeo: el escáner es demasiado pesado para aplicarse en cada fotograma. Las fotos lo conservan.",
+  "Not in video: print diffusion is too heavy to run on every frame. Photos keep it.": "No disponible en vídeo: la difusión de copia es demasiado pesada para aplicarse en cada fotograma. Las fotos la conservan.",
+  "FILM is not recorded with LOG or HDR on. This video keeps the LOG / HDR picture.": "FILM no se graba con LOG o HDR activado. Este vídeo conserva la imagen LOG / HDR.",
+  "FILM is not recorded above 30 fps. This video keeps the picture without the film.": "FILM no se graba por encima de 30 fps. Este vídeo conserva la imagen sin la película.",
+  "FILM is not recorded with a lens DCP profile. This video keeps the DCP colour.": "FILM no se graba con un perfil DCP de la lente. Este vídeo conserva el color del DCP."
 }

@@ -1048,6 +1048,15 @@ uint32_t downsampleScaleForSigma(float sigmaPx) {
     return 1u;
 }
 
+// Realtime records: merge components closer than the given sigma ratio (no-op at or below the solver's 0.10).
+void simplify(Solve& solve, float sigmaRatio) {
+    if (!(sigmaRatio > 0.10f) || solve.components.size() < 2u) {
+        return;
+    }
+    clusterComponents(solve.components, sigmaRatio);
+    solve.info.componentCount = static_cast<uint32_t>(solve.components.size());
+}
+
 }  // namespace diffusion
 
 }  // namespace
@@ -4606,6 +4615,8 @@ void SpektraFilm::record(const SpektraFilmRecordInfo& ri) {
         kDifOpDownsampleGroupBlurX = 11u,
         kDifOpDownsampleGroupBlurY = 12u,
         kDifOpDownsampleGroupUpsampleAccumulate = 13u,
+        kDifOpReducedGroupBlurYAccumulate = 14u,
+        kDifOpReducedResolve = 15u,
         kDifGroupSize = 2u
     };
     const auto dispatchDiffusion = [&](VkDescriptorSet set, uint32_t op,
@@ -4686,7 +4697,8 @@ void SpektraFilm::record(const SpektraFilmRecordInfo& ri) {
     };
     const auto runDiffusionSequence = [&](VkDescriptorSet set,
                                           const std::vector<diffusion::Component>&
-                                              components) {
+                                              components,
+                                          bool resolveToLog = false) {
         const auto packDiffusionGroup = [](uint32_t groupCount,
                                            uint32_t downsampleScale) {
             return (std::min(downsampleScale, 0xffffu) << 16u) |
@@ -4703,6 +4715,54 @@ void SpektraFilm::record(const SpektraFilmRecordInfo& ri) {
             return diffusion::downsampleScaleForSigma(components[i].sigmaPx *
                                                       downsampleBias);
         };
+        if (ri.diffusionReducedScale > 1u) {
+            // Realtime path: components blur on a reduced image and are summed there - the widest (sigma at
+            // at least 4 coarse pixels) on a 4x coarser level first, whose sum seeds
+            // the finer one - then one full-resolution resolve. Components are sorted by sigma (the solver's
+            // clustering sorts them).
+            const uint32_t scale = std::min(ri.diffusionReducedScale, 8u);
+            const uint32_t coarse = scale * 4u;
+            const float coarseSigma = 4.0f * static_cast<float>(coarse);
+            uint32_t split = 0u;
+            while (split < componentCount &&
+                   components[split].sigmaPx < coarseSigma) {
+                ++split;
+            }
+            split = std::max(split, 1u);  // the fine level needs one group
+            const auto level = [&](uint32_t levelScale, uint32_t begin,
+                                   uint32_t end, uint32_t seedScale) {
+                const uint32_t reducedW = (w + levelScale - 1u) / levelScale;
+                const uint32_t reducedH = (h + levelScale - 1u) / levelScale;
+                dispatchDiffusionSized(set, kDifOpDownsample, levelScale, 0u,
+                                       reducedW, reducedH);
+                for (uint32_t component = begin; component < end;) {
+                    const uint32_t groupCount = std::min(
+                        static_cast<uint32_t>(kDifGroupSize), end - component);
+                    const uint32_t packed =
+                        packDiffusionGroup(groupCount, levelScale);
+                    dispatchDiffusionSized(set, kDifOpDownsampleGroupBlurX,
+                                           component, packed, reducedW,
+                                           reducedH);
+                    const uint32_t first =
+                        component == begin ? (0x80000000u | (seedScale << 16u))
+                                           : 0u;
+                    dispatchDiffusionSized(set,
+                                           kDifOpReducedGroupBlurYAccumulate,
+                                           component | first, packed, reducedW,
+                                           reducedH);
+                    component += groupCount;
+                }
+            };
+            const bool coarsePass = split < componentCount;
+            if (coarsePass) {
+                level(coarse, split, componentCount, 0u);
+            }
+            level(scale, 0u, split, coarsePass ? coarse : 0u);
+            dispatchDiffusionActiveSized(set, kDifOpReducedResolve,
+                                         resolveToLog ? 1u : 0u,
+                                         packDiffusionGroup(1u, scale));
+            return;
+        }
         dispatchDiffusion(set, kDifOpClear, 0u);
         for (uint32_t component = 0u; component < componentCount;) {
             const uint32_t downsampleScale = scaleFor(component);
@@ -4937,8 +4997,9 @@ void SpektraFilm::record(const SpektraFilmRecordInfo& ri) {
     // Camera-diffusion solve (CPU): user params -> GPU components for the
     // sequence below. Upload alongside the frame arrays (same host-write
     // barrier covers the coherent mappings).
-    const diffusion::Solve diffusionSolve =
+    diffusion::Solve diffusionSolve =
         diffusion::solveCamera(ri.look, pixelSizeUm);
+    diffusion::simplify(diffusionSolve, ri.diffusionClusterRatio);
     const bool cameraDiffusionPath =
         !processNegative && diffusionSolve.info.componentCount > 0u &&
         !diffusionSolve.components.empty() && cameraDiffusionAllocated;
@@ -4951,8 +5012,9 @@ void SpektraFilm::record(const SpektraFilmRecordInfo& ri) {
     }
     // Print-diffusion solve (enlarger path): same solver, separate buffers.
     // Upstream printLikeFinalPath = print (0) or process-negative (2).
-    const diffusion::Solve printDiffusionSolve =
+    diffusion::Solve printDiffusionSolve =
         diffusion::solvePrint(ri.look, pixelSizeUm);
+    diffusion::simplify(printDiffusionSolve, ri.diffusionClusterRatio);
     const bool printDiffusionPath =
         (ri.look.process == 0 || ri.look.process == 2) &&
         printDiffusionSolve.info.componentCount > 0u &&
@@ -5053,9 +5115,16 @@ void SpektraFilm::record(const SpektraFilmRecordInfo& ri) {
             rebindBuffer(slot.diffusionSets[0], 0,
                          halationBoost ? slot.halationBoostedRaw
                                        : slot.filmRaw);
+            // Realtime path without halation: the resolve writes the develop
+            // input (log) itself, one full-size pass less.
+            const bool fusedLog =
+                ri.diffusionReducedScale > 1u && !halationPass;
+            rebindBuffer(slot.diffusionSets[0], 3,
+                         fusedLog ? slot.halationLogRaw
+                                  : slot.cameraDiffusionRaw);
             runDiffusionSequence(slot.diffusionSets[0],
-                                 diffusionSolve.components);
-            if (!halationPass) {
+                                 diffusionSolve.components, fusedLog);
+            if (!halationPass && !fusedLog) {
                 dispatchDiffusion(slot.diffusionSets[1], kDifOpRawToLog, 0u);
             }
         }

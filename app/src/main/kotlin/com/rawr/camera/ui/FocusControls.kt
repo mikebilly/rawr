@@ -40,7 +40,6 @@ import com.rawr.camera.architecture.MoveSpotAe
 import com.rawr.camera.architecture.OpenFocusSelector
 import com.rawr.camera.architecture.Refocus
 import com.rawr.camera.architecture.SetFocusMode
-import com.rawr.camera.integration.tofDistanceForFocus
 import com.rawr.camera.architecture.SetManualFocus
 import androidx.compose.ui.draw.clipToBounds
 import com.rawr.camera.model.*
@@ -298,7 +297,7 @@ private fun pulsingAlpha(status: TargetStatus): Float {
 internal fun FocusBottomControls(state: CaptureUiState, dispatch: CaptureDispatch, modifier: Modifier = Modifier) {
     // The laser ToF distance, where the phone has one (rear cameras): a cell that focuses there.
     val aux = LocalAuxSensors.current?.collectAsStateWithLifecycle()?.value
-    val tof = tofDistanceForFocus(aux, state.focus, state.capabilities.manualFocus)?.let { mm ->
+    val tof = aux?.tofDistanceMm?.let { mm ->
         tofFocusNormalized(mm, state.capabilities.manualFocus)?.let { TofFocus(mm, it) }
     }
     Column(modifier, verticalArrangement = Arrangement.spacedBy(CaptureDimens.ControlGap)) {

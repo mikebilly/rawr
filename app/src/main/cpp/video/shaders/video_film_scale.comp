@@ -1,0 +1,62 @@
+#version 450
+// Rawr 17U fork: film in 4K video (VideoFilmScale). The Spektrafilm engine runs on the frame at a reduced size
+// ("half" below: 2.5x smaller in 4K); this shader makes that reduced input (pass 0: each reduced pixel the average of
+// 3x3 samples over its area of the full frame) and then carries the film's colour and tone back to full size
+// (pass 1): the film frame upsampled (bilinear), times the full frame's luminance detail - the ratio of the full
+// frame's luminance to the reduced input's (bilinear) at that pixel - in linear light.
+layout(local_size_x = 16, local_size_y = 16) in;
+layout(binding = 0, rgba16f) uniform readonly image2D fullInput;   // the post-processed frame, camera-linear
+layout(binding = 1, rgba16f) uniform image2D halfInput;            // pass 0 writes, pass 1 reads
+layout(binding = 2, rgba16f) uniform readonly image2D halfFilm;    // the engine's output (display-encoded)
+// Pass 1 writes the encoder's image itself (the tonemap's output: RGB10A2 for 10-bit recordings, RGBA8 for 8-bit).
+#if OUT_10BIT
+layout(binding = 3, rgb10_a2) uniform writeonly image2D fullFilm;
+#else
+layout(binding = 3, rgba8) uniform writeonly image2D fullFilm;
+#endif
+layout(push_constant) uniform Push {
+    uvec4 size;    // full width, full height, half width, half height
+    vec4 detail;   // detail exponent, ratio floor, ratio ceiling, pass (0 or 1)
+} pc;
+
+float luma(vec3 c) { return dot(c, vec3(0.25, 0.5, 0.25)); }
+
+vec4 bilinear(bool film, vec2 pos) {
+    const ivec2 hi = ivec2(pc.size.zw) - 1;
+    const ivec2 base = ivec2(floor(pos));
+    const vec2 t = clamp(pos - vec2(base), 0.0, 1.0);
+    const ivec2 p00 = clamp(base, ivec2(0), hi), p11 = clamp(base + 1, ivec2(0), hi);
+    const ivec2 p10 = ivec2(p11.x, p00.y), p01 = ivec2(p00.x, p11.y);
+    vec4 a, b, c, d;
+    if (film) {
+        a = imageLoad(halfFilm, p00); b = imageLoad(halfFilm, p10); c = imageLoad(halfFilm, p01); d = imageLoad(halfFilm, p11);
+    } else {
+        a = imageLoad(halfInput, p00); b = imageLoad(halfInput, p10); c = imageLoad(halfInput, p01); d = imageLoad(halfInput, p11);
+    }
+    return mix(mix(a, b, t.x), mix(c, d, t.x), t.y);
+}
+
+void main() {
+    const ivec2 p = ivec2(gl_GlobalInvocationID.xy);
+    if (pc.detail.w < 0.5) {
+        if (p.x >= int(pc.size.z) || p.y >= int(pc.size.w)) return;
+        const ivec2 hi = ivec2(pc.size.xy) - 1;
+        const vec2 f = vec2(pc.size.xy) / vec2(pc.size.zw);
+        vec4 s = vec4(0.0);
+        for (int j = 0; j < 3; ++j)
+            for (int i = 0; i < 3; ++i)
+                s += imageLoad(fullInput, clamp(ivec2((vec2(p) + (vec2(i, j) + 0.5) / 3.0) * f), ivec2(0), hi));
+        imageStore(halfInput, p, s / 9.0);
+        return;
+    }
+    if (p.x >= int(pc.size.x) || p.y >= int(pc.size.y)) return;
+    const vec2 halfPos = (vec2(p) + 0.5) * vec2(pc.size.zw) / vec2(pc.size.xy) - 0.5;
+    const vec3 full = max(imageLoad(fullInput, p).rgb, vec3(0.0));
+    const vec3 low = max(bilinear(false, halfPos).rgb, vec3(0.0));
+    const vec4 film = bilinear(true, halfPos);
+    const float eps = 1.0e-4;
+    const float ratio = clamp((luma(full) + eps) / (luma(low) + eps), pc.detail.y, pc.detail.z);
+    // Display-encoded film -> linear (gamma 2.4), the detail applied there, back to the encoding.
+    const vec3 linearFilm = pow(clamp(film.rgb, 0.0, 1.0), vec3(2.4)) * pow(ratio, pc.detail.x);
+    imageStore(fullFilm, p, vec4(pow(clamp(linearFilm, 0.0, 1.0), vec3(1.0 / 2.4)), film.a));
+}

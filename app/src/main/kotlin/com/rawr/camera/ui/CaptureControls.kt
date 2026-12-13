@@ -205,8 +205,10 @@ internal fun CaptureControls(
                         Thumbnail(state = state, imageUri = latestImageUri, onClick = onOpenLatestImage,
                             onLongClick = onOpenRenderer, modifier = Modifier, size = 52.dp)
                     } else if (openGateVideo) {
+                        // While recording the sound meter is in the figures under the shutter (RecordingGrid): its
+                        // room kept, so the shutter stays where it was.
                         Box(Modifier.width(52.dp).height(100.dp), contentAlignment = Alignment.Center) {
-                            AudioMeter(videoControls.audio, recording = videoControls.recording,
+                            if (!videoControls.recording) AudioMeter(videoControls.audio, recording = false,
                                 modifier = Modifier.uprightMeter())
                         }
                     }
@@ -225,7 +227,11 @@ internal fun CaptureControls(
                     if (isVideo && !DockLayout.on) FrontPipButton(locked = recordingLock, frontMain = frontMainLens, modifier = Modifier.graphicsLayer { alpha = selectorsAlpha })
                 }
                 Spacer(Modifier.weight(1f))
-                ModeSelectorStrip(
+                // Open Gate, recording: the recording's figures in the strip's place (it does nothing while one runs)
+                // and the read-out line's under it (Paulo's pick, Dec 13).
+                if (openGateVideo && videoControls.recording) RecordingGrid(
+                    videoControls, Modifier.align(Alignment.CenterHorizontally).padding(bottom = 6.dp)
+                ) else ModeSelectorStrip(
                     state = state,
                     dispatch = dispatch,
                     enabled = !recordingLock,

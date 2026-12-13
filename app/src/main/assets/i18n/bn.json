@@ -2306,5 +2306,14 @@
  "Photo aspect ratio": "ছবির অনুপাত",
  "Video aspect ratio": "ভিডিও অনুপাত",
  "Full frame": "পূর্ণ ফ্রেম",
- "Digital and IMAX": "ডিজিটাল ও IMAX"
+ "Digital and IMAX": "ডিজিটাল ও IMAX",
+ "Comparison Lenses (test)": "তুলনার লেন্স (পরীক্ষা)",
+ "1x 50>25, Tele 200>50 and 200>25": "1x 50>25, Tele 200>50 এবং 200>25",
+ "Not in Original (Ed's screen).": "অরিজিনালে নেই (Ed-এর স্ক্রিন)।",
+  "Not in video: halation is too heavy to run on every frame. Photos keep it.": "ভিডিওতে নেই: হ্যালেশন প্রতিটি ফ্রেমে চালানোর জন্য খুব ভারী। ছবিতে এটি থাকে।",
+  "Not in video: the scanner is too heavy to run on every frame. Photos keep it.": "ভিডিওতে নেই: স্ক্যানার প্রতিটি ফ্রেমে চালানোর জন্য খুব ভারী। ছবিতে এটি থাকে।",
+  "Not in video: print diffusion is too heavy to run on every frame. Photos keep it.": "ভিডিওতে নেই: প্রিন্ট ডিফিউশন প্রতিটি ফ্রেমে চালানোর জন্য খুব ভারী। ছবিতে এটি থাকে।",
+  "FILM is not recorded with LOG or HDR on. This video keeps the LOG / HDR picture.": "LOG বা HDR চালু থাকলে FILM রেকর্ড হয় না। এই ভিডিওতে LOG / HDR ছবি থাকে।",
+  "FILM is not recorded above 30 fps. This video keeps the picture without the film.": "৩০ fps-এর উপরে FILM রেকর্ড হয় না। এই ভিডিওতে ফিল্ম ছাড়া ছবি থাকে।",
+  "FILM is not recorded with a lens DCP profile. This video keeps the DCP colour.": "লেন্সের DCP প্রোফাইল থাকলে FILM রেকর্ড হয় না। এই ভিডিওতে DCP-র রং থাকে।"
 }

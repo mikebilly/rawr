@@ -501,6 +501,13 @@ struct SpektraFilmRecordInfo {
     // its diffusion blurs would otherwise run at full resolution; >1 trades a
     // slightly coarser glow for far fewer full-resolution blur taps.
     float diffusionDownsampleBias = 1.0f;
+    // Untiled records only (realtime video): >1 blurs every diffusion component on one image reduced by this
+    // factor (2..8) and accumulates them there, then resolves in a single full-resolution pass - instead of two
+    // full-resolution passes per component group. 0 = the exact path.
+    uint32_t diffusionReducedScale = 0;
+    // Untiled records only: >0.10 merges diffusion components whose sigmas are within this ratio (the solver
+    // already merges at 0.10). 0.3 halves the component count for about 1% error in the glow's profile.
+    float diffusionClusterRatio = 0.0f;
     // Optional hook run after every tiled pass (after its barrier). The caller
     // may submit what is recorded so far and re-begin the same command buffer
     // before returning, bounding one GPU submission well below a whole tile

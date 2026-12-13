@@ -172,9 +172,16 @@ the frame rate, **LOG**, the frame's shape (cinema formats from 1.43:1 to 2.76:1
 | **RAW** | *In testing.* The sensor's RAW frames (Open Gate only), converted later to CinemaDNG in Settings > Video |
 
 - **STAB:** gyro stabilisation (Standard or Strong), the lens OIS, or off; **Level horizon** in Settings > Video.
+- **FILM** (*in testing*): the film simulation in the recording too (SDR, up to 30 fps), with the film sheet as in
+  Photo. The key is in the Fn row (EDIT moves it up). Halation, the scanner and the print diffusion are photo only.
+  With LOG or HDR on, above 30 fps or with a lens DCP the recording leaves the film out, and the key shows LOG,
+  30+ or DCP instead of ON.
 - **FRONT** (*in testing*): the front camera in the recording, as a box (PIP) or half of the picture (DUAL).
 - While recording, the controls fade out (a swipe brings them back) and **Settings > Video > Do not disturb**
   can silence the phone.
+- While recording, the figures (sound, frame rate, dropped frames, GPU, CPU, power, heat, the clip's size, free
+  storage, STAB) are in the line under the picture; held sideways, in one column in the black margin away from
+  the shutter; in Open Gate held sideways, in the panel in place of the PHOTO / VIDEO strip.
 
 ### Night (*in testing*)
 

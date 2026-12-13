@@ -169,6 +169,18 @@ private val GrainSteps = listOf(0.5f to "Light", 1f to "Medium", 2f to "Strong")
 // Halation shows only around bright lights; 1 is the stock default, so the steps go up from there (max 4).
 private val HalationSteps = listOf(1f to "Low", 2f to "Medium", 4f to "High")
 
+/** Rawr 17U fork: whether the capture screen is in Video, where the film leaves some effects out. */
+internal object FilmVideoLimits {
+    var video by mutableStateOf(false)
+    const val HALATION_NOTE = "Not in video: halation is too heavy to run on every frame. Photos keep it."
+    const val SCANNER_NOTE = "Not in video: the scanner is too heavy to run on every frame. Photos keep it."
+    const val PRINT_DIFFUSION_NOTE = "Not in video: print diffusion is too heavy to run on every frame. Photos keep it."
+    const val PHOTO_ONLY = "Photo only"
+    const val LOG_NOTICE = "FILM is not recorded with LOG or HDR on. This video keeps the LOG / HDR picture."
+    const val DCP_NOTICE = "FILM is not recorded with a lens DCP profile. This video keeps the DCP colour."
+    const val FPS_NOTICE = "FILM is not recorded above 30 fps. This video keeps the picture without the film."
+}
+
 /** Long-press help for the sheet's tabs. */
 private fun tabHelp(tab: FilmSheetTab): String = when (tab) {
     FilmSheetTab.Presets -> "Presets: saved film looks (stock, paper and settings). Tap a card to use one; hold it to see it on the viewfinder."
@@ -517,6 +529,12 @@ internal fun FilmStockSheet(
         }
         if (showGroup && groupContent != null) {
             Box(Modifier.fillMaxWidth().padding(horizontal = 8.dp)) { groupContent() }
+            return@Column
+        }
+        // Rawr 17U fork: halation is not part of the film in video (FilmSimLook.forVideo).
+        if (FilmVideoLimits.video && tab == FilmSheetTab.Halation) {
+            Text(tr(FilmVideoLimits.HALATION_NOTE), color = Color.White.copy(alpha = .6f), fontFamily = CaptureMono,
+                fontSize = 11.sp, modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 14.dp))
             return@Column
         }
         val cards = cardsFor(tab, quick)

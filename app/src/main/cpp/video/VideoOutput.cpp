@@ -474,8 +474,10 @@ bool VideoOutput::startYuv(JNIEnv* env, jobject surface, uint32_t width, uint32_
     outputFormat_ = format;
     extent_ = {width, height};
     for (uint32_t i = 0; i < kYuvImages; ++i) {
+        // Rawr 17U fork: TRANSFER_DST for film in video (the film frame is blitted in).
         ownedImages_.push_back(rawrcam::vulkan::createOwnedImage(context_.physicalDevice(), device, width, height,
-                                                                 format, VK_IMAGE_USAGE_STORAGE_BIT));
+                                                                 format, VK_IMAGE_USAGE_STORAGE_BIT |
+                                                                             VK_IMAGE_USAGE_TRANSFER_DST_BIT));
         images_.push_back(ownedImages_.back().image);
         views_.push_back(ownedImages_.back().view);
     }

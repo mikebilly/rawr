@@ -48,7 +48,22 @@ void observeWhiteBalanceResult(CameraControlState& state, const metadata::FrameM
     // TRANSFORM_MATRIX seed, and re-seeding from it would feed the
     // manual rendering back into the baseline and drift.
     const bool inManualWb = state.whiteBalanceMode == WhiteBalanceControlMode::ManualTempTint;
-    if (!inManualWb && frame.colorCorrectionTransform.valid) {
+    // Rawr 17U fork: Manual WB with no seed yet (a lens switch into a fresh session) runs the camera's AWB until
+    // there is one (CAMERA_WB_MANUAL_FALLBACK_TO_AUTO). Those frames are the camera's own (AWB on, awbMode != 0),
+    // not our echo, so they seed it too; without this the seed never came and Manual WB stayed on auto, and a Q
+    // lens's still took the camera's AWB of the quad frame (green, Tele 50>25 Q, Dec 12).
+    // Only once that AWB has settled (CONVERGED or LOCKED, or after about a second at 30 fps): a fresh session's
+    // first results carry its start transform, and a seed from them stays frozen (green viewfinder after opening
+    // the app and restoring a MEM with Manual WB on the tele, Dec 12).
+    const bool halAwb = frame.awbMode != 0;
+    bool fallbackSettled = true;
+    if (inManualWb && halAwb && !state.hasManualWhiteBalanceTransformSeed) {
+        ++state.manualWbFallbackFrames;
+        constexpr int32_t kAwbConverged = 2, kAwbLocked = 3;  // ACAMERA_CONTROL_AWB_STATE_CONVERGED / _LOCKED
+        fallbackSettled = frame.awbState == kAwbConverged || frame.awbState == kAwbLocked ||
+                          state.manualWbFallbackFrames >= 30;
+    }
+    if ((!inManualWb || (halAwb && fallbackSettled)) && frame.colorCorrectionTransform.valid) {
         state.manualWhiteBalanceTransformSeed = frame.colorCorrectionTransform.rowMajor;
         state.hasManualWhiteBalanceTransformSeed = true;
     }
@@ -56,7 +71,7 @@ void observeWhiteBalanceResult(CameraControlState& state, const metadata::FrameM
     // copy per frame only; inversion runs once on manual entry, never
     // here. Skip while in manual so our own echoed gains don't overwrite
     // the auto seed. frame.awbMode==0 means AWB OFF (manual).
-    if (!inManualWb && frame.awbMode != 0) {
+    if (halAwb && fallbackSettled) {
         const auto& g = frame.colorCorrectionGainsRggb;
         if (g[0] > 0.0f && g[1] > 0.0f && g[2] > 0.0f && g[3] > 0.0f && std::isfinite(g[0]) &&
             std::isfinite(g[1]) && std::isfinite(g[2]) && std::isfinite(g[3])) {
@@ -75,6 +90,13 @@ void observeWhiteBalanceResult(CameraControlState& state, const metadata::FrameM
             }
         }
     }
+    // Rawr 17U fork: Manual WB restored without its entry baseline (a MEM, the app reopened, another camera's
+    // values) rendered with absolute textbook gains, far from this sensor's (the tele came out green, Dec 12; before
+    // the fallback seed it silently stayed on auto). The settled AWB result that seeded it is the baseline, as on a
+    // live AUTO->MANUAL entry: the requested temperature and tint then move white relative to it.
+    if (inManualWb && halAwb && fallbackSettled && state.hasManualWhiteBalanceTransformSeed &&
+        !state.hasManualWhiteBalanceEntryGains)
+        (void)captureEntry(state);
 }
 
 void publishWhiteBalanceEstimate(CameraControlState& snapshot) {

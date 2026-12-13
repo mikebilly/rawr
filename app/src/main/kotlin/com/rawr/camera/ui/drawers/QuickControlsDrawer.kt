@@ -373,7 +373,6 @@ private fun LookPage(context: DrawerContext, embedded: Boolean, modifier: Modifi
         onSelectRenderProfile = context.onSelectRenderProfile,
         filmQuick = context.filmQuick,
         onFilmEvent = context.onFilmEvent,
-        videoMode = context.state.captureMode == CaptureMode.Video,
         onCompare = context.onCompareLook,
         onClose = context.onClose,
         embedded = embedded,

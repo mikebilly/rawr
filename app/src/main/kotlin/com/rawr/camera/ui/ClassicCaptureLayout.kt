@@ -72,6 +72,10 @@ internal fun ClassicCaptureLayout(
 ) {
     val videoLocked = videoControls.busy || videoControls.recording
     val isVideo = state.captureMode == CaptureMode.Video
+    // Rawr 17U fork: in Video the film sheet as in Photo (FILM on opens it) wherever a recording runs the film; the
+    // tonemap strip where it leaves it out - LOG / HDR, above 30 fps, a lens DCP (Paulo, Dec 13).
+    val videoTonemapStrip = isVideo && (state.videoLogEnabled || state.videoFps > 30 ||
+        DockDcp.current?.selectedFile != null)
     androidx.compose.runtime.SideEffect { MemSlots.profiles = renderProfiles; MemSlots.selectProfile = onSelectRenderProfile }
     // Studio and Minimal: the lens's DCP profiles for the DCP key of the Fn row (DockDcp), in place of the shortcut.
     androidx.compose.runtime.SideEffect {
@@ -213,6 +217,15 @@ internal fun ClassicCaptureLayout(
             if (recordingNow && valuesBelow && !landscapePanel) {
                 // U4: the time code and the recording's figures in place of the top row.
                 RecordingTopBar(videoControls)
+            } else if (cleanRecording && landscapePanel && isVideo) {
+                // Held sideways, recording with nothing else on screen: the recording's figures in this black margin,
+                // the one across the picture from the shutter whichever way the phone is turned - the shutter's side
+                // is where the hand holds the phone and covers them - and nothing over the picture (Paulo, Dec 13).
+                Box(Modifier.fillMaxWidth().height(CaptureDimens.TopBarHeight).background(CaptureColors.Surface)) {
+                    Box(Modifier.fillMaxSize().turnedPanel(), contentAlignment = Alignment.Center) {
+                        RecordingMargin(videoControls)
+                    }
+                }
             } else if (cleanRecording) {
                 Spacer(Modifier.fillMaxWidth().height(CaptureDimens.TopBarHeight).background(CaptureColors.Surface))
             } else {
@@ -289,7 +302,7 @@ internal fun ClassicCaptureLayout(
                         .align(Alignment.TopCenter),
                     slotFrame = photoFrame,
                     forceCompact = isVideo,
-                    forceTonemapStrip = isVideo,
+                    forceTonemapStrip = videoTonemapStrip,
                     filmQuick = filmQuick,
                     onFilmEvent = onFilmEvent,
                     quick = viewfinderQuick,
@@ -353,7 +366,7 @@ internal fun ClassicCaptureLayout(
                                     bottom = 8.dp
                                 ),
                                 forceCompact = isVideo,
-                                forceTonemapStrip = isVideo,
+                                forceTonemapStrip = videoTonemapStrip,
                                 filmQuick = filmQuick,
                                 onFilmEvent = onFilmEvent,
                                 quick = if (lookOnly) viewfinderQuick.copy(showExposure = false) else viewfinderQuick,
@@ -364,7 +377,7 @@ internal fun ClassicCaptureLayout(
                 }
                 // U6, 16:9 video held sideways (the picture runs behind the panel): while recording, the time code at
                 // the top centre of the picture (Paulo's pick); the read-out is in the panel's outer corner (below).
-                if (landscapePanel && isVideo && bleedRatio != null && videoControls.recording) {
+                if (landscapePanel && isVideo && bleedRatio != null && videoControls.recording && !cleanRecording) {
                     Box(Modifier.fillMaxWidth().height(photoFrame.height)) {
                         Box(Modifier.fillMaxSize().turnedPanel().padding(10.dp)) {
                             if (videoControls.recording) {
@@ -412,7 +425,7 @@ internal fun ClassicCaptureLayout(
                                     onSelectRenderProfile = onSelectRenderProfile,
                                     modifier = Modifier.fillMaxWidth().padding(horizontal = 4.dp),
                                     forceCompact = isVideo,
-                                    forceTonemapStrip = isVideo,
+                                    forceTonemapStrip = videoTonemapStrip,
                                     filmQuick = filmQuick,
                                     onFilmEvent = onFilmEvent,
                                     quick = if (lookOnly) viewfinderQuick.copy(showLook = false) else viewfinderQuick,
@@ -447,8 +460,10 @@ internal fun ClassicCaptureLayout(
                                 androidx.compose.runtime.CompositionLocalProvider(LocalMonitorTwoRows provides true) {
                                     if (isVideo) {
                                         // Open Gate: the time code and the sound meter are in the controls (option B).
-                                        if (bleedRatio == null) VideoTimingMonitor(videoControls, compactLine = true)
-                                        else VideoTimingMonitor(
+                                        // While recording its figures are in the controls too (RecordingGrid).
+                                        if (bleedRatio == null) {
+                                            if (!videoControls.recording) VideoTimingMonitor(videoControls, compactLine = true)
+                                        } else if (!cleanRecording) VideoTimingMonitor(
                                             videoControls,
                                             modifier = Modifier.align(
                                                 if (DeviceLandscapeSide.turnDegrees > 0f) Alignment.End else Alignment.Start
@@ -524,7 +539,7 @@ internal fun ClassicCaptureLayout(
                                     bottom = 0.dp
                                 ),
                                 forceCompact = isVideo,
-                                forceTonemapStrip = isVideo,
+                                forceTonemapStrip = videoTonemapStrip,
                                 filmQuick = filmQuick,
                                 onFilmEvent = onFilmEvent,
                                 quick = viewfinderQuick,
@@ -539,7 +554,8 @@ internal fun ClassicCaptureLayout(
                 // U6: the read-out is in the panel beside the picture, and the panel takes this row's room too (and the
                 // inset below): across it the panel is only ~200 dp, and its rows ran into the grey strip at the bottom.
             } else if (isVideo) {
-                VideoTimingMonitor(videoControls)
+                // The recording's top bar (above) has the sound meter: one meter only.
+                VideoTimingMonitor(videoControls, showAudioMeter = !(recordingNow && valuesBelow))
             } else if (DockLayout.slimValues) {
                 // Minimal: no footer in photo, as iG0Lka_ru drew it; the slim line under the picture has the values and
                 // the controls take the room (Paulo, Dec 8).

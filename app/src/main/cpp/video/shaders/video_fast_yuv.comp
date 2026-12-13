@@ -28,7 +28,9 @@ layout(local_size_x = VIDEO_QT, local_size_y = VIDEO_QT, local_size_z = 1) in;
 // a shared RGB tile and every output pixel interpolates from it: each demosaiced pixel then serves the ~4 output
 // pixels around it instead of being recomputed per tap. The ring around the tile is what costs: with
 // VIDEO_FAST_WARP_TURN (horizon levelling: turn and 1.1x zoom, a pixel moves up to ~4 px inside the tile at 10
-// degrees) it is 3 cells, ~2.4x the GPU work of the plain pass on the 17U; the shift-only variant needs 1 cell.
+// degrees) it is 3 cells, ~2.4x the GPU work of the plain pass on the 17U; the stabilisation warp (shake, roll and
+// rolling shutter: a few px of rotation inside the tile) needs 2.
+// Rawr 17U fork (mikebilly): both variants sample through the stabiliser's 3D homography (warpSource below).
 #ifdef VIDEO_FAST_WARP
 #ifdef VIDEO_FAST_WARP_TURN
 #define VIDEO_QUAD_CELL_RING 4
@@ -46,12 +48,12 @@ layout(local_size_x = VIDEO_QT, local_size_y = VIDEO_QT, local_size_z = 1) in;
 #endif
 
 layout(std140, binding = 2) uniform FastParams {
-    vec4 gains;        // rgb: WB gains; w: common channel ceiling (HL off clamp)
-    vec4 shaper;       // x: toe offset c; y: log2(c); z: 1 / (log2(max + c) - log2(c)); w: LUT size n
-    uvec4 yuv0;        // yOffsetWords, yStrideWords, cOffsetWords, cStrideWords
-    uvec4 yuv1;        // swapUV, monitorEnabled, meterEnabled, BT.2020 matrix (HDR video, Rawr 17U fork)
-    vec4 warp;         // cx, cy (sensor pixels), focalPx, invOutHeight (1 / outHeight)
-    vec4 warpRows[15]; // 5 vertical rolling-shutter slices x 3 rows of 3x3 M_k = scale * R_shake(t_k)^T
+    vec4 gains;   // rgb: WB gains; w: common channel ceiling (HL off clamp)
+    vec4 shaper;  // x: toe offset c; y: log2(c); z: 1 / (log2(max + c) - log2(c)); w: LUT size n
+    uvec4 yuv0;   // yOffsetWords, yStrideWords, cOffsetWords, cStrideWords
+    uvec4 yuv1;   // swapUV, monitorEnabled, BT.2020 matrix (HDR video, Rawr 17U fork)
+    vec4 warp;          // VIDEO_FAST_WARP: cx, cy (sensor pixels), focalPx, invOutHeight (1 / crop rows)
+    vec4 warpRows[15];  // 5 vertical rolling-shutter slices x 3 rows of 3x3 M_k = scale * R_shake(t_k)^T
 } fp;
 #include "video_quad_core.glsl"
 
@@ -72,7 +74,8 @@ vec2 evalHomography(vec2 o, float rn) {
 }
 
 // Sensor position sampled for output position o (sensor pixels, centres at +0.5): 3D pinhole perspective homography
-// interpolated across 5 vertical rolling-shutter slices, refined in 1 step to the sampled sensor row's readout time.
+// (shake, roll, horizon levelling and its zoom) interpolated across 5 vertical rolling-shutter slices, refined in 1
+// step to the sampled sensor row's readout time.
 vec2 warpSource(vec2 o) {
     float rn0 = (o.y - float(pc.cropY)) * fp.warp.w;
     vec2 q0 = evalHomography(o, rn0);
@@ -141,7 +144,20 @@ vec3 warpRgbAt(ivec2 q) {
     return vec3(rg, (at & 1) == 0 ? b.x : b.y);
 }
 #endif
+// Rawr 17U fork: film in video inside this pass (VideoFastPath's film mode). The Spektrafilm engine films a small
+// linear image of the frame; this pass then gives every pixel the film's colour and tone with its own luminance
+// detail, in place of the tone LUT. Two variants:
+// VIDEO_FAST_FILM_LOW - makes that small image (filmInOut): each of its pixels the RAW of a 4x4 (or 2x2) block
+//   around its centre binned per colour (no demosaic), lens shading and white balance as below;
+// VIDEO_FAST_FILM - the RAW -> YUV pass, sampling the engine's output (filmLow) and its input (filmIn).
+#if defined(VIDEO_FAST_FILM_LOW)
+layout(binding = 8, rgba16f) uniform writeonly image2D filmInOut;
+#elif defined(VIDEO_FAST_FILM)
+layout(binding = 4) uniform sampler2D filmLow;  // the film frame, display-encoded RGBA16F
+layout(binding = 7) uniform sampler2D filmIn;   // the linear image the engine filmed
+#else
 layout(binding = 4) uniform sampler2D toneLut;  // n x (n * n), RGBA16F, linear filtering
+#endif
 #if YUV_10BIT
 layout(std430, binding = 5) writeonly buffer EncoderBuffer { uint words[]; } dst;
 #else
@@ -155,11 +171,10 @@ void putHalf(uint word, uint shift, uint value) {
 }
 #endif
 layout(binding = 6, rgba8) uniform writeonly image2D monitorImage;
-layout(binding = 7, rgba16f) uniform writeonly image2D meterImage;
 
 // Rawr 17U fork: HDR video (HLG, PQ, Dolby Vision) uses the BT.2020 non-constant-luminance matrix, as signalled.
-vec3 lumaWeights() { return fp.yuv1.w != 0u ? vec3(0.2627, 0.6780, 0.0593) : vec3(0.2126, 0.7152, 0.0722); }
-vec2 chromaScale() { return fp.yuv1.w != 0u ? vec2(1.0 / 1.8814, 1.0 / 1.4746) : vec2(1.0 / 1.8556, 1.0 / 1.5748); }
+vec3 lumaWeights() { return fp.yuv1.z != 0u ? vec3(0.2627, 0.6780, 0.0593) : vec3(0.2126, 0.7152, 0.0722); }
+vec2 chromaScale() { return fp.yuv1.z != 0u ? vec2(1.0 / 1.8814, 1.0 / 1.4746) : vec2(1.0 / 1.8556, 1.0 / 1.5748); }
 
 // The regular WB pass with HL off: sanitize, then clamp every channel to the
 // lowest post-WB channel ceiling.
@@ -170,6 +185,40 @@ vec3 fastWhiteBalance(vec3 camera) {
     return min(wb, vec3(fp.gains.w));
 }
 
+#if defined(VIDEO_FAST_FILM_LOW)
+void main() {
+    ivec2 p = ivec2(gl_GlobalInvocationID.xy);
+    ivec2 lowSize = imageSize(filmInOut);
+    if (p.x >= lowSize.x || p.y >= lowSize.y) return;
+    vec2 scale = vec2(pc.outWidth, pc.outHeight) / vec2(lowSize);
+    int side = scale.x >= 3.0 ? 4 : 2;
+    vec2 centre = (vec2(p) + 0.5) * scale;
+    // An even origin keeps the CFA phase (the crop is even).
+    ivec2 origin = ivec2(pc.cropX, pc.cropY) + (ivec2(centre - 0.5 * float(side) + 0.5) & ~1);
+    vec4 shading = lensShadingGainsAt(vec2(origin) + 0.5 * float(side));
+    vec3 gain = vec3(shading.x, 0.5 * (shading.y + shading.z), shading.w);
+    vec3 sum = vec3(0.0);
+    vec3 count = vec3(0.0);
+    for (int y = 0; y < side; ++y) {
+        for (int x = 0; x < side; ++x) {
+            ivec2 q = videoMirrored(origin + ivec2(x, y));
+            int channel = videoChannelAbs(q);
+            int k = channel == 0 ? 0 : (channel == 3 ? 2 : 1);
+            sum[k] += videoRawAt(q, videoCodeAt(q));
+            count[k] += 1.0;
+        }
+    }
+    vec3 camera = sum / max(count, vec3(1.0)) * gain;
+#ifdef VIDEO_FAST_METER_LOW
+    // The scene meter's image: camera colour, as the full path's demosaic hands it (the meter applies the WB).
+    imageStore(filmInOut, p, vec4(camera, 1.0));
+#else
+    imageStore(filmInOut, p, vec4(fastWhiteBalance(camera), 1.0));
+#endif
+}
+#else
+
+#if !defined(VIDEO_FAST_FILM)
 vec3 fastTone(vec3 wb) {
     float n = fp.shaper.w;
     vec3 s = clamp((log2(wb + fp.shaper.x) - fp.shaper.y) * fp.shaper.z, 0.0, 1.0);
@@ -185,6 +234,7 @@ vec3 fastTone(vec3 wb) {
     vec3 b = textureLod(toneLut, vec2(uv.x, uv.y + k1 * n) * inv, 0.0).rgb;
     return clamp(mix(a, b, t), 0.0, 1.0);
 }
+#endif
 
 uint p010(float v, float offset, float range) { return uint(clamp(round(offset + range * v), 0.0, 1023.0)) << 6u; }
 uint u8(float v, float offset, float range) { return uint(clamp(round(offset + range * v), 0.0, 255.0)); }
@@ -195,6 +245,64 @@ void main() {
 #ifdef VIDEO_FAST_WARP
     warpBuildRgb();
 #endif
+#ifdef VIDEO_FAST_HALF
+    // Rawr 17U fork: the 2x reduced recording (1080p from the 4K crop) in this one pass. Every other thread (even
+    // cell coordinates) takes a block of 2x2 cells: each cell's four demosaiced pixels are averaged in linear light
+    // into one output pixel, then toned (or given the film); the block is one chroma sample. pc.outWidth/outHeight
+    // are the source's (twice the output's). It replaces the full path's 4K demosaic image, Lanczos resample, white
+    // balance, tonemap and YUV pack.
+    ivec2 cell = ivec2(gl_GlobalInvocationID.xy);
+    if (((cell.x | cell.y) & 1) != 0) return;
+    if (cell.x * 2 >= int(pc.outWidth) || cell.y * 2 >= int(pc.outHeight)) return;
+    ivec2 outPixel = cell;  // output coordinates of the block's first pixel (even)
+    vec3 kLuma = lumaWeights();
+    float luma[4];
+    vec3 sum = vec3(0.0);
+    for (int c = 0; c < 4; ++c) {
+        ivec2 sub = cell + ivec2(c & 1, c >> 1);
+        ivec2 base = ivec2(pc.cropX, pc.cropY) + sub * 2;
+        vec3 linear = vec3(0.0);
+#ifdef VIDEO_FAST_WARP
+        // Horizon levelling in the 2x pass: the cell's four pixels sampled at their turned, zoomed positions from
+        // the workgroup's RGB tile (as the full-size turned pass does per pixel), then averaged.
+        vec4 shadingWarp = lensShadingGainsAt(warpSource(vec2(base) + 1.0));
+        vec3 warpGain = vec3(shadingWarp.x, 0.5 * (shadingWarp.y + shadingWarp.z), shadingWarp.w);
+        [[unroll]] for (int dy = 0; dy < 2; ++dy) {
+            [[unroll]] for (int dx = 0; dx < 2; ++dx) {
+                vec2 source = warpSource(vec2(base + ivec2(dx, dy)) + 0.5) - 0.5;
+                ivec2 i0 = ivec2(floor(source));
+                vec2 f = source - vec2(i0);
+                vec3 top = mix(warpRgbAt(i0), warpRgbAt(i0 + ivec2(1, 0)), f.x);
+                vec3 bottom = mix(warpRgbAt(i0 + ivec2(0, 1)), warpRgbAt(i0 + ivec2(1, 1)), f.x);
+                linear += fastWhiteBalance(mix(top, bottom, f.y) * warpGain);
+            }
+        }
+#else
+        videoLoadCellPlane(base);
+        vec4 shading = lensShadingGainsAt(vec2(base) + 0.5);
+        [[unroll]] for (int dy = 0; dy < 2; ++dy) {
+            [[unroll]] for (int dx = 0; dx < 2; ++dx) {
+                ivec2 q = base + ivec2(dx, dy);
+                vec3 gain = vec3(shading.x, ((q.y & 1) == 0) ? shading.y : shading.z, shading.w);
+                linear += fastWhiteBalance(videoPixelRgb(dx, dy, videoCachedAt(q)) * gain);
+            }
+        }
+#endif
+        linear *= 0.25;
+#ifdef VIDEO_FAST_FILM
+        const vec3 kDetail = vec3(0.25, 0.5, 0.25);
+        vec2 filmUv = (vec2(sub * 2) + 1.0) / vec2(pc.outWidth, pc.outHeight);
+        vec3 filmLinear = pow(clamp(textureLod(filmLow, filmUv, 0.0).rgb, 0.0, 1.0), vec3(2.4));
+        float filmedLuma = dot(max(textureLod(filmIn, filmUv, 0.0).rgb, vec3(0.0)), kDetail) + 1.0e-4;
+        float detail = clamp((dot(linear, kDetail) + 1.0e-4) / filmedLuma, 0.25, 4.0);
+        vec3 encoded = pow(clamp(filmLinear * detail, 0.0, 1.0), vec3(1.0 / 2.4));
+#else
+        vec3 encoded = fastTone(linear);
+#endif
+        luma[c] = dot(kLuma, encoded);
+        sum += encoded;
+    }
+#else
     ivec2 cell = ivec2(gl_GlobalInvocationID.xy);
     ivec2 outPixel = cell * 2;
     if (outPixel.x >= int(pc.outWidth) || outPixel.y >= int(pc.outHeight)) return;
@@ -212,10 +320,16 @@ void main() {
 #ifndef VIDEO_FAST_WARP
     vec4 shading = lensShadingGainsAt(vec2(base) + 0.5);
 #endif
+#ifdef VIDEO_FAST_FILM
+    // The film at this cell (linear light) and the luminance of the image the engine filmed there.
+    const vec3 kDetail = vec3(0.25, 0.5, 0.25);
+    vec2 filmUv = (vec2(outPixel) + 1.0) / vec2(pc.outWidth, pc.outHeight);
+    vec3 filmLinear = pow(clamp(textureLod(filmLow, filmUv, 0.0).rgb, 0.0, 1.0), vec3(2.4));
+    float filmedLuma = dot(max(textureLod(filmIn, filmUv, 0.0).rgb, vec3(0.0)), kDetail) + 1.0e-4;
+#endif
     vec3 kLuma = lumaWeights();
     float luma[4];
     vec3 sum = vec3(0.0);
-    vec3 cameraSum = vec3(0.0);
     [[unroll]] for (int dy = 0; dy < 2; ++dy) {
         [[unroll]] for (int dx = 0; dx < 2; ++dx) {
             ivec2 q = base + ivec2(dx, dy);
@@ -230,12 +344,18 @@ void main() {
             vec3 gain = vec3(shading.x, ((q.y & 1) == 0) ? shading.y : shading.z, shading.w);
             vec3 camera = videoPixelRgb(dx, dy, videoCachedAt(q)) * gain;
 #endif
-            cameraSum += camera;
+#ifdef VIDEO_FAST_FILM
+            // The pixel's own luminance against the filmed image's: the detail, applied in linear light.
+            float detail = clamp((dot(fastWhiteBalance(camera), kDetail) + 1.0e-4) / filmedLuma, 0.25, 4.0);
+            vec3 encoded = pow(clamp(filmLinear * detail, 0.0, 1.0), vec3(1.0 / 2.4));
+#else
             vec3 encoded = fastTone(fastWhiteBalance(camera));
+#endif
             luma[dy * 2 + dx] = dot(kLuma, encoded);
             sum += encoded;
         }
     }
+#endif  // VIDEO_FAST_HALF
     vec3 average = sum * 0.25;
     float averageLuma = dot(kLuma, average);
     vec2 chroma = vec2(average.b - averageLuma, average.r - averageLuma) * chromaScale();
@@ -258,6 +378,10 @@ void main() {
     uint chromaWord = fp.yuv0.z + uint(outPixel.y >> 1) * fp.yuv0.w + uint(outPixel.x >> 2);
     putHalf(chromaWord, shift, u8(chroma.x, 128.0, 224.0) | (u8(chroma.y, 128.0, 224.0) << 8u));
 #endif
+#ifdef VIDEO_FAST_HALF
+    if (fp.yuv1.y != 0u) imageStore(monitorImage, cell >> 1, vec4(average, 1.0));
+#else
     if (fp.yuv1.y != 0u) imageStore(monitorImage, cell, vec4(average, 1.0));
-    if (fp.yuv1.z != 0u) imageStore(meterImage, cell, vec4(cameraSum * 0.25, 1.0));
+#endif
 }
+#endif  // !VIDEO_FAST_FILM_LOW

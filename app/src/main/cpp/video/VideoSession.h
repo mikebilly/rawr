@@ -95,6 +95,11 @@ class VideoSession final {
     const char* outputFormatName() const noexcept { return output_.outputFormatName(); }
     const char* rawStageMethod() const noexcept { return resources_.rawStageMethod(); }
     VkImageView monitorView(uint32_t slot) const noexcept { return resources_.monitorView(slot); }
+    // Rawr 17U fork: film in video (VideoRecorder::setFilm); set after start(), cleared by stop().
+    void setFilm(std::shared_ptr<spektrafilm_native::SpektraFilm> engine, const spektrafilm_native::FilmLook& look,
+                 uint32_t fps = 0) {
+        recorder_.setFilm(std::move(engine), look, fps);
+    }
     VkImage monitorImage(uint32_t slot) const noexcept { return resources_.monitorImage(slot); }
     // Waits briefly for an encoder buffer; still none is a video drop. The
     // wait stays short because it holds the frame submit path.

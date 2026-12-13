@@ -31,6 +31,8 @@ float correlatedColorTemperatureKelvin(const Xy& xy);
 // above the locus (greenish), mirroring the in-app tint convention where
 // positive tint pushes green. Returns NaN when either input is degenerate.
 float deltaUvFromPlanckian(const Xy& xy, float cctKelvin);
+// Rawr 17U fork: the inverse of the two above, the xy at [cctKelvin] on the Planckian locus moved by [duv] in v.
+Xy xyFromCctDuv(float cctKelvin, float duv);
 
 // Android/DNG reference-illuminant values follow TIFF/EXIF LightSource IDs.
 // Returns a nominal CCT only for illuminants with a well-defined useful CCT.
