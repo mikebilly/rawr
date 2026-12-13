@@ -25,6 +25,10 @@
 //   debug.rawr.img_algo   2 (default): look-ahead adaptive follower (tuned offline on the Dec 13 clips: walking
 //                         footstep shake 2.5-10 Hz at or below the stock camera's, roll 3-5x lower than algo 1);
 //                         1: the round-2/3 smoother (centred mean + one-pole + tanh limit, gyro fusion)
+//   debug.rawr.img_algo=3 (default): as 2, but pitch/yaw come from a small optimisation re-solved every frame
+//                         over the look-ahead (minimise the path's acceleration + img_mu x distance from the actual
+//                         camera, inside the crop's room): same footstep shake as 2, half the drift (subject centred)
+//   algo 3 knob: img_mu (default 30 = 3e-5) centring weight; higher = more centred, more shake
 //   algo 2 knobs: img_tau_ms (default 250) follower time constant; img_taur_ms (600) roll's; img_adapt (100 %)
 //                         how strongly a look-ahead that needs the crop's room stiffens the follower; img_lo (65 %)
 //                         room use where that starts; img_lin (95 %) linear share of the soft limit; img_center
@@ -32,6 +36,8 @@
 //                         centred); img_rroom (40 = 4.0 deg) roll room; img_clamp (90 %) share of the crop's room
 
 #include <sys/system_properties.h>
+
+#include "geometry/StabilizerTuning.h"
 
 #include <algorithm>
 #include <array>
@@ -56,7 +62,8 @@ struct ImageStabSettings {
     float crossoverMs = 400.0f;
     float clamp = 0.8f;
     bool hold = true;
-    int algo = 2;
+    int algo = 3;
+    float mu = 3.0e-5f;
     float taurMs = 600.0f;
     float adapt = 1.0f, lo = 0.65f, lin = 0.95f, center = 1.0f;
     float rollRoomRad = 0.0698f;
@@ -83,8 +90,9 @@ struct ImageStabSettings {
         cached.kx = float(std::clamp(readInt("debug.rawr.img_kx", 100), -300, 300)) / 100.0f;
         cached.ky = float(std::clamp(readInt("debug.rawr.img_ky", 100), -300, 300)) / 100.0f;
         cached.kr = float(std::clamp(readInt("debug.rawr.img_kr", 100), -300, 300)) / 100.0f;
-        cached.algo = std::clamp(readInt("debug.rawr.img_algo", 2), 1, 2);
-        const bool v2 = cached.algo == 2;
+        cached.algo = std::clamp(readInt("debug.rawr.img_algo", 3), 1, 3);
+        const bool v2 = cached.algo >= 2;
+        cached.mu = float(std::clamp(readInt("debug.rawr.img_mu", 30), 1, 100000)) * 1.0e-6f;
         cached.tauMs = float(std::clamp(readInt("debug.rawr.img_tau_ms", v2 ? 250 : 1000), 50, 20000));
         cached.taurMs = float(std::clamp(readInt("debug.rawr.img_taur_ms", 600), 50, 20000));
         cached.adapt = float(std::clamp(readInt("debug.rawr.img_adapt", 100), 0, 300)) / 100.0f;
@@ -93,7 +101,8 @@ struct ImageStabSettings {
         cached.center = float(std::clamp(readInt("debug.rawr.img_center", 100), 0, 1000)) / 100.0f;
         cached.rollRoomRad = float(std::clamp(readInt("debug.rawr.img_rroom", 40), 0, 150)) / 10.0f * 0.017453293f;
         cached.crossoverMs = float(std::clamp(readInt("debug.rawr.img_xover_ms", v2 ? 0 : 400), 0, 5000));
-        cached.look = std::clamp(readInt("debug.rawr.img_look", v2 ? 10 : 6), 0, 10);
+        // The look-ahead the ring gives (debug.rawr.stab_lookahead / Settings, 10 by default; 20 measured better).
+        cached.look = std::clamp(readInt("debug.rawr.img_look", v2 ? std::clamp(stabilizerTuning().lookaheadFrames, 4, 20) : 6), 0, 20);
         cached.minConfidence = float(std::clamp(readInt("debug.rawr.img_conf", v2 ? 25 : 50), 0, 100)) / 100.0f;
         cached.rollingShutter = std::clamp(readInt("debug.rawr.img_rs", 2), 0, 2);
         cached.roll = std::clamp(readInt("debug.rawr.img_roll", 2), 0, 2);
@@ -210,7 +219,7 @@ class ImagePathLog {
     // time (interpolated between neighbours when the frame itself has no entry) and, past the newest measured frame,
     // extrapolated at the recent speed (a fixed window: no jumps when the worker runs a frame or two behind).
     struct Window {
-        static constexpr int kMax = 10;
+        static constexpr int kMax = 20;
         float x[2 * kMax + 1] = {}, y[2 * kMax + 1] = {}, r[2 * kMax + 1] = {};
         int look = 0;
         int future = 0;  // measured frames after t
@@ -288,6 +297,159 @@ class ImagePathLog {
     float lastDx_ = 0.0f, lastDy_ = 0.0f;
 };
 
+// Algorithm 3's per-frame optimisation, one axis: over the window [t-K .. t+L] plus a tail of T frames extrapolated
+// at the recent speed, find the virtual path v minimising sum (second difference of v)^2 + mu * w * (p - v)^2 with
+// v fixed on the K past frames and |p - v| <= room (1.5 x room on the tail). The constraint is a box, solved
+// exactly by an active set (validated against OSQP on the Dec 13 clips: within 0.5 px; 1-3 solves a frame).
+class PathQp {
+   public:
+    static constexpr int K = 3, T = 30, kMaxL = 20, kMaxN = kMaxL + 1 + T;
+    void configure(int L, float mu) {
+        if (L == L_ && mu == mu_) return;
+        L_ = L;
+        mu_ = mu;
+        n_ = L + 1 + T;
+        const int N = K + n_;
+        // H = 2 Af'Af + 2 mu W (free part), C = 2 Af'Ap (coupling to the fixed past)
+        for (int i = 0; i < n_; ++i) {
+            for (int j = 0; j < n_; ++j) H_[i][j] = 0.0;
+            for (int j = 0; j < K; ++j) C_[i][j] = 0.0;
+        }
+        for (int r = 0; r + 2 < N; ++r) {
+            const int c[3] = {r, r + 1, r + 2};
+            const double d[3] = {1.0, -2.0, 1.0};
+            for (int a = 0; a < 3; ++a) {
+                if (c[a] < K) continue;
+                for (int b = 0; b < 3; ++b) {
+                    if (c[b] < K)
+                        C_[c[a] - K][c[b]] += 2.0 * d[a] * d[b];
+                    else
+                        H_[c[a] - K][c[b] - K] += 2.0 * d[a] * d[b];
+                }
+            }
+        }
+        for (int i = 0; i < n_; ++i) {
+            w_[i] = i <= L ? 1.0 : 0.3;
+            H_[i][i] += 2.0 * double(mu) * w_[i];
+        }
+        // H^-1, column by column through the same solver (no constraint active: the usual case is one product).
+        bool none[kMaxN] = {};
+        double zero[kMaxN] = {}, e[kMaxN], col[kMaxN];
+        for (int c = 0; c < n_; ++c) {
+            for (int i = 0; i < n_; ++i) e[i] = i == c ? -1.0 : 0.0;
+            solveFree(e, none, zero, col);
+            for (int i = 0; i < n_; ++i) Hinv_[i][c] = col[i];
+        }
+    }
+    // p: K + n values (past, current, future, tail); vPast: K values. Returns v at the current frame.
+    double solve(const double* p, const double* vPast, double room) {
+        double g[kMaxN], lo[kMaxN], hi[kMaxN], x[kMaxN], val[kMaxN];
+        bool fixed[kMaxN];
+        for (int i = 0; i < n_; ++i) {
+            double cv = 0.0;
+            for (int j = 0; j < K; ++j) cv += C_[i][j] * vPast[j];
+            g[i] = cv - 2.0 * double(mu_) * w_[i] * p[K + i];
+            const double b = i <= L_ ? room : 1.5 * room;
+            lo[i] = p[K + i] - b;
+            hi[i] = p[K + i] + b;
+            fixed[i] = false;
+            val[i] = 0.0;
+        }
+        bool inside = true;
+        for (int i = 0; i < n_; ++i) {
+            double v = 0.0;
+            for (int j = 0; j < n_; ++j) v -= Hinv_[i][j] * g[j];
+            x[i] = v;
+            inside = inside && v >= lo[i] - 1e-9 && v <= hi[i] + 1e-9;
+        }
+        if (inside) return x[0];
+        for (int it = 0; it < 40; ++it) {
+            if (!solveFree(g, fixed, val, x)) return x[0];
+            int worst = -1;
+            double worstEx = 1e-9;
+            for (int i = 0; i < n_; ++i) {
+                if (fixed[i]) continue;
+                const double ex = x[i] < lo[i] ? lo[i] - x[i] : (x[i] > hi[i] ? x[i] - hi[i] : 0.0);
+                if (ex > worstEx) {
+                    worstEx = ex;
+                    worst = i;
+                }
+            }
+            if (worst >= 0) {
+                fixed[worst] = true;
+                val[worst] = x[worst] < lo[worst] ? lo[worst] : hi[worst];
+                continue;
+            }
+            int release = -1;
+            double best = 0.0;
+            for (int i = 0; i < n_; ++i) {
+                if (!fixed[i]) continue;
+                double grad = g[i];
+                for (int j = 0; j < n_; ++j) grad += H_[i][j] * x[j];
+                const bool atLo = val[i] <= lo[i] + 1e-9;
+                if ((atLo && grad < 0.0) || (!atLo && grad > 0.0)) {
+                    if (std::fabs(grad) > best) {
+                        best = std::fabs(grad);
+                        release = i;
+                    }
+                }
+            }
+            if (release < 0) break;
+            fixed[release] = false;
+        }
+        return x[0];
+    }
+    [[nodiscard]] int horizon() const { return L_; }
+
+   private:
+    // Solves the free variables with the fixed ones at val (Cholesky on the reduced system).
+    bool solveFree(const double* g, const bool* fixed, const double* val, double* x) {
+        int idx[kMaxN], m = 0;
+        for (int i = 0; i < n_; ++i) {
+            if (fixed[i])
+                x[i] = val[i];
+            else
+                idx[m++] = i;
+        }
+        if (m == 0) return true;
+        static thread_local double A[kMaxN][kMaxN], b[kMaxN];
+        for (int a = 0; a < m; ++a) {
+            double r = -g[idx[a]];
+            for (int j = 0; j < n_; ++j)
+                if (fixed[j]) r -= H_[idx[a]][j] * val[j];
+            b[a] = r;
+            for (int c = 0; c < m; ++c) A[a][c] = H_[idx[a]][idx[c]];
+        }
+        for (int j = 0; j < m; ++j) {  // Cholesky in place (lower)
+            double d = A[j][j];
+            for (int k = 0; k < j; ++k) d -= A[j][k] * A[j][k];
+            if (d <= 1e-12) return false;
+            d = std::sqrt(d);
+            A[j][j] = d;
+            for (int i = j + 1; i < m; ++i) {
+                double s = A[i][j];
+                for (int k = 0; k < j; ++k) s -= A[i][k] * A[j][k];
+                A[i][j] = s / d;
+            }
+        }
+        for (int i = 0; i < m; ++i) {
+            double s = b[i];
+            for (int k = 0; k < i; ++k) s -= A[i][k] * b[k];
+            b[i] = s / A[i][i];
+        }
+        for (int i = m - 1; i >= 0; --i) {
+            double s = b[i];
+            for (int k = i + 1; k < m; ++k) s -= A[k][i] * b[k];
+            b[i] = s / A[i][i];
+        }
+        for (int a = 0; a < m; ++a) x[idx[a]] = b[a];
+        return true;
+    }
+    int L_ = -1, n_ = 0;
+    float mu_ = -1.0f;
+    double H_[kMaxN][kMaxN] = {}, Hinv_[kMaxN][kMaxN] = {}, C_[kMaxN][K] = {}, w_[kMaxN] = {};
+};
+
 // Algorithm 2's virtual camera (debug.rawr.img_algo=2): a critically damped follower of the centred mean of the
 // measured path, stiffened when the look-ahead says the path is about to need more of the crop's room than `lo` (it
 // follows slow sway early and keeps room for the footstep shake: no edge jerks), pulled gently toward the actual
@@ -343,6 +505,35 @@ class ImageStabFollower {
         const float share = img.clamp > 0.0f ? img.clamp : 1.0f;
         const float roomX = std::max(30.0f, halfW + marginX - scale * halfW - std::fabs(out.r) * halfH) * share;
         const float roomY = std::max(30.0f, halfH + marginY - scale * halfH - std::fabs(out.r) * halfW) * share;
+        if (img.algo == 3 && L >= 1 && L <= PathQp::kMaxL) {
+            if (restart) histN_ = 0;
+            qpX_.configure(L, img.mu);
+            qpY_.configure(L, img.mu);
+            const auto axis = [&](PathQp& qp, const float* P, float* hist, float room) {
+                constexpr int K = PathQp::K, T = PathQp::T;
+                double p[K + PathQp::kMaxL + 1 + T], vp[K];
+                const int lb = std::min(K, L);  // window has `look` frames of past
+                for (int k = -K; k <= L; ++k) p[K + k] = P[std::max(k, -lb)];
+                const int s0 = std::max(-lb, L - 5);
+                const double sp = (double(P[L]) - double(P[s0])) / double(std::max(1, L - s0));
+                for (int k = 1; k <= T; ++k) p[K + L + k] = double(P[L]) + sp * k;
+                for (int j = 0; j < K; ++j) {
+                    const int back = K - j;  // frames before t
+                    vp[j] = back <= histN_ ? double(hist[K - back]) : p[j];
+                }
+                const double v = qp.solve(p, vp, double(room));
+                for (int j = 0; j + 1 < K; ++j) hist[j] = hist[j + 1];
+                hist[K - 1] = float(v);
+                return float(double(P[0]) - v);
+            };
+            out.x = axis(qpX_, X, histX_, roomX);
+            out.y = axis(qpY_, Y, histY_, roomY);
+            histN_ = std::min(histN_ + 1, PathQp::K);
+            posX_ = X[0] - out.x;
+            posY_ = Y[0] - out.y;
+            velX_ = velY_ = 0.0f;
+            return out;
+        }
         for (int k = 0; k <= L; ++k) {
             const float tk = float(k) * dt;
             out.useX = std::max(out.useX, std::fabs(X[k] - (posX_ + velX_ * tk)) / roomX);
@@ -385,6 +576,9 @@ class ImageStabFollower {
     int64_t lastT_ = 0;
     float posX_ = 0, posY_ = 0, velX_ = 0, velY_ = 0, wX_ = 0, wY_ = 0;
     float posR_ = 0, velR_ = 0;
+    PathQp qpX_, qpY_;
+    float histX_[PathQp::K] = {}, histY_[PathQp::K] = {};
+    int histN_ = 0;
 };
 
 inline ImagePathLog& imagePathLog() noexcept {

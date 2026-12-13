@@ -194,7 +194,7 @@ std::optional<VideoFastPath::Warp> VideoRecorder::computeStabilizerWarp(bool fas
     // (y = -sx/f, x = sy/f), as the solver. A frame not measured yet keeps the gyro correction (state 3, logged).
     float imgCorrX = 0.0f, imgCorrY = 0.0f;
     int imgState = 0;
-    if (const auto img = imageStabSettings(); img.on && img.algo == 2 && motion.valid && geom.focalPx > 0.0f) {
+    if (const auto img = imageStabSettings(); img.on && img.algo >= 2 && motion.valid && geom.focalPx > 0.0f) {
         // Algorithm 2 (tuned offline on the Dec 13 clips, tmp/sim): the virtual camera is a critically damped
         // follower of the centred mean of the measured path. It stiffens when the look-ahead says the path is about
         // to need more of the crop's room than `lo` (so it follows slow sway early and keeps room for the footstep
