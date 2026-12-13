@@ -336,7 +336,11 @@ rawrcam::video::VideoLookahead* FrameSubmitCoordinator::lookaheadForRecording() 
         std::lock_guard<std::mutex> lock(lookaheadDrainMutex_);
         if (lookaheadDrain_.load() != 1) lookaheadDrain_.store(0);
     }
-    const int frames = rawrcam::geometry::stabilizerTuning().lookaheadFrames;
+    // Image stabilisation needs a 20-frame look-ahead (geometry/ImagePath.h); the gyro-only one keeps its setting.
+    const int frames = rawrcam::geometry::imageStabSettings().on
+                           ? std::max(rawrcam::geometry::stabilizerTuning().lookaheadFrames,
+                                      rawrcam::geometry::kImageStabLookaheadFrames)
+                           : rawrcam::geometry::stabilizerTuning().lookaheadFrames;
     // Only when the warp can apply to this recording's geometry: otherwise the ring would cost memory, a late
     // viewfinder and the clip's last frames for nothing.
     const bool wanted = frames > 0 && rawrcam::geometry::stabilizerEngine().enabled() && videoOutput_ &&

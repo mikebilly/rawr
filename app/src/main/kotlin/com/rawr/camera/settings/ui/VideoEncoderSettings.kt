@@ -435,16 +435,32 @@ private fun StabilisationGroup() {
     var levelHorizon by androidx.compose.runtime.remember {
         androidx.compose.runtime.mutableStateOf(com.rawr.camera.video.StabilizerSensor.levelHorizon(context))
     }
+    var imageStab by androidx.compose.runtime.remember {
+        androidx.compose.runtime.mutableStateOf(com.rawr.camera.video.StabilizerSensor.imageStab(context))
+    }
     SettingsGroup(
         title = "Stabilisation",
         description = "3D gyro stabilisation with sub-pixel perspective warp and rolling-shutter compensation. " +
             "Stabilises pitch, yaw and roll inside the sensor's spare area (4K and 1080p; Open Gate keeps lens OIS " +
-            "on instead). Lens OIS is turned off while gyro stabilisation runs. Don't stabilise again in Gyroflow."
+            "on instead). Don't stabilise again in Gyroflow."
     ) {
         SettingsRow("Stabilisation", value = listOf("Off", "Standard", "Strong")[mode])
         CompactChoiceRow(listOf(0, 1, 2), mode, { listOf("Off", "Standard", "Strong")[it] }) {
             mode = it
             com.rawr.camera.video.StabilizerSensor.setMode(context, it)
+        }
+        SettingDivider()
+        SettingsSwitchRow(
+            title = "Optical + image stabilisation",
+            checked = imageStab,
+            enabled = mode > 0,
+            supportingText = "Keeps lens OIS on, so frames stay sharp (2-3x sharper at 3.2x than with OIS off), and " +
+                "measures the picture's own motion to steady it, looking 20 frames ahead. Off: gyro only, with OIS " +
+                "off while it runs. Fast whip pans fall back on the gyro.",
+            testTag = SettingsTestTags.row("VideoEncoder", "image_stab")
+        ) {
+            imageStab = it
+            com.rawr.camera.video.StabilizerSensor.setImageStab(context, it)
         }
         SettingDivider()
         SettingsSwitchRow(

@@ -1,39 +1,31 @@
 #pragma once
 
-// Rawr 17U fork: OIS + image stabilisation (debug.rawr.img_stab=1).
+// Rawr 17U fork: Optical + image stabilisation (Settings > Video Encoder > Stabilisation, on by default).
 //
-// OIS stays on (sharp frames, like the stock camera); the picture's pitch/yaw motion is then taken from the image
-// itself (video/ImageMotion.h, measured on look-ahead ring thumbnails), because the gyro does not see what the OIS
-// lens does. The worker appends each frame's measured motion here; the recorder, rendering a frame ~10 frames late,
-// reads the measured path around it, smooths it and warps by the difference. Roll and the rolling-shutter
-// differential still come from the gyro. Every knob is a debug property (read about once a second):
-//   debug.rawr.img_stab   1 on (also: thumbnails, OIS kept on, viewfinder OIS-only)
-//   debug.rawr.img_kx/ky  share and sign of the image correction, % (default 100); img_kr the same for roll
-//   debug.rawr.img_tau_ms slow path smoothing (default 1000: follows where the camera points, keeps it centred)
-//   debug.rawr.img_look   centred smoothing half-window, frames (default 6)
-//   debug.rawr.img_conf   minimum tracking confidence, % (default 50): below it the frame counts as no motion
-//   debug.rawr.img_rs     rolling shutter per slice: 0 none, 1 the gyro's differential (over-corrects with OIS on:
-//                         "stretching"), 2 from the measured image speed x readout (default 2)
-//   debug.rawr.img_roll   roll: 0 none, 1 the gyro's, 2 the fused path's like pitch/yaw (default 2: the periscope tele
-//                         turns the picture slightly with OIS, which the gyro does not see)
-//   debug.rawr.img_xover_ms  gyro/image crossover (default 400): below it the gyro's path (no parallax, no walking
-//                         bob), above it the measured image (what OIS does); 0 = image only
-//   debug.rawr.img_clamp  soft limit of the correction, % of the crop's room (default 80; 0 off): near the edge the
-//                         smooth path follows instead of the crop solver scaling the whole warp down (walking)
-//   debug.rawr.img_hold   1: a frame without a usable measurement keeps the last measured speed (decaying)
-//                         instead of counting as no motion (default 1)
-//   debug.rawr.img_algo   2 (default): look-ahead adaptive follower (tuned offline on the Dec 13 clips: walking
-//                         footstep shake 2.5-10 Hz at or below the stock camera's, roll 3-5x lower than algo 1);
-//                         1: the round-2/3 smoother (centred mean + one-pole + tanh limit, gyro fusion)
-//   debug.rawr.img_algo=3 (default): as 2, but pitch/yaw come from a small optimisation re-solved every frame
-//                         over the look-ahead (minimise the path's acceleration + img_mu x distance from the actual
-//                         camera, inside the crop's room): same footstep shake as 2, half the drift (subject centred)
-//   algo 3 knob: img_mu (default 30 = 3e-5) centring weight; higher = more centred, more shake
-//   algo 2 knobs: img_tau_ms (default 250) follower time constant; img_taur_ms (600) roll's; img_adapt (100 %)
-//                         how strongly a look-ahead that needs the crop's room stiffens the follower; img_lo (65 %)
-//                         room use where that starts; img_lin (95 %) linear share of the soft limit; img_center
-//                         (100 = 1.0/s) pull of the virtual camera toward the actual one (keeps the subject
-//                         centred); img_rroom (40 = 4.0 deg) roll room; img_clamp (90 %) share of the crop's room
+// Lens OIS stays on (frames 2-3x sharper at 3.2x than with OIS off) and the picture's pitch/yaw/roll motion is
+// measured on the image itself (video/ImageMotion.h, on look-ahead ring thumbnails), because the gyro does not see
+// what the OIS lens does and the HAL does not report the lens position. The worker appends each frame's motion here;
+// the recorder, rendering a frame ~20 frames late, plans the virtual camera over that look-ahead (ImageStabFollower:
+// a small optimisation re-solved each frame) and warps by the difference. Frames the tracker cannot read (fast whip
+// pans: smeared) keep the last speed, blended with the gyro when the body moves fast (OIS out of travel).
+// Tuned and checked offline on the Dec 13 clips (tmp/sim, tmp/r9): walking footstep shake at or below the stock
+// camera's where the image is readable, roll below it; 30/60 fps, 1x/3.2x, portrait/landscape alike.
+//
+// Debug properties (read about once a second; the defaults are the tuned values):
+//   debug.rawr.img_stab   1/0 forces it on/off (default: the app's setting)
+//   debug.rawr.img_algo   3 optimisation (default), 2 adaptive follower, 1 round-2 smoother (fallbacks)
+//   debug.rawr.img_mu     centring weight x1e-6 (30): higher keeps the subject more centred, a little more shake
+//   debug.rawr.img_look   look-ahead frames (the ring's, at least 20)
+//   debug.rawr.img_conf   minimum tracking confidence, % (25 for algo 2/3)
+//   debug.rawr.img_rs     rolling shutter per slice: 0 none, 1 gyro, 2 measured image speed (default 2)
+//   debug.rawr.img_roll   roll: 0 none, 1 gyro, 2 measured (default 2)
+//   debug.rawr.img_clamp  share of the crop's room the correction may use, % (90)
+//   debug.rawr.img_gyrofill  1: unreadable fast frames lean on the gyro (default 1)
+//   debug.rawr.img_dual   1: weak frames are re-tracked on 2x2-binned thumbnails (default 1)
+//   debug.rawr.img_dump   1: every thumbnail to the app's private files (offline replays)
+//   roll (algo 2 and 3): img_taur_ms, img_rroom; algo 2 only: img_tau_ms, img_adapt, img_lo, img_lin, img_center;
+//   algo 1 only:
+//   img_kx/ky/kr, img_xover_ms, img_hold
 
 #include <sys/system_properties.h>
 
@@ -72,6 +64,16 @@ struct ImageStabSettings {
     bool dualScale = true;
 };
 
+// The app's choice (Settings > Video Encoder > Stabilisation > Optical + image stabilisation), set over JNI;
+// debug.rawr.img_stab=1/0 overrides it either way.
+inline std::atomic<bool>& appImageStab() noexcept {
+    static std::atomic<bool> on{false};
+    return on;
+}
+// The look-ahead image stabilisation needs: 20 frames (Dec 13 replays: 20 sits 15-25% from the whole-clip optimum,
+// 10 about twice that; the ring holds at most 20).
+constexpr int kImageStabLookaheadFrames = 20;
+
 [[nodiscard]] inline ImageStabSettings imageStabSettings() noexcept {
     static std::mutex mutex;
     static ImageStabSettings cached;
@@ -89,7 +91,8 @@ struct ImageStabSettings {
             const long v = std::strtol(value, &end, 10);
             return end && end != value ? int(v) : fallback;
         };
-        cached.on = readInt("debug.rawr.img_stab", 0) == 1;
+        const int forced = readInt("debug.rawr.img_stab", -1);
+        cached.on = forced == 1 || (forced != 0 && appImageStab().load());
         cached.kx = float(std::clamp(readInt("debug.rawr.img_kx", 100), -300, 300)) / 100.0f;
         cached.ky = float(std::clamp(readInt("debug.rawr.img_ky", 100), -300, 300)) / 100.0f;
         cached.kr = float(std::clamp(readInt("debug.rawr.img_kr", 100), -300, 300)) / 100.0f;
@@ -105,7 +108,10 @@ struct ImageStabSettings {
         cached.rollRoomRad = float(std::clamp(readInt("debug.rawr.img_rroom", 40), 0, 150)) / 10.0f * 0.017453293f;
         cached.crossoverMs = float(std::clamp(readInt("debug.rawr.img_xover_ms", v2 ? 0 : 400), 0, 5000));
         // The look-ahead the ring gives (debug.rawr.stab_lookahead / Settings, 10 by default; 20 measured better).
-        cached.look = std::clamp(readInt("debug.rawr.img_look", v2 ? std::clamp(stabilizerTuning().lookaheadFrames, 4, 20) : 6), 0, 20);
+        cached.look = std::clamp(
+            readInt("debug.rawr.img_look",
+                    v2 ? std::clamp(std::max(stabilizerTuning().lookaheadFrames, kImageStabLookaheadFrames), 4, 20) : 6),
+            0, 20);
         cached.minConfidence = float(std::clamp(readInt("debug.rawr.img_conf", v2 ? 25 : 50), 0, 100)) / 100.0f;
         cached.rollingShutter = std::clamp(readInt("debug.rawr.img_rs", 2), 0, 2);
         cached.roll = std::clamp(readInt("debug.rawr.img_roll", 2), 0, 2);

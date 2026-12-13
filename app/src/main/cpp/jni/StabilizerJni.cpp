@@ -3,6 +3,7 @@
 #include <ctime>
 #include <string>
 
+#include "geometry/ImagePath.h"
 #include "geometry/Stabilizer.h"
 #include "geometry/StabilizerDiag.h"
 #include "geometry/StabilizerTuning.h"
@@ -31,6 +32,12 @@ extern "C" JNIEXPORT void JNICALL Java_com_rawr_camera_video_NativeStabilizer_pu
                                                                                         jfloat gy, jfloat gz) {
     rawrcam::geometry::stabilizerEngine().pushGravity(int64_t(timeNs), float(gx), float(gy), float(gz));
     rawrcam::geometry::stabilizerDiag().gravityAt(int64_t(timeNs), float(gx), float(gy), float(gz));
+}
+
+// Rawr 17U fork: Optical + image stabilisation (geometry/ImagePath.h), the app's setting.
+extern "C" JNIEXPORT void JNICALL Java_com_rawr_camera_video_NativeStabilizer_setImageStab(JNIEnv*, jobject,
+                                                                                         jboolean on) {
+    rawrcam::geometry::appImageStab().store(on == JNI_TRUE);
 }
 
 // Rawr 17U fork: the stabilisation was applied to a recorded frame in the last half second.

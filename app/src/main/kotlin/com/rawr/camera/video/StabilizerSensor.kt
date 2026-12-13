@@ -53,6 +53,7 @@ internal class StabilizerSensor(context: Context) : SensorEventListener {
         val crop = lab(appContext).cropZoom.takeIf { it > 0f } ?: zoom
         runCatching { NativeStabilizer.configure(tau, wantHorizon, crop) }
         pushLab(appContext)
+        pushImageStab(appContext)
 
         if (want && !listeningGyro) {
             val handler = ensureHandler()
@@ -125,6 +126,29 @@ internal class StabilizerSensor(context: Context) : SensorEventListener {
         fun setMode(context: Context, mode: Int) {
             context.applicationContext.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit()
                 .putInt(KEY, mode.coerceIn(0, 2)).apply()
+            pushImageStab(context)
+        }
+
+        private const val KEY_IMAGE = "video_image_stab"
+
+        /**
+         * Optical + image stabilisation: lens OIS stays on (sharp frames) and the picture's own measured motion drives
+         * the correction (cpp geometry/ImagePath.h), with a 20-frame look-ahead. Off: gyro only, OIS off while it runs.
+         */
+        fun imageStab(context: Context): Boolean =
+            context.applicationContext.getSharedPreferences(PREFS, Context.MODE_PRIVATE).getBoolean(KEY_IMAGE, true)
+
+        fun setImageStab(context: Context, on: Boolean) {
+            context.applicationContext.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit()
+                .putBoolean(KEY_IMAGE, on).apply()
+            pushImageStab(context)
+        }
+
+        /** Native gets it only while Stabilisation is on (Off: no tracker, OIS as set). */
+        fun pushImageStab(context: Context) {
+            val on = imageStab(context) && mode(context) > 0
+            runCatching { NativeStabilizer.setImageStab(on) }
+            StabilizerState.setImageStab(on)
         }
 
         fun levelHorizon(context: Context): Boolean =

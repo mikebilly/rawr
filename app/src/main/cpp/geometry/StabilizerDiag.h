@@ -107,8 +107,8 @@ class StabilizerDiag {
         warps_.push_back(w);
     }
 
-    // Rawr 17U fork (debug.rawr.ois_dump): Xiaomi vendor tag values per result, a "V,..." row each, for finding a
-    // tag that follows the OIS lens. Capped at 40 MB (the gyro blob is ~8 KB of hex a frame).
+    // Rawr 17U fork: extra rows (the image tracker's "M,..." and the image stabilisation's "I,...", geometry/ImagePath.h).
+    // Capped at 40 MB.
     void vendor(const std::string& row) {
         std::lock_guard<std::mutex> lock(mutex_);
         if (!active_) return;
@@ -182,7 +182,8 @@ class StabilizerDiag {
             out += line;
         }
         if (!vendor.empty()) {
-            out += "# V,sensor_ns,tag_hex,type,values... (Xiaomi vendor tags, debug.rawr.ois_dump)\n";
+            out += "# M,row0mid_ns,prev_row0mid_ns,dx,dy,rot,confidence,tracked,ms (image motion, RAW px)\n";
+            out += "# I,row0mid_ns,corr_x,corr_y,state,corr_roll,use_x,use_y (image stabilisation)\n";
             out += vendor;
         }
         return out;

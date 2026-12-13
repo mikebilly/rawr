@@ -24,7 +24,6 @@
 #include "geometry/Stabilizer.h"
 #include "geometry/StabilizerDiag.h"
 #include "geometry/ImagePath.h"
-#include "geometry/OisCentre.h"
 #include "geometry/StabilizerTuning.h"
 #include "camera/DigitalZoom.h"
 #include "video/VideoOutput.h"
@@ -132,60 +131,6 @@ std::optional<VideoFastPath::Warp> VideoRecorder::computeStabilizerWarp(bool fas
     const float envRecover = 1.0f - std::exp(-envDt / 0.25f);
     const float targetMaxLambda = heldMotion ? smoothedLambda_ * std::exp(-envDt / 0.3f)
                                              : std::min(1.0f, smoothedLambda_ + (1.0f - smoothedLambda_) * envRecover);
-
-    // Rawr 17U fork: OIS + gyro fusion, split mode (debug.rawr.ois_fusion=2, geometry/OisCentre.h). OIS stays on and
-    // takes the fast shake; the warp corrects only the slow path: each slice's pitch/yaw correction is low-passed
-    // (lowpassMs) and the low-passed OIS angle (reported principal point minus its resting average, at the slice's
-    // time + offsetMs, x k) is taken out of it, before the solver, so its crop margins see what is applied. Roll is
-    // left whole: OIS does not turn the image. Shift (sx, sy) px <-> rotation (y = -sx/f, x = sy/f), as the solver.
-    float splitOisX = 0.0f, splitOisY = 0.0f;
-    bool splitOisFound = false;
-    if (const auto fusion = oisFusionSettings(); fusion.split && motion.valid && geom.focalPx > 0.0f) {
-        // Centred low-pass, no lag: the frame is rendered ~10 frames late, so the gyro (and the lens reports) around
-        // it are known; the correction and the OIS angle are averaged over +-lowpassMs (weights 1 2 3 2 1).
-        static constexpr float kOffsets[5] = {-1.0f, -0.5f, 0.0f, 0.5f, 1.0f};
-        static constexpr float kWeights[5] = {1.0f / 9.0f, 2.0f / 9.0f, 3.0f / 9.0f, 2.0f / 9.0f, 1.0f / 9.0f};
-        std::array<Vec3, kStabilizerSlices> avg{};
-        Vec3 ois{};
-        float oisWeight = 0.0f;
-        for (int j = 0; j < 5; ++j) {
-            const int64_t shiftNs = int64_t(kOffsets[j] * fusion.lowpassMs * 1.0e6f);
-            StabilizerFrameMotion other = motion;
-            if (shiftNs != 0) {
-                auto q = query;
-                q.midTimeNs += shiftNs;
-                q.rowStartTimeNs += shiftNs;
-                q.rowEndTimeNs += shiftNs;
-                const auto sampled = engine.sampleFrame(q, std::max<int64_t>(0, timing.lookaheadNs - shiftNs));
-                if (sampled.valid) other = sampled;
-            }
-            for (std::size_t k = 0; k < kStabilizerSlices; ++k) {
-                const Vec3 rv = other.sliceQuats[k].logMap();
-                avg[k].x += rv.x * kWeights[j];
-                avg[k].y += rv.y * kWeights[j];
-            }
-            const int64_t at = query.midTimeNs + shiftNs + int64_t(fusion.offsetMs * 1.0e6f);
-            if (const auto shift = oisCentreLog().shiftAt(at)) {
-                ois.y += -((*shift)[0] * fusion.kx) / geom.focalPx * kWeights[j];
-                ois.x += ((*shift)[1] * fusion.ky) / geom.focalPx * kWeights[j];
-                oisWeight += kWeights[j];
-            }
-        }
-        if (oisWeight > 0.0f) {
-            ois.x /= oisWeight;
-            ois.y /= oisWeight;
-            splitOisFound = true;
-            splitOisX = -ois.y * geom.focalPx;
-            splitOisY = ois.x * geom.focalPx;
-        }
-        for (std::size_t k = 0; k < kStabilizerSlices; ++k) {
-            Vec3 rv = motion.sliceQuats[k].logMap();
-            rv.x = avg[k].x - ois.x;
-            rv.y = avg[k].y - ois.y;  // rv.z (roll) whole
-            motion.sliceQuats[k] = Quat::expMap(rv);
-        }
-        motion.midShake = motion.sliceQuats[kStabilizerSlices / 2].logMap();
-    }
 
     // Rawr 17U fork: OIS + image stabilisation (debug.rawr.img_stab=1, geometry/ImagePath.h). OIS stays on; the
     // pitch/yaw correction is the measured image path around this frame (the worker measured it on the look-ahead
@@ -420,46 +365,6 @@ std::optional<VideoFastPath::Warp> VideoRecorder::computeStabilizerWarp(bool fas
         plan.evenShiftY = fallbackShift_[1];
     }
 
-    // Rawr 17U fork: OIS + gyro fusion (geometry/OisCentre.h). OIS stays on; the frame's content was already moved by
-    // the reported lens shift, which the gyro warp would correct again: the warp samples that much further (the
-    // homography's source position plus the shift: rows 0/1 += shift/f * row 2, every slice). Clamped to +-200 px.
-    if (const auto fusion = oisFusionSettings(); fusion.on && !fusion.split && plan.active && plan.subpixel &&
-                                                     geom.focalPx > 0.0f) {
-        const auto shift = oisCentreLog().shiftFor(timing.row0MidExposureNs, fusion.delayFrames);
-        float dx = 0.0f, dy = 0.0f;
-        if (shift) {
-            dx = std::clamp((*shift)[0] * fusion.kx, -200.0f, 200.0f);
-            dy = std::clamp((*shift)[1] * fusion.ky, -200.0f, 200.0f);
-            const float ux = dx / geom.focalPx, uy = dy / geom.focalPx;
-            for (std::size_t k = 0; k < kStabilizerSlices; ++k) {
-                auto& r0 = plan.warpRows[k * 3u + 0];
-                auto& r1 = plan.warpRows[k * 3u + 1];
-                const auto& r2 = plan.warpRows[k * 3u + 2];
-                for (int c = 0; c < 3; ++c) {
-                    r0[c] += ux * r2[c];
-                    r1[c] += uy * r2[c];
-                }
-            }
-            plan.midShiftX += dx;
-            plan.midShiftY += dy;
-        }
-        auto& diag = stabilizerDiag();
-        if (diag.active()) {
-            char row[96];
-            std::snprintf(row, sizeof row, "O,%lld,%.2f,%.2f,%d", static_cast<long long>(timing.row0MidExposureNs), dx,
-                          dy, shift ? 1 : 0);
-            diag.vendor(row);
-        }
-    }
-    if (oisFusionSettings().split) {
-        auto& diag = stabilizerDiag();
-        if (diag.active()) {
-            char row[96];
-            std::snprintf(row, sizeof row, "O,%lld,%.2f,%.2f,%d", static_cast<long long>(timing.row0MidExposureNs),
-                          splitOisX, splitOisY, splitOisFound ? 2 : 0);
-            diag.vendor(row);
-        }
-    }
     // Rawr 17U fork, debug.rawr.stab_apply=0: everything computed and logged, nothing applied (an OIS measurement
     // clip: the picture then moves by the rotation minus the OIS only). Read once a second.
     {

@@ -10,6 +10,8 @@ internal object NativeStabilizer {
     }
 
     external fun setEnabled(enabled: Boolean)
+    /** Rawr 17U fork: Optical + image stabilisation (cpp geometry/ImagePath.h); debug.rawr.img_stab overrides. */
+    external fun setImageStab(on: Boolean)
     external fun configure(smoothingSeconds: Float, levelHorizon: Boolean, zoom: Float)
     external fun pushGyro(timeNs: Long, gx: Float, gy: Float, gz: Float)
     external fun pushGravity(timeNs: Long, gx: Float, gy: Float, gz: Float)
@@ -55,6 +57,11 @@ object StabilizerState {
     internal fun setApplied(on: Boolean) { appliedFlow.value = on }
 
     /** Rawr 17U fork: the lens OIS as last requested (CaptureSettingsSync), for the recording line's STAB value. */
+    /** Rawr 17U fork: Optical + image stabilisation is chosen: OIS stays on while the stabilisation is applied. */
+    private val imageStabFlow = MutableStateFlow(true)
+    val imageStab: StateFlow<Boolean> = imageStabFlow
+    internal fun setImageStab(on: Boolean) { imageStabFlow.value = on }
+
     private val oisFlow = MutableStateFlow(true)
     val ois: StateFlow<Boolean> = oisFlow
     fun setOis(on: Boolean) { oisFlow.value = on }

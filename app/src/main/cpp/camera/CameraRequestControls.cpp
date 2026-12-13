@@ -311,18 +311,11 @@ CameraControlApplyResult applyCameraControlState(CameraRequest* request, const C
 
     // The app turns OIS off while the gyro stabilisation is applied to recorded frames (OIS + full EIS doubled the
     // fine jitter): CaptureSettingsSync, StabilizerState.applied.
-    // Rawr 17U fork, debug.rawr.ois_keep_on=1: OIS stays on also under the gyro stabilisation (OIS lens-position
-    // experiments: a test clip then logs the gyro and the OIS tags together; the picture double-corrects).
-    char keepOn[PROP_VALUE_MAX] = {};
-    const bool oisKeepOn = __system_property_get("debug.rawr.ois_keep_on", keepOn) > 0 && keepOn[0] == '1';
-    // OIS + gyro fusion (geometry/OisCentre.h) keeps OIS on: the recorder subtracts what it corrected.
-    char fusion[PROP_VALUE_MAX] = {};
-    // OIS + image stabilisation (geometry/ImagePath.h) keeps OIS on too.
+    // Optical + image stabilisation (geometry/ImagePath.h) keeps OIS on: the app's setting does that through
+    // oisEnabled (CaptureSettingsSync, respecting the OIS setting); debug.rawr.img_stab=1 forces it for tests.
     char imgStabValue[PROP_VALUE_MAX] = {};
     const bool imgStab = __system_property_get("debug.rawr.img_stab", imgStabValue) > 0 && imgStabValue[0] == '1';
-    const bool oisFusion =
-        __system_property_get("debug.rawr.ois_fusion", fusion) > 0 && (fusion[0] == '1' || fusion[0] == '2');
-    const uint8_t ois = (state.capabilities.oisSupported && (state.oisEnabled || oisKeepOn || oisFusion || imgStab))
+    const uint8_t ois = (state.capabilities.oisSupported && (state.oisEnabled || imgStab))
                             ? ACAMERA_LENS_OPTICAL_STABILIZATION_MODE_ON
                             : ACAMERA_LENS_OPTICAL_STABILIZATION_MODE_OFF;
     (void)request->setU8(ACAMERA_LENS_OPTICAL_STABILIZATION_MODE, 1, &ois);
