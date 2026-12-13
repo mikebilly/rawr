@@ -69,6 +69,7 @@ struct ImageStabSettings {
     float adapt = 1.0f, lo = 0.65f, lin = 0.95f, center = 1.0f;
     float rollRoomRad = 0.0698f;
     bool gyroFill = true;
+    bool dualScale = true;
 };
 
 [[nodiscard]] inline ImageStabSettings imageStabSettings() noexcept {
@@ -111,6 +112,7 @@ struct ImageStabSettings {
         cached.clamp = float(std::clamp(readInt("debug.rawr.img_clamp", v2 ? 90 : 80), 0, 100)) / 100.0f;
         cached.hold = readInt("debug.rawr.img_hold", 1) != 0;
         cached.gyroFill = readInt("debug.rawr.img_gyrofill", 1) != 0;
+        cached.dualScale = readInt("debug.rawr.img_dual", 1) != 0;
     }
     return cached;
 }

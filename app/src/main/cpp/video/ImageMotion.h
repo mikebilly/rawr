@@ -144,7 +144,8 @@ inline bool lkLevel(const Plane& a, const Plane& b, float x, float y, float& gx,
 }  // namespace image_motion_detail
 
 // Global motion between two thumbnails (8-bit luma, w x h, rows packed).
-inline ImageMotionResult estimateImageMotion(const uint8_t* previous, const uint8_t* current, int w, int h) {
+inline ImageMotionResult estimateImageMotion(const uint8_t* previous, const uint8_t* current, int w, int h,
+                                             float minCornerScore = 20.0f) {
     using namespace image_motion_detail;
     ImageMotionResult r;
     if (!previous || !current || w < 64 || h < 48) return r;
@@ -156,7 +157,7 @@ inline ImageMotionResult estimateImageMotion(const uint8_t* previous, const uint
         pa[l] = half(pa[l - 1]);
         pb[l] = half(pb[l - 1]);
     }
-    const auto pts = corners(pa[0], 16, 12, 20.0f);
+    const auto pts = corners(pa[0], 16, 12, minCornerScore);
     if (pts.size() < 8) return r;
     std::vector<std::array<float, 4>> tracks;  // x0, y0, x1, y1
     tracks.reserve(pts.size());
@@ -306,5 +307,13 @@ inline ImageMotionResult estimateImageMotion(const uint8_t* previous, const uint
 
 // The same, compiled -O3 in its own file (video/ImageMotion.cpp): the one to call from Debug builds.
 ImageMotionResult measureImageMotion(const uint8_t* previous, const uint8_t* current, int w, int h);
+
+// What the worker uses (Dec 13 real thumbnails, tmp/r9): (1) only the rows that hold picture: at 60 fps the tele's
+// RAW has padding rows at the bottom, black in the thumbnail, whose edge pulls the fit toward no motion (unreadable
+// frames 7.4% -> 6.8%); (2) when the fit is weak (confidence < 0.25), again on 2x2-binned thumbnails (16x16 RAW per
+// pixel: 4x the light, half the motion in pixels) with a lower corner threshold, kept if it agrees better. Readable
+// frames 93% -> 96%, fast frames 55% -> 73%, very fast 8% -> 35%, agreement with the gyro on fast frames unchanged
+// (r 0.91); the binned pass runs on ~7% of frames. `dual` false: the plain fit on the valid rows.
+ImageMotionResult measureImageMotionRobust(const uint8_t* previous, const uint8_t* current, int w, int h, bool dual);
 
 }  // namespace rawrcam::video
