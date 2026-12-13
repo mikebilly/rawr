@@ -1,0 +1,146 @@
+#pragma once
+
+// Rawr 17U fork: OIS + image stabilisation (debug.rawr.img_stab=1).
+//
+// OIS stays on (sharp frames, like the stock camera); the picture's pitch/yaw motion is then taken from the image
+// itself (video/ImageMotion.h, measured on look-ahead ring thumbnails), because the gyro does not see what the OIS
+// lens does. The worker appends each frame's measured motion here; the recorder, rendering a frame ~10 frames late,
+// reads the measured path around it, smooths it and warps by the difference. Roll and the rolling-shutter
+// differential still come from the gyro. Every knob is a debug property (read about once a second):
+//   debug.rawr.img_stab   1 on (also: thumbnails, OIS kept on, viewfinder OIS-only)
+//   debug.rawr.img_kx/ky  share and sign of the image correction, % (default 100)
+//   debug.rawr.img_tau_ms slow path smoothing (default 3000)
+//   debug.rawr.img_look   centred smoothing half-window, frames (default 6)
+//   debug.rawr.img_conf   minimum tracking confidence, % (default 50): below it the frame counts as no motion
+//   debug.rawr.img_rs     1 keep the gyro's per-slice rolling-shutter differential (default 1)
+//   debug.rawr.img_roll   1 keep the gyro's roll correction (default 1)
+
+#include <sys/system_properties.h>
+
+#include <algorithm>
+#include <array>
+#include <chrono>
+#include <cstdint>
+#include <cstdlib>
+#include <deque>
+#include <mutex>
+#include <optional>
+
+namespace rawrcam::geometry {
+
+struct ImageStabSettings {
+    bool on = false;
+    float kx = 1.0f, ky = 1.0f;
+    float tauMs = 3000.0f;
+    int look = 6;
+    float minConfidence = 0.5f;
+    bool rollingShutter = true;
+    bool roll = true;
+};
+
+[[nodiscard]] inline ImageStabSettings imageStabSettings() noexcept {
+    static std::mutex mutex;
+    static ImageStabSettings cached;
+    static int64_t readMs = -1;
+    const int64_t nowMs = std::chrono::duration_cast<std::chrono::milliseconds>(
+                              std::chrono::steady_clock::now().time_since_epoch())
+                              .count();
+    std::lock_guard<std::mutex> lock(mutex);
+    if (readMs < 0 || nowMs - readMs > 1000) {
+        readMs = nowMs;
+        const auto readInt = [](const char* name, int fallback) {
+            char value[PROP_VALUE_MAX] = {};
+            if (__system_property_get(name, value) <= 0) return fallback;
+            char* end = nullptr;
+            const long v = std::strtol(value, &end, 10);
+            return end && end != value ? int(v) : fallback;
+        };
+        cached.on = readInt("debug.rawr.img_stab", 0) == 1;
+        cached.kx = float(std::clamp(readInt("debug.rawr.img_kx", 100), -300, 300)) / 100.0f;
+        cached.ky = float(std::clamp(readInt("debug.rawr.img_ky", 100), -300, 300)) / 100.0f;
+        cached.tauMs = float(std::clamp(readInt("debug.rawr.img_tau_ms", 3000), 100, 20000));
+        cached.look = std::clamp(readInt("debug.rawr.img_look", 6), 0, 9);
+        cached.minConfidence = float(std::clamp(readInt("debug.rawr.img_conf", 50), 0, 100)) / 100.0f;
+        cached.rollingShutter = readInt("debug.rawr.img_rs", 1) != 0;
+        cached.roll = readInt("debug.rawr.img_roll", 1) != 0;
+    }
+    return cached;
+}
+
+// The measured image path: one entry per frame (its row-0 mid-exposure time), the cumulative position of the picture
+// (RAW px) from the start of the current run of consecutive measurements.
+class ImagePathLog {
+   public:
+    struct Entry {
+        int64_t t = 0;
+        float x = 0.0f, y = 0.0f;  // cumulative position
+        bool measured = false;     // false: no usable measurement, motion taken as zero
+    };
+
+    // The motion from the frame at previousT to the one at t. A frame that does not follow the last one starts a
+    // new run (its position is 0).
+    void add(int64_t previousT, int64_t t, float dx, float dy, float confidence, bool valid, float minConfidence) {
+        std::lock_guard<std::mutex> lock(mutex_);
+        const bool usable = valid && confidence >= minConfidence;
+        if (entries_.empty() || entries_.back().t != previousT) {
+            entries_.clear();
+            ++run_;
+            entries_.push_back({previousT, 0.0f, 0.0f, true});
+        }
+        const auto& last = entries_.back();
+        entries_.push_back({t, last.x + (usable ? dx : 0.0f), last.y + (usable ? dy : 0.0f), usable});
+        while (entries_.size() > 240) entries_.pop_front();
+    }
+
+    void clear() {
+        std::lock_guard<std::mutex> lock(mutex_);
+        entries_.clear();
+    }
+
+    // The frame at t (within 2 ms) and the centred mean of the positions within +-look frames of it, symmetric: as
+    // many on each side as both sides have. Nothing when the frame has not been measured (yet).
+    struct Sample {
+        float x = 0.0f, y = 0.0f;          // the frame's position
+        float meanX = 0.0f, meanY = 0.0f;  // centred mean
+        int half = 0;                      // half-window used
+        bool measured = false;
+        uint32_t run = 0;                  // changes when the path restarts (new recording, a gap)
+    };
+    [[nodiscard]] std::optional<Sample> at(int64_t t, int look) const {
+        std::lock_guard<std::mutex> lock(mutex_);
+        int index = -1;
+        for (int i = int(entries_.size()) - 1; i >= 0; --i) {
+            if (std::llabs(entries_[size_t(i)].t - t) < 2'000'000) {
+                index = i;
+                break;
+            }
+        }
+        if (index < 0) return std::nullopt;
+        const int half = std::min({look, index, int(entries_.size()) - 1 - index});
+        Sample s;
+        s.x = entries_[size_t(index)].x;
+        s.y = entries_[size_t(index)].y;
+        s.measured = entries_[size_t(index)].measured;
+        s.half = half;
+        s.run = run_;
+        for (int i = index - half; i <= index + half; ++i) {
+            s.meanX += entries_[size_t(i)].x;
+            s.meanY += entries_[size_t(i)].y;
+        }
+        s.meanX /= float(2 * half + 1);
+        s.meanY /= float(2 * half + 1);
+        return s;
+    }
+
+   private:
+    mutable std::mutex mutex_;
+    std::deque<Entry> entries_;
+    uint32_t run_ = 0;
+};
+
+inline ImagePathLog& imagePathLog() noexcept {
+    static ImagePathLog log;
+    return log;
+}
+
+}  // namespace rawrcam::geometry

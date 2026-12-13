@@ -1,5 +1,6 @@
 #include "pipeline/FrameSubmitCoordinator.h"
 #include "video/ImageMotionWorker.h"
+#include "geometry/ImagePath.h"
 #include "pipeline/RingFillPolicy.h"
 #include "camera/DigitalZoom.h"
 #include "geometry/StabilizerDiag.h"
@@ -295,7 +296,8 @@ rawrcam::video::VideoLookahead* FrameSubmitCoordinator::lookaheadForRecording() 
             const int64_t buildStartNs = clockNs(CLOCK_MONOTONIC);
             // debug.rawr.img_motion=1: thumbnails for the image-motion tracker (OIS + image stabilisation, step 1).
             char imgMotion[PROP_VALUE_MAX] = {};
-            const bool thumbs = __system_property_get("debug.rawr.img_motion", imgMotion) > 0 && imgMotion[0] == '1';
+            const bool thumbs = (__system_property_get("debug.rawr.img_motion", imgMotion) > 0 && imgMotion[0] == '1') ||
+                                rawrcam::geometry::imageStabSettings().on;
             pendingThumbs_.clear();
             lookahead_ = std::make_unique<rawrcam::video::VideoLookahead>(
                 vulkanContext_.physicalDevice(), vulkanContext_.device(), config_.rawWidth, config_.rawHeight, count,

@@ -15,6 +15,7 @@
 #include <thread>
 #include <vector>
 
+#include "geometry/ImagePath.h"
 #include "geometry/StabilizerDiag.h"
 #include "video/ImageMotion.h"
 
@@ -90,6 +91,9 @@ class ImageMotionWorker final {
                 const auto r = measureImageMotion(previous.pixels.data(), job.pixels.data(), job.w, job.h);
                 const double ms =
                     std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
+                // The measured path for OIS + image stabilisation (geometry/ImagePath.h), in RAW px.
+                geometry::imagePathLog().add(previous.t, job.t, r.dx * job.block, r.dy * job.block, r.confidence,
+                                             r.valid, geometry::imageStabSettings().minConfidence);
                 auto& diag = geometry::stabilizerDiag();
                 if (diag.active()) {
                     char row[160];

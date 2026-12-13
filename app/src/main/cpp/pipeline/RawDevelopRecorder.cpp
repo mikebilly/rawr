@@ -23,6 +23,7 @@
 #include "geometry/OrientationTransform.h"
 #include "geometry/Stabilizer.h"
 #include "geometry/StabilizerTuning.h"
+#include "geometry/ImagePath.h"
 #include "geometry/OisCentre.h"
 #include "monitoring/ImageScopesProcessor.h"
 #include "monitoring/MonitoringOverlayProcessor.h"
@@ -200,7 +201,7 @@ bool idleStabilizerWarp(uint32_t rawWidth, uint32_t rawHeight, const rawrcam::vi
     auto motion = engine.sampleFrame(query, 0);
     // OIS + gyro fusion (geometry/OisCentre.h): OIS stays on and its lens position arrives ~3 frames late, too late
     // for the screen: the viewfinder shows the OIS alone (as the stock camera's does), with the recording's zoom.
-    if (oisFusionSettings().on) {
+    if (oisFusionSettings().on || imageStabSettings().on) {
         motion = {};
         st.last = {};  // no held correction either
     }

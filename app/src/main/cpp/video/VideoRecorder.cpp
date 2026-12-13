@@ -23,6 +23,7 @@
 #include "tonemap_video_rgba8.h"
 #include "geometry/Stabilizer.h"
 #include "geometry/StabilizerDiag.h"
+#include "geometry/ImagePath.h"
 #include "geometry/OisCentre.h"
 #include "geometry/StabilizerTuning.h"
 #include "camera/DigitalZoom.h"
@@ -184,6 +185,58 @@ std::optional<VideoFastPath::Warp> VideoRecorder::computeStabilizerWarp(bool fas
             motion.sliceQuats[k] = Quat::expMap(rv);
         }
         motion.midShake = motion.sliceQuats[kStabilizerSlices / 2].logMap();
+    }
+
+    // Rawr 17U fork: OIS + image stabilisation (debug.rawr.img_stab=1, geometry/ImagePath.h). OIS stays on; the
+    // pitch/yaw correction is the measured image path around this frame (the worker measured it on the look-ahead
+    // thumbnails) minus its smoothed version: a centred mean over +-look frames, then the slow smoothing (tauMs).
+    // Roll and the per-slice rolling-shutter differential stay the gyro's. Shift (sx, sy) px <-> rotation
+    // (y = -sx/f, x = sy/f), as the solver. A frame not measured yet keeps the gyro correction (state 3, logged).
+    float imgCorrX = 0.0f, imgCorrY = 0.0f;
+    int imgState = 0;
+    if (const auto img = imageStabSettings(); img.on && motion.valid && geom.focalPx > 0.0f) {
+        static uint32_t lastRun = ~0u;
+        static float slowX = 0.0f, slowY = 0.0f;
+        static int64_t lastT = 0;
+        if (const auto sample = imagePathLog().at(timing.row0MidExposureNs, img.look)) {
+            const bool restart = sample->run != lastRun || lastT == 0 || query.midTimeNs < lastT ||
+                                 query.midTimeNs - lastT > 500'000'000;
+            const float dt = restart ? 0.0f : float(query.midTimeNs - lastT) * 1.0e-9f;
+            lastRun = sample->run;
+            lastT = query.midTimeNs;
+            if (restart) {
+                slowX = sample->meanX;
+                slowY = sample->meanY;
+            }
+            const float a = restart ? 1.0f : 1.0f - std::exp(-dt * 1000.0f / img.tauMs);
+            slowX += (sample->meanX - slowX) * a;
+            slowY += (sample->meanY - slowY) * a;
+            imgCorrX = (sample->x - slowX) * img.kx;
+            imgCorrY = (sample->y - slowY) * img.ky;
+            imgState = sample->measured ? 1 : 2;
+            const Vec3 mid = motion.sliceQuats[kStabilizerSlices / 2].logMap();
+            Vec3 base{};
+            base.y = -imgCorrX / geom.focalPx;
+            base.x = imgCorrY / geom.focalPx;
+            for (std::size_t k = 0; k < kStabilizerSlices; ++k) {
+                const Vec3 rv = motion.sliceQuats[k].logMap();
+                Vec3 out{};
+                out.x = base.x + (img.rollingShutter ? rv.x - mid.x : 0.0f);
+                out.y = base.y + (img.rollingShutter ? rv.y - mid.y : 0.0f);
+                out.z = img.roll ? rv.z : 0.0f;
+                motion.sliceQuats[k] = Quat::expMap(out);
+            }
+            motion.midShake = motion.sliceQuats[kStabilizerSlices / 2].logMap();
+        } else {
+            imgState = 3;
+        }
+        auto& diag = stabilizerDiag();
+        if (diag.active()) {
+            char row[128];
+            std::snprintf(row, sizeof row, "I,%lld,%.2f,%.2f,%d", static_cast<long long>(timing.row0MidExposureNs),
+                          imgCorrX, imgCorrY, imgState);
+            diag.vendor(row);
+        }
     }
 
     float roomX = 0.0f, roomY = 0.0f, roomRoll = 0.0f;
