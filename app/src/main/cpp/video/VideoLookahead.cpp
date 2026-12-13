@@ -3,10 +3,12 @@
 
 #include <android/log.h>
 
+#include <algorithm>
 #include <stdexcept>
 #include <string>
 
 #include "video_lookahead_copy.h"
+#include "video_lookahead_thumb.h"
 
 namespace rawrcam::video {
 namespace {
@@ -27,10 +29,34 @@ uint32_t deviceLocalType(VkPhysicalDevice physical, uint32_t bits) {
 struct CopyPush {
     uint32_t width, height, sourceStridePixels, sourceIsBuffer;
 };
+
+struct ThumbPush {
+    uint32_t stridePixels, thumbW, thumbH, block;
+    float black, invRange;
+};
+
+// Host-visible memory for the thumbnails: cached where offered (CPU reads), else coherent.
+uint32_t hostType(VkPhysicalDevice physical, uint32_t bits, bool& coherent) {
+    VkPhysicalDeviceMemoryProperties props{};
+    vkGetPhysicalDeviceMemoryProperties(physical, &props);
+    for (const VkMemoryPropertyFlags want :
+         {VkMemoryPropertyFlags(VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_CACHED_BIT |
+                                VK_MEMORY_PROPERTY_HOST_COHERENT_BIT),
+          VkMemoryPropertyFlags(VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_CACHED_BIT),
+          VkMemoryPropertyFlags(VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT)}) {
+        for (uint32_t i = 0; i < props.memoryTypeCount; ++i) {
+            if ((bits & (1u << i)) && (props.memoryTypes[i].propertyFlags & want) == want) {
+                coherent = (props.memoryTypes[i].propertyFlags & VK_MEMORY_PROPERTY_HOST_COHERENT_BIT) != 0;
+                return i;
+            }
+        }
+    }
+    throw std::runtime_error("lookahead: no host-visible memory type");
+}
 }  // namespace
 
 VideoLookahead::VideoLookahead(VkPhysicalDevice physical, VkDevice device, uint32_t rawWidth, uint32_t rawHeight,
-                               uint32_t frames)
+                               uint32_t frames, bool thumbnails)
     : device_(device), rawWidth_(rawWidth), rawHeight_(rawHeight), frames_(frames) {
     if (rawWidth == 0 || rawHeight == 0 || frames == 0) throw std::runtime_error("lookahead: invalid geometry");
     stridePixels_ = (rawWidth + 1u) & ~1u;
@@ -142,6 +168,99 @@ VideoLookahead::VideoLookahead(VkPhysicalDevice physical, VkDevice device, uint3
         allocate.pSetLayouts = layouts.data();
         check(vkAllocateDescriptorSets(device, &allocate, sets.data()), "lookahead sets");
         for (uint32_t i = 0; i < slotCount; ++i) slots_[i].set = sets[i];
+
+        if (thumbnails) {
+            thumbW_ = (rawWidth / kThumbBlock) & ~3u;
+            thumbH_ = rawHeight / kThumbBlock;
+            const VkDeviceSize thumbBytes = VkDeviceSize(thumbW_) * thumbH_;
+            for (auto& slot : slots_) {
+                VkBufferCreateInfo info{};
+                info.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
+                info.size = thumbBytes;
+                info.usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT;
+                info.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+                check(vkCreateBuffer(device, &info, nullptr, &slot.thumbBuffer), "lookahead thumb buffer");
+                VkMemoryRequirements req{};
+                vkGetBufferMemoryRequirements(device, slot.thumbBuffer, &req);
+                VkMemoryAllocateInfo alloc{};
+                alloc.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
+                alloc.allocationSize = req.size;
+                alloc.memoryTypeIndex = hostType(physical, req.memoryTypeBits, thumbCoherent_);
+                check(vkAllocateMemory(device, &alloc, nullptr, &slot.thumbMemory), "lookahead thumb memory");
+                check(vkBindBufferMemory(device, slot.thumbBuffer, slot.thumbMemory, 0), "lookahead thumb bind");
+                check(vkMapMemory(device, slot.thumbMemory, 0, VK_WHOLE_SIZE, 0, &slot.thumbMapped),
+                      "lookahead thumb map");
+            }
+            VkDescriptorSetLayoutBinding tb[2]{};
+            for (uint32_t i = 0; i < 2; ++i) {
+                tb[i].binding = i;
+                tb[i].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+                tb[i].descriptorCount = 1;
+                tb[i].stageFlags = VK_SHADER_STAGE_COMPUTE_BIT;
+            }
+            VkDescriptorSetLayoutCreateInfo tl{};
+            tl.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO;
+            tl.bindingCount = 2;
+            tl.pBindings = tb;
+            check(vkCreateDescriptorSetLayout(device, &tl, nullptr, &thumbSetLayout_), "lookahead thumb set layout");
+            VkPushConstantRange tr{VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(ThumbPush)};
+            VkPipelineLayoutCreateInfo tpl{};
+            tpl.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO;
+            tpl.setLayoutCount = 1;
+            tpl.pSetLayouts = &thumbSetLayout_;
+            tpl.pushConstantRangeCount = 1;
+            tpl.pPushConstantRanges = &tr;
+            check(vkCreatePipelineLayout(device, &tpl, nullptr, &thumbPipelineLayout_), "lookahead thumb layout");
+            VkShaderModuleCreateInfo tm{};
+            tm.sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO;
+            tm.codeSize = video_lookahead_thumb_spv_size;
+            tm.pCode = reinterpret_cast<const uint32_t*>(video_lookahead_thumb_spv);
+            VkShaderModule ts = VK_NULL_HANDLE;
+            check(vkCreateShaderModule(device, &tm, nullptr, &ts), "lookahead thumb shader");
+            VkComputePipelineCreateInfo tp{};
+            tp.sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO;
+            tp.stage.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
+            tp.stage.stage = VK_SHADER_STAGE_COMPUTE_BIT;
+            tp.stage.module = ts;
+            tp.stage.pName = "main";
+            tp.layout = thumbPipelineLayout_;
+            const VkResult made = vkCreateComputePipelines(device, VK_NULL_HANDLE, 1, &tp, nullptr, &thumbPipeline_);
+            vkDestroyShaderModule(device, ts, nullptr);
+            check(made, "lookahead thumb pipeline");
+            VkDescriptorPoolSize tsize{VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 2 * slotCount};
+            VkDescriptorPoolCreateInfo tpool{};
+            tpool.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO;
+            tpool.maxSets = slotCount;
+            tpool.poolSizeCount = 1;
+            tpool.pPoolSizes = &tsize;
+            check(vkCreateDescriptorPool(device, &tpool, nullptr, &thumbPool_), "lookahead thumb pool");
+            std::vector<VkDescriptorSetLayout> tlayouts(slotCount, thumbSetLayout_);
+            std::vector<VkDescriptorSet> tsets(slotCount);
+            VkDescriptorSetAllocateInfo ta{};
+            ta.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO;
+            ta.descriptorPool = thumbPool_;
+            ta.descriptorSetCount = slotCount;
+            ta.pSetLayouts = tlayouts.data();
+            check(vkAllocateDescriptorSets(device, &ta, tsets.data()), "lookahead thumb sets");
+            for (uint32_t i = 0; i < slotCount; ++i) {
+                slots_[i].thumbSet = tsets[i];
+                VkDescriptorBufferInfo in{slots_[i].buffer, 0, VK_WHOLE_SIZE};
+                VkDescriptorBufferInfo out{slots_[i].thumbBuffer, 0, VK_WHOLE_SIZE};
+                VkWriteDescriptorSet w[2]{};
+                for (uint32_t k = 0; k < 2; ++k) {
+                    w[k].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+                    w[k].dstSet = tsets[i];
+                    w[k].dstBinding = k;
+                    w[k].descriptorCount = 1;
+                    w[k].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+                }
+                w[0].pBufferInfo = &in;
+                w[1].pBufferInfo = &out;
+                vkUpdateDescriptorSets(device, 2, w, 0, nullptr);
+            }
+            __android_log_print(ANDROID_LOG_INFO, "RawrStab", "LOOKAHEAD_THUMBS %ux%u coherent=%d", thumbW_, thumbH_,
+                                thumbCoherent_ ? 1 : 0);
+        }
         __android_log_print(ANDROID_LOG_INFO, "RawrStab", "LOOKAHEAD_READY frames=%u raw=%ux%u ringMB=%.0f", frames,
                             rawWidth, rawHeight, double(bytes) * slotCount / (1024.0 * 1024.0));
     } catch (...) {
@@ -154,6 +273,14 @@ VideoLookahead::~VideoLookahead() { destroy(); }
 
 void VideoLookahead::destroy() noexcept {
     if (!device_) return;
+    if (thumbPool_) vkDestroyDescriptorPool(device_, thumbPool_, nullptr);
+    if (thumbPipeline_) vkDestroyPipeline(device_, thumbPipeline_, nullptr);
+    if (thumbPipelineLayout_) vkDestroyPipelineLayout(device_, thumbPipelineLayout_, nullptr);
+    if (thumbSetLayout_) vkDestroyDescriptorSetLayout(device_, thumbSetLayout_, nullptr);
+    thumbPool_ = VK_NULL_HANDLE;
+    thumbPipeline_ = VK_NULL_HANDLE;
+    thumbPipelineLayout_ = VK_NULL_HANDLE;
+    thumbSetLayout_ = VK_NULL_HANDLE;
     if (pool_) vkDestroyDescriptorPool(device_, pool_, nullptr);
     if (pipeline_) vkDestroyPipeline(device_, pipeline_, nullptr);
     if (pipelineLayout_) vkDestroyPipelineLayout(device_, pipelineLayout_, nullptr);
@@ -164,6 +291,8 @@ void VideoLookahead::destroy() noexcept {
     for (auto& slot : slots_) {
         if (slot.buffer) vkDestroyBuffer(device_, slot.buffer, nullptr);
         if (slot.memory) vkFreeMemory(device_, slot.memory, nullptr);
+        if (slot.thumbBuffer) vkDestroyBuffer(device_, slot.thumbBuffer, nullptr);
+        if (slot.thumbMemory) vkFreeMemory(device_, slot.thumbMemory, nullptr);  // unmaps
     }
     slots_.clear();
     pool_ = VK_NULL_HANDLE;
@@ -253,6 +382,24 @@ const VideoLookahead::Delayed* VideoLookahead::push(VkCommandBuffer command, con
     vkCmdPipelineBarrier(command, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 1,
                          &written, 0, nullptr, 0, nullptr);
 
+    if (thumbW_ != 0) {
+        // The thumbnail from the ring copy just written; the CPU reads it once this submission has completed.
+        const float black = 0.25f * (frame.black[0] + frame.black[1] + frame.black[2] + frame.black[3]);
+        const float range = std::max(1.0f, frame.white - black);
+        const ThumbPush tp{stridePixels_, thumbW_, thumbH_, kThumbBlock, black, 1.0f / range};
+        vkCmdBindPipeline(command, VK_PIPELINE_BIND_POINT_COMPUTE, thumbPipeline_);
+        vkCmdBindDescriptorSets(command, VK_PIPELINE_BIND_POINT_COMPUTE, thumbPipelineLayout_, 0, 1, &slot.thumbSet, 0,
+                                nullptr);
+        vkCmdPushConstants(command, thumbPipelineLayout_, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(tp), &tp);
+        vkCmdDispatch(command, (thumbW_ / 4u + 15u) / 16u, (thumbH_ + 7u) / 8u, 1);
+        VkMemoryBarrier toHost{};
+        toHost.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER;
+        toHost.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
+        toHost.dstAccessMask = VK_ACCESS_HOST_READ_BIT;
+        vkCmdPipelineBarrier(command, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_HOST_BIT, 0, 1, &toHost,
+                             0, nullptr, 0, nullptr);
+    }
+
     // Store the frame as the ring slot now holds it.
     meta.frame = frame;
     meta.frame.rawBuffer = slot.buffer;
@@ -274,6 +421,18 @@ const VideoLookahead::Delayed* VideoLookahead::push(VkCommandBuffer command, con
     // Oldest buffered frame: frames_ pushes ago. head_ now points at it (the ring holds frames_ + 1 slots).
     Slot& due = slots_[head_];
     return due.written ? &due.meta : nullptr;
+}
+
+const uint8_t* VideoLookahead::thumbnail(uint32_t slot) const noexcept {
+    if (thumbW_ == 0 || slot >= slots_.size() || !slots_[slot].thumbMapped) return nullptr;
+    if (!thumbCoherent_) {
+        VkMappedMemoryRange range{};
+        range.sType = VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE;
+        range.memory = slots_[slot].thumbMemory;
+        range.size = VK_WHOLE_SIZE;
+        (void)vkInvalidateMappedMemoryRanges(device_, 1, &range);
+    }
+    return static_cast<const uint8_t*>(slots_[slot].thumbMapped);
 }
 
 void VideoLookahead::rollback() noexcept {

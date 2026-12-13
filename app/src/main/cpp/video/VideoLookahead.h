@@ -45,8 +45,10 @@ class VideoLookahead final {
         std::array<float, 9> sensorToSrgb{};
     };
 
+    // thumbnails (debug.rawr.img_motion): each push also writes an 8-bit luma thumbnail of the frame (1/8 of the
+    // RAW per side) into host-visible memory, for the image-motion tracker (video/ImageMotion.h).
     VideoLookahead(VkPhysicalDevice physical, VkDevice device, uint32_t rawWidth, uint32_t rawHeight,
-                   uint32_t frames);
+                   uint32_t frames, bool thumbnails = false);
     ~VideoLookahead();
     VideoLookahead(const VideoLookahead&) = delete;
     VideoLookahead& operator=(const VideoLookahead&) = delete;
@@ -55,6 +57,16 @@ class VideoLookahead final {
         return rawWidth == rawWidth_ && rawHeight == rawHeight_ && frames == frames_;
     }
     [[nodiscard]] uint32_t frames() const noexcept { return frames_; }
+    // Thumbnails: the slot the last push wrote, its size, and its pixels (valid once that push's submission has
+    // completed on the GPU, until the slot is pushed again: frames() + 1 pushes later).
+    [[nodiscard]] bool thumbnails() const noexcept { return thumbW_ != 0; }
+    [[nodiscard]] uint32_t lastPushSlot() const noexcept {
+        return slots_.empty() ? 0u : (head_ + uint32_t(slots_.size()) - 1u) % uint32_t(slots_.size());
+    }
+    [[nodiscard]] uint32_t thumbWidth() const noexcept { return thumbW_; }
+    [[nodiscard]] uint32_t thumbHeight() const noexcept { return thumbH_; }
+    [[nodiscard]] uint32_t thumbBlock() const noexcept { return kThumbBlock; }
+    [[nodiscard]] const uint8_t* thumbnail(uint32_t slot) const noexcept;
     // Forget buffered frames (new recording). GPU buffers are kept.
     void reset() noexcept {
         head_ = 0;
@@ -78,6 +90,10 @@ class VideoLookahead final {
         VkBuffer buffer = VK_NULL_HANDLE;
         VkDeviceMemory memory = VK_NULL_HANDLE;
         VkDescriptorSet set = VK_NULL_HANDLE;
+        VkBuffer thumbBuffer = VK_NULL_HANDLE;
+        VkDeviceMemory thumbMemory = VK_NULL_HANDLE;
+        void* thumbMapped = nullptr;
+        VkDescriptorSet thumbSet = VK_NULL_HANDLE;
         Delayed meta{};
         bool written = false;
     };
@@ -93,6 +109,14 @@ class VideoLookahead final {
     VkDescriptorSetLayout setLayout_ = VK_NULL_HANDLE;
     VkPipelineLayout pipelineLayout_ = VK_NULL_HANDLE;
     VkPipeline pipeline_ = VK_NULL_HANDLE;
+    // Thumbnails (thumbW_ == 0: off).
+    static constexpr uint32_t kThumbBlock = 8;
+    uint32_t thumbW_ = 0, thumbH_ = 0;
+    bool thumbCoherent_ = true;
+    VkDescriptorSetLayout thumbSetLayout_ = VK_NULL_HANDLE;
+    VkPipelineLayout thumbPipelineLayout_ = VK_NULL_HANDLE;
+    VkPipeline thumbPipeline_ = VK_NULL_HANDLE;
+    VkDescriptorPool thumbPool_ = VK_NULL_HANDLE;
     VkDescriptorPool pool_ = VK_NULL_HANDLE;
 };
 

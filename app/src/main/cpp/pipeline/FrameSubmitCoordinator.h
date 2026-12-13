@@ -13,6 +13,7 @@
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <deque>
 #include <string>
 #include <utility>
 
@@ -49,6 +50,9 @@ class VideoSession;
 class VideoLookahead;
 }
 
+namespace rawrcam::video {
+class ImageMotionWorker;
+}
 namespace rawrcam::pipeline {
 struct FrameSlot;
 class FrameSlotPool;
@@ -384,6 +388,18 @@ class FrameSubmitCoordinator final {
     bool lookaheadHoldMonitor_ = false;
     bool liveMonitorPass_ = false;  // recordSubmitCommands is rendering the live viewfinder of a recording frame
     bool liveMonitorFenceQueued_ = false;  // submitLiveMonitor queued the slot fence (its failure path must not)
+    // Image-motion tracker (debug.rawr.img_motion): ring thumbnails waiting for their frame's fence, and the worker.
+    struct PendingThumb {
+        const rawrcam::video::VideoLookahead* ring = nullptr;
+        uint32_t slot = 0;
+        VkFence fence = VK_NULL_HANDLE;
+        int64_t row0Ns = 0;
+        uint64_t seq = 0;
+    };
+    std::deque<PendingThumb> pendingThumbs_;
+    uint64_t thumbSeq_ = 0;
+    std::unique_ptr<rawrcam::video::ImageMotionWorker> imageMotion_;
+    void drainThumbnails() noexcept;
     // VIDEO_START_DIAG (submit): the first 1.5 s of each recording.
     int64_t startDiagRecording_ = -1, startDiagBeginNs_ = 0, startDiagLastNs_ = 0, lookaheadBuildMs_ = -1;
     bool startDiagDone_ = true;

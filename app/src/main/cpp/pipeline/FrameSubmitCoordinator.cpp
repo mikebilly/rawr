@@ -1,4 +1,5 @@
 #include "pipeline/FrameSubmitCoordinator.h"
+#include "video/ImageMotionWorker.h"
 #include "pipeline/RingFillPolicy.h"
 #include "camera/DigitalZoom.h"
 #include "geometry/StabilizerDiag.h"
@@ -292,8 +293,13 @@ rawrcam::video::VideoLookahead* FrameSubmitCoordinator::lookaheadForRecording() 
             }
             lookaheadWarmupFrames_ = 0;  // a new ring fills again
             const int64_t buildStartNs = clockNs(CLOCK_MONOTONIC);
+            // debug.rawr.img_motion=1: thumbnails for the image-motion tracker (OIS + image stabilisation, step 1).
+            char imgMotion[PROP_VALUE_MAX] = {};
+            const bool thumbs = __system_property_get("debug.rawr.img_motion", imgMotion) > 0 && imgMotion[0] == '1';
+            pendingThumbs_.clear();
             lookahead_ = std::make_unique<rawrcam::video::VideoLookahead>(
-                vulkanContext_.physicalDevice(), vulkanContext_.device(), config_.rawWidth, config_.rawHeight, count);
+                vulkanContext_.physicalDevice(), vulkanContext_.device(), config_.rawWidth, config_.rawHeight, count,
+                thumbs);
             lookaheadBuildMs_ = (clockNs(CLOCK_MONOTONIC) - buildStartNs) / 1'000'000;
             lifecyclePort_.postDiagnostic("STAB_LOOKAHEAD active frames=" + std::to_string(count) +
                                           " raw=" + std::to_string(config_.rawWidth) + "x" +
@@ -986,6 +992,9 @@ void FrameSubmitCoordinator::submitSplitVideoAndMonitor(const SubmitParams& para
     bool lookaheadPushed = false;
     bool lookaheadDrainLastDue = false;  // this frame is the stop frame: the drain ends once it is queued
     bool liveMonitor = false;            // the viewfinder shows the live frame (submitLiveMonitor)
+    bool thumbPending = false;           // the ring push wrote a thumbnail (debug.rawr.img_motion)
+    uint32_t thumbSlot = 0;
+    int64_t thumbRow0Ns = 0;
     const rawrcam::video::VideoLookahead::Delayed* delayed = nullptr;
     uint64_t presentTimestampNs = static_cast<uint64_t>(encoderTimestampNs(metadata, params.timestampNs));
     try {
@@ -1045,6 +1054,11 @@ void FrameSubmitCoordinator::submitSplitVideoAndMonitor(const SubmitParams& para
             meta.wb = params.wb;
             meta.sensorToSrgb = params.sensorToSrgb;
             const auto* due = ring->push(current, frame, std::move(meta));
+            if (ring->thumbnails()) {
+                thumbPending = true;
+                thumbSlot = ring->lastPushSlot();
+                thumbRow0Ns = timing.row0MidExposureNs;
+            }
             lookaheadPushed = true;
             if (due && (lookaheadDrained_ || (drain == 2 && due->encoderTimestampNs > lookaheadDrainLastPts_))) {
                 // Past the stop point: rendered for the viewfinder only.
@@ -1168,6 +1182,8 @@ void FrameSubmitCoordinator::submitSplitVideoAndMonitor(const SubmitParams& para
     slot->submitted = true;
     slot->imageLease = params.lease->takeImage();
     slot->timestampNs = params.timestampNs;
+    // The thumbnail is read once this slot's fence signals (drainThumbnails, before a later frame).
+    if (thumbPending && lookahead_) pendingThumbs_.push_back({lookahead_.get(), thumbSlot, slot->fence, thumbRow0Ns, ++thumbSeq_});
     // Scene-key / AE feedback pairs this slot's meter reading with the metadata of the image it measured.
     slot->metadataSnapshot = delayed && delayed->metadata ? *delayed->metadata : metadata;
     slot->colorStateSnapshot = delayed && delayed->colorState ? *delayed->colorState : *params.colorState;
@@ -1290,6 +1306,33 @@ void FrameSubmitCoordinator::submitSplitVideoAndMonitor(const SubmitParams& para
         } catch (const std::exception& recovery) {
             lifecyclePort_.postDiagnostic(std::string("VIDEO_MONITOR_RECOVERY_FAIL ") + recovery.what());
         }
+    }
+}
+
+void FrameSubmitCoordinator::drainThumbnails() noexcept {
+    // In capture order: a thumbnail is ready once its frame's fence has signalled (read before the slot is reset for
+    // reuse: findAvailable runs after this), and must be read before the ring overwrites its slot.
+    while (!pendingThumbs_.empty()) {
+        const auto e = pendingThumbs_.front();
+        if (!lookahead_ || lookahead_.get() != e.ring) {
+            pendingThumbs_.clear();
+            if (imageMotion_) imageMotion_->restart();
+            return;
+        }
+        if (thumbSeq_ - e.seq >= lookahead_->frames()) {
+            pendingThumbs_.pop_front();  // too late: its slot is about to be rewritten
+            if (imageMotion_) imageMotion_->restart();
+            continue;
+        }
+        const VkResult status = vkGetFenceStatus(vulkanContext_.device(), e.fence);
+        if (status == VK_NOT_READY) return;
+        if (status == VK_SUCCESS) {
+            if (!imageMotion_) imageMotion_ = std::make_unique<rawrcam::video::ImageMotionWorker>();
+            if (const uint8_t* pixels = lookahead_->thumbnail(e.slot))
+                imageMotion_->submit(e.row0Ns, pixels, lookahead_->thumbWidth(), lookahead_->thumbHeight(),
+                                     lookahead_->thumbBlock());
+        }
+        pendingThumbs_.pop_front();
     }
 }
 
@@ -1890,6 +1933,7 @@ bool FrameSubmitCoordinator::submitAhb(uint64_t timestampNs, rawrcam::imaging::R
     bool queueSubmitted = false;
     try {
         releaseCompletedSlots(false);
+        drainThumbnails();
         auto* slot = frameSlots_.findAvailable(&slotIndex);
         if (!slot) {
             trace.record(rawrcam::diagnostics::RuntimeTraceStage::SlotUnavailable, timestampNs, metadata.frameOrdinal);
