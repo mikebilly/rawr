@@ -27,8 +27,13 @@ namespace rawrcam::geometry {
 
 struct OisFusionSettings {
     bool on = false;
+    // Mode 2 ("split"): OIS takes the fast shake, the gyro warp only the slow path (its correction low-passed,
+    // lowpassMs), minus the low-passed reported OIS angle, looked up by time (offsetMs after the frame's own time).
+    bool split = false;
     float kx = 1.0f, ky = 1.0f;
     int delayFrames = 3;
+    float offsetMs = 20.0f;
+    float lowpassMs = 60.0f;
 };
 
 [[nodiscard]] inline OisFusionSettings oisFusionSettings() noexcept {
@@ -48,7 +53,11 @@ struct OisFusionSettings {
             const long v = std::strtol(value, &end, 10);
             return end && end != value ? int(v) : fallback;
         };
-        cached.on = readInt("debug.rawr.ois_fusion", 0) == 1;
+        const int mode = readInt("debug.rawr.ois_fusion", 0);
+        cached.on = mode == 1 || mode == 2;
+        cached.split = mode == 2;
+        cached.offsetMs = float(std::clamp(readInt("debug.rawr.ois_off_ms", 20), -100, 200));
+        cached.lowpassMs = float(std::clamp(readInt("debug.rawr.ois_lp_ms", 60), 0, 1000));
         cached.kx = float(std::clamp(readInt("debug.rawr.ois_kx", 100), -300, 300)) / 100.0f;
         cached.ky = float(std::clamp(readInt("debug.rawr.ois_ky", 100), -300, 300)) / 100.0f;
         cached.delayFrames = std::clamp(readInt("debug.rawr.ois_d", 3), -2, 8);
@@ -98,6 +107,22 @@ class OisCentreLog {
         if (age < 0 || age >= count_) return std::nullopt;
         const auto& e = entries_[(head_ + kSize - 1 - age) % kSize];
         return std::array<float, 2>{e.cx - restX_, e.cy - restY_};
+    }
+
+    // Lens shift (sensor px, minus the resting centre) at a time, interpolated between reports; nothing outside them.
+    [[nodiscard]] std::optional<std::array<float, 2>> shiftAt(int64_t t) const noexcept {
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (count_ < 2) return std::nullopt;
+        for (int i = 0; i + 1 < count_; ++i) {
+            const auto& newer = entries_[(head_ + kSize - 1 - i) % kSize];
+            const auto& older = entries_[(head_ + kSize - 2 - i) % kSize];
+            if (t <= newer.t && t >= older.t) {
+                const float u = newer.t > older.t ? float(t - older.t) / float(newer.t - older.t) : 0.0f;
+                return std::array<float, 2>{older.cx + (newer.cx - older.cx) * u - restX_,
+                                            older.cy + (newer.cy - older.cy) * u - restY_};
+            }
+        }
+        return std::nullopt;
     }
 
    private:

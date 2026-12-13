@@ -132,6 +132,47 @@ std::optional<VideoFastPath::Warp> VideoRecorder::computeStabilizerWarp(bool fas
     const float targetMaxLambda = heldMotion ? smoothedLambda_ * std::exp(-envDt / 0.3f)
                                              : std::min(1.0f, smoothedLambda_ + (1.0f - smoothedLambda_) * envRecover);
 
+    // Rawr 17U fork: OIS + gyro fusion, split mode (debug.rawr.ois_fusion=2, geometry/OisCentre.h). OIS stays on and
+    // takes the fast shake; the warp corrects only the slow path: each slice's pitch/yaw correction is low-passed
+    // (lowpassMs) and the low-passed OIS angle (reported principal point minus its resting average, at the slice's
+    // time + offsetMs, x k) is taken out of it, before the solver, so its crop margins see what is applied. Roll is
+    // left whole: OIS does not turn the image. Shift (sx, sy) px <-> rotation (y = -sx/f, x = sy/f), as the solver.
+    float splitOisX = 0.0f, splitOisY = 0.0f;
+    bool splitOisFound = false;
+    if (const auto fusion = oisFusionSettings(); fusion.split && motion.valid && geom.focalPx > 0.0f) {
+        static std::array<Vec3, kStabilizerSlices> lp{};
+        static Vec3 oisLp{};
+        static int64_t lastNs = 0;
+        const bool restart = lastNs == 0 || query.midTimeNs < lastNs || query.midTimeNs - lastNs > 500'000'000;
+        const float dt = restart ? 0.0f : float(query.midTimeNs - lastNs) * 1.0e-9f;
+        lastNs = query.midTimeNs;
+        const float a = fusion.lowpassMs <= 0.0f ? 1.0f : (restart ? 1.0f : 1.0f - std::exp(-dt * 1000.0f / fusion.lowpassMs));
+        // The OIS angle at the frame's middle row (interpolated report at that time + offset).
+        Vec3 ois{};
+        const int64_t at = query.midTimeNs + int64_t(fusion.offsetMs * 1.0e6f);
+        if (const auto shift = oisCentreLog().shiftAt(at)) {
+            splitOisFound = true;
+            splitOisX = (*shift)[0] * fusion.kx;
+            splitOisY = (*shift)[1] * fusion.ky;
+            ois.y = -splitOisX / geom.focalPx;
+            ois.x = splitOisY / geom.focalPx;
+        }
+        if (restart) oisLp = ois;
+        oisLp.x += (ois.x - oisLp.x) * a;
+        oisLp.y += (ois.y - oisLp.y) * a;
+        for (std::size_t k = 0; k < kStabilizerSlices; ++k) {
+            Vec3 rv = motion.sliceQuats[k].logMap();
+            if (restart) lp[k] = rv;
+            lp[k].x += (rv.x - lp[k].x) * a;
+            lp[k].y += (rv.y - lp[k].y) * a;
+            rv.x = lp[k].x - oisLp.x;
+            rv.y = lp[k].y - oisLp.y;  // rv.z (roll) whole
+            motion.sliceQuats[k] = Quat::expMap(rv);
+        }
+        Vec3 mid = motion.sliceQuats[kStabilizerSlices / 2].logMap();
+        motion.midShake = mid;
+    }
+
     float roomX = 0.0f, roomY = 0.0f, roomRoll = 0.0f;
     auto plan = solveStabilizerWarp(geom, motion, horizonScale_, roomX, roomY, roomRoll, targetMaxLambda);
     smoothedLambda_ = plan.dampingLambda;
@@ -216,7 +257,8 @@ std::optional<VideoFastPath::Warp> VideoRecorder::computeStabilizerWarp(bool fas
     // Rawr 17U fork: OIS + gyro fusion (geometry/OisCentre.h). OIS stays on; the frame's content was already moved by
     // the reported lens shift, which the gyro warp would correct again: the warp samples that much further (the
     // homography's source position plus the shift: rows 0/1 += shift/f * row 2, every slice). Clamped to +-200 px.
-    if (const auto fusion = oisFusionSettings(); fusion.on && plan.active && plan.subpixel && geom.focalPx > 0.0f) {
+    if (const auto fusion = oisFusionSettings(); fusion.on && !fusion.split && plan.active && plan.subpixel &&
+                                                     geom.focalPx > 0.0f) {
         const auto shift = oisCentreLog().shiftFor(timing.row0MidExposureNs, fusion.delayFrames);
         float dx = 0.0f, dy = 0.0f;
         if (shift) {
@@ -240,6 +282,15 @@ std::optional<VideoFastPath::Warp> VideoRecorder::computeStabilizerWarp(bool fas
             char row[96];
             std::snprintf(row, sizeof row, "O,%lld,%.2f,%.2f,%d", static_cast<long long>(timing.row0MidExposureNs), dx,
                           dy, shift ? 1 : 0);
+            diag.vendor(row);
+        }
+    }
+    if (oisFusionSettings().split) {
+        auto& diag = stabilizerDiag();
+        if (diag.active()) {
+            char row[96];
+            std::snprintf(row, sizeof row, "O,%lld,%.2f,%.2f,%d", static_cast<long long>(timing.row0MidExposureNs),
+                          splitOisX, splitOisY, splitOisFound ? 2 : 0);
             diag.vendor(row);
         }
     }
