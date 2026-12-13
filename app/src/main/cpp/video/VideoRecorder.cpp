@@ -211,18 +211,43 @@ std::optional<VideoFastPath::Warp> VideoRecorder::computeStabilizerWarp(bool fas
             const float a = restart ? 1.0f : 1.0f - std::exp(-dt * 1000.0f / img.tauMs);
             slowX += (sample->meanX - slowX) * a;
             slowY += (sample->meanY - slowY) * a;
-            imgCorrX = (sample->x - slowX) * img.kx;
-            imgCorrY = (sample->y - slowY) * img.ky;
+            float devX = sample->x - slowX, devY = sample->y - slowY;
+            // Soft limit within the crop's room (as the solver computes it): near the edge the smooth path follows
+            // the picture instead of the solver scaling the whole warp down (walking: 72% of frames, to 5%).
+            if (img.clamp > 0.0f) {
+                const float halfW = 0.5f * float(geom.sourceWidth), halfH = 0.5f * float(geom.sourceHeight);
+                const float scale = 1.0f / std::clamp(geom.stabZoom, 1.0f, 1.25f);
+                const float roomPxX = std::max(1.0f, halfW + marginX - scale * halfW) * img.clamp;
+                const float roomPxY = std::max(1.0f, halfH + marginY - scale * halfH) * img.clamp;
+                const float softX = roomPxX * std::tanh(devX / roomPxX), softY = roomPxY * std::tanh(devY / roomPxY);
+                slowX += devX - softX;  // the path follows by what was cut
+                slowY += devY - softY;
+                devX = softX;
+                devY = softY;
+            }
+            imgCorrX = devX * img.kx;
+            imgCorrY = devY * img.ky;
             imgState = sample->measured ? 1 : 2;
             const Vec3 mid = motion.sliceQuats[kStabilizerSlices / 2].logMap();
-            Vec3 base{};
-            base.y = -imgCorrX / geom.focalPx;
-            base.x = imgCorrY / geom.focalPx;
+            // Rolling shutter from the measured speed (img_rs 2): rows read later moved further by speed x their
+            // readout delay, which already includes what OIS did.
+            const float readoutFrames =
+                float(std::max<int64_t>(0, query.rowEndTimeNs - query.rowStartTimeNs)) / std::max(1.0f, sample->frameNs);
             for (std::size_t k = 0; k < kStabilizerSlices; ++k) {
                 const Vec3 rv = motion.sliceQuats[k].logMap();
+                float cx = imgCorrX, cy = imgCorrY;
+                if (img.rollingShutter == 2) {
+                    const float frac = float(k) / float(kStabilizerSlices - 1) - 0.5f;
+                    cx += sample->vx * frac * readoutFrames * img.kx;
+                    cy += sample->vy * frac * readoutFrames * img.ky;
+                }
                 Vec3 out{};
-                out.x = base.x + (img.rollingShutter ? rv.x - mid.x : 0.0f);
-                out.y = base.y + (img.rollingShutter ? rv.y - mid.y : 0.0f);
+                out.y = -cx / geom.focalPx;
+                out.x = cy / geom.focalPx;
+                if (img.rollingShutter == 1) {
+                    out.x += rv.x - mid.x;
+                    out.y += rv.y - mid.y;
+                }
                 out.z = img.roll ? rv.z : 0.0f;
                 motion.sliceQuats[k] = Quat::expMap(out);
             }

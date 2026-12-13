@@ -12,8 +12,13 @@
 //   debug.rawr.img_tau_ms slow path smoothing (default 3000)
 //   debug.rawr.img_look   centred smoothing half-window, frames (default 6)
 //   debug.rawr.img_conf   minimum tracking confidence, % (default 50): below it the frame counts as no motion
-//   debug.rawr.img_rs     1 keep the gyro's per-slice rolling-shutter differential (default 1)
+//   debug.rawr.img_rs     rolling shutter per slice: 0 none, 1 the gyro's differential (over-corrects with OIS on:
+//                         "stretching"), 2 from the measured image speed x readout (default 2)
 //   debug.rawr.img_roll   1 keep the gyro's roll correction (default 1)
+//   debug.rawr.img_clamp  soft limit of the correction, % of the crop's room (default 80; 0 off): near the edge the
+//                         smooth path follows instead of the crop solver scaling the whole warp down (walking)
+//   debug.rawr.img_hold   1: a frame without a usable measurement keeps the last measured speed (decaying)
+//                         instead of counting as no motion (default 1)
 
 #include <sys/system_properties.h>
 
@@ -34,8 +39,10 @@ struct ImageStabSettings {
     float tauMs = 3000.0f;
     int look = 6;
     float minConfidence = 0.5f;
-    bool rollingShutter = true;
+    int rollingShutter = 2;
     bool roll = true;
+    float clamp = 0.8f;
+    bool hold = true;
 };
 
 [[nodiscard]] inline ImageStabSettings imageStabSettings() noexcept {
@@ -61,8 +68,10 @@ struct ImageStabSettings {
         cached.tauMs = float(std::clamp(readInt("debug.rawr.img_tau_ms", 3000), 100, 20000));
         cached.look = std::clamp(readInt("debug.rawr.img_look", 6), 0, 9);
         cached.minConfidence = float(std::clamp(readInt("debug.rawr.img_conf", 50), 0, 100)) / 100.0f;
-        cached.rollingShutter = readInt("debug.rawr.img_rs", 1) != 0;
+        cached.rollingShutter = std::clamp(readInt("debug.rawr.img_rs", 2), 0, 2);
         cached.roll = readInt("debug.rawr.img_roll", 1) != 0;
+        cached.clamp = float(std::clamp(readInt("debug.rawr.img_clamp", 80), 0, 100)) / 100.0f;
+        cached.hold = readInt("debug.rawr.img_hold", 1) != 0;
     }
     return cached;
 }
@@ -79,16 +88,28 @@ class ImagePathLog {
 
     // The motion from the frame at previousT to the one at t. A frame that does not follow the last one starts a
     // new run (its position is 0).
-    void add(int64_t previousT, int64_t t, float dx, float dy, float confidence, bool valid, float minConfidence) {
+    void add(int64_t previousT, int64_t t, float dx, float dy, float confidence, bool valid, float minConfidence,
+             bool hold) {
         std::lock_guard<std::mutex> lock(mutex_);
         const bool usable = valid && confidence >= minConfidence;
         if (entries_.empty() || entries_.back().t != previousT) {
             entries_.clear();
             ++run_;
+            lastDx_ = lastDy_ = 0.0f;
             entries_.push_back({previousT, 0.0f, 0.0f, true});
         }
+        if (usable) {
+            lastDx_ = dx;
+            lastDy_ = dy;
+        } else {
+            // No usable measurement (walking blur, parallax): keep the last speed, fading, rather than a stop.
+            lastDx_ *= 0.8f;
+            lastDy_ *= 0.8f;
+            dx = hold ? lastDx_ : 0.0f;
+            dy = hold ? lastDy_ : 0.0f;
+        }
         const auto& last = entries_.back();
-        entries_.push_back({t, last.x + (usable ? dx : 0.0f), last.y + (usable ? dy : 0.0f), usable});
+        entries_.push_back({t, last.x + dx, last.y + dy, usable});
         while (entries_.size() > 240) entries_.pop_front();
     }
 
@@ -105,6 +126,8 @@ class ImagePathLog {
         int half = 0;                      // half-window used
         bool measured = false;
         uint32_t run = 0;                  // changes when the path restarts (new recording, a gap)
+        float vx = 0.0f, vy = 0.0f;        // the picture's speed at this frame, px per frame (central difference)
+        float frameNs = 16'666'667.0f;     // frame interval there
     };
     [[nodiscard]] std::optional<Sample> at(int64_t t, int look) const {
         std::lock_guard<std::mutex> lock(mutex_);
@@ -123,6 +146,13 @@ class ImagePathLog {
         s.measured = entries_[size_t(index)].measured;
         s.half = half;
         s.run = run_;
+        const int lo = std::max(0, index - 1), hi = std::min(int(entries_.size()) - 1, index + 1);
+        if (hi > lo) {
+            const float steps = float(hi - lo);
+            s.vx = (entries_[size_t(hi)].x - entries_[size_t(lo)].x) / steps;
+            s.vy = (entries_[size_t(hi)].y - entries_[size_t(lo)].y) / steps;
+            s.frameNs = float(entries_[size_t(hi)].t - entries_[size_t(lo)].t) / steps;
+        }
         for (int i = index - half; i <= index + half; ++i) {
             s.meanX += entries_[size_t(i)].x;
             s.meanY += entries_[size_t(i)].y;
@@ -136,6 +166,7 @@ class ImagePathLog {
     mutable std::mutex mutex_;
     std::deque<Entry> entries_;
     uint32_t run_ = 0;
+    float lastDx_ = 0.0f, lastDy_ = 0.0f;
 };
 
 inline ImagePathLog& imagePathLog() noexcept {
