@@ -1,0 +1,39 @@
+#version 450
+
+// Stabiliser look-ahead (geometry/StabilizerTuning.h, debug.rawr.stab_lookahead): copies one RAW frame into an
+// app-owned ring buffer so the recording can render it a few frames later, once the gyro has seen where the camera
+// went next. Reads either RAW source the fast path accepts (the camera's R16 image or its row buffer) and writes
+// tightly packed 16-bit codes, two per word, rows `2 * ceil(width / 2)` pixels apart: the layout of
+// video_quad_core.glsl's buffer path (address = y * stridePixels + x).
+layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
+
+layout(binding = 0, r16ui) uniform readonly uimage2D rawImage;
+layout(std430, binding = 1) readonly buffer Source { uint words[]; } src;
+layout(std430, binding = 2) writeonly buffer Destination { uint words[]; } dst;
+
+layout(push_constant) uniform Params {
+    uint width;
+    uint height;
+    uint sourceStridePixels;
+    uint sourceIsBuffer;
+} pc;
+
+uint codeAt(uint x, uint y) {
+    if (pc.sourceIsBuffer != 0u) {
+        uint address = y * pc.sourceStridePixels + x;
+        uint word = src.words[address >> 1u];
+        return (address & 1u) == 0u ? (word & 65535u) : (word >> 16u);
+    }
+    return imageLoad(rawImage, ivec2(int(x), int(y))).r & 65535u;
+}
+
+void main() {
+    uint pair = gl_GlobalInvocationID.x;
+    uint y = gl_GlobalInvocationID.y;
+    uint pairs = (pc.width + 1u) / 2u;
+    if (pair >= pairs || y >= pc.height) return;
+    uint x0 = pair * 2u;
+    uint lo = codeAt(x0, y);
+    uint hi = x0 + 1u < pc.width ? codeAt(x0 + 1u, y) : 0u;
+    dst.words[y * pairs + pair] = lo | (hi << 16u);
+}

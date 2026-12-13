@@ -86,11 +86,16 @@ internal class CaptureSettingsSync(
         syncSetting({ it.controlSurfaceStyle }) { controller.dispatch(SetControlSurfaceStyle(it)) }
         syncSetting({ it.lensBarGrouping }) { controller.dispatch(com.rawr.camera.architecture.SetLensBarGrouping(it)) }
         syncSetting({ it.lensBarSize }) { controller.dispatch(com.rawr.camera.architecture.SetLensBarSize(it)) }
-        // OIS follows its setting, except while the gyro stabilisation is applied to the recording
+        // OIS follows its setting, except while the gyro-only stabilisation is applied to the recording
         // (video/NativeStabilizer.kt: StabilizerState.applied; Rawr 17U fork: it was off whenever Stabilisation was set).
+        // Optical + image stabilisation keeps it on: the correction is measured on the picture OIS already steadied.
         syncStream(
-            combine(values.map { it.oisEnabledPreference }, com.rawr.camera.video.StabilizerState.applied) { ois, stab ->
-                ois && !stab
+            combine(
+                values.map { it.oisEnabledPreference },
+                com.rawr.camera.video.StabilizerState.applied,
+                com.rawr.camera.video.StabilizerState.imageStab
+            ) { ois, stab, image ->
+                ois && (!stab || image)
             }.distinctUntilChanged()
         ) {
             com.rawr.camera.video.StabilizerState.setOis(it)

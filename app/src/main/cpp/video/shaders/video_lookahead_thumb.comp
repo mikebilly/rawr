@@ -1,0 +1,44 @@
+#version 450
+
+// Rawr 17U fork (debug.rawr.img_motion): an 8-bit luma thumbnail of a look-ahead ring frame for the image-motion
+// tracker (video/ImageMotion.h). Each thumbnail pixel is the mean of one block x block patch of RAW codes (all four
+// CFA colours: a luma stand-in good enough for tracking), black-subtracted, scaled to white and square-rooted so the
+// shadows keep texture. Four pixels per word, rows thumbW pixels apart, into a host-visible buffer.
+layout(local_size_x = 16, local_size_y = 8, local_size_z = 1) in;
+
+layout(std430, binding = 0) readonly buffer Source { uint words[]; } src;
+layout(std430, binding = 1) writeonly buffer Thumb { uint words[]; } dst;
+
+layout(push_constant) uniform Params {
+    uint stridePixels;  // ring rows (video_lookahead_copy.comp layout)
+    uint thumbW;        // multiple of 4
+    uint thumbH;
+    uint block;         // RAW pixels per thumbnail pixel (even)
+    float black;
+    float invRange;     // 1 / (white - black)
+} pc;
+
+float codeAt(uint x, uint y) {
+    uint address = y * pc.stridePixels + x;
+    uint word = src.words[address >> 1u];
+    return float((address & 1u) == 0u ? (word & 65535u) : (word >> 16u));
+}
+
+void main() {
+    uint quad = gl_GlobalInvocationID.x;
+    uint ty = gl_GlobalInvocationID.y;
+    uint quads = pc.thumbW / 4u;
+    if (quad >= quads || ty >= pc.thumbH) return;
+    uint packed = 0u;
+    for (uint i = 0u; i < 4u; ++i) {
+        uint x0 = (quad * 4u + i) * pc.block;
+        uint y0 = ty * pc.block;
+        float sum = 0.0;
+        for (uint y = 0u; y < pc.block; ++y)
+            for (uint x = 0u; x < pc.block; ++x) sum += codeAt(x0 + x, y0 + y);
+        float mean = sum / float(pc.block * pc.block);
+        float v = sqrt(clamp((mean - pc.black) * pc.invRange, 0.0, 1.0)) * 255.0 + 0.5;
+        packed |= (uint(v) & 255u) << (8u * i);
+    }
+    dst.words[ty * quads + quad] = packed;
+}

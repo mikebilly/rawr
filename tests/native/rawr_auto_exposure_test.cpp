@@ -81,7 +81,9 @@ struct Sim {
     std::vector<double> preview;  // log2 viewfinder brightness of the key
     std::vector<Solution> applied;
     MeterPolicy policy{};
+    FilterPolicy filter{};
     bool channel = false;  // feed the per-channel histogram too
+    int clippedFrames = 0;  // frames whose highlight reached the sensor clip
 
     Sim() {
         settings.enabled = true;
@@ -111,7 +113,8 @@ struct Sim {
             const auto bins = frameBins(observed, logE);
             FrameObservation f{bins.luma.data(), kClipEv, logE, double(sensor.shutterNs), double(sensor.iso), 1.8f, ts};
             if (channel) f.channelBins = bins.channel.data();
-            if (const auto step = ae.update(f, settings, userEv, policy)) pending = step->request;
+            if (const auto step = ae.update(f, settings, userEv, policy, filter)) pending = step->request;
+            if (scene.highlightEv + logE >= kClipEv) ++clippedFrames;
             applied.push_back(sensor);
         }
     }
@@ -591,6 +594,65 @@ int main() {
         assert(requestThen - requestNow > 1.0);
         // Before the first metered frame there is no history: the current target.
         assert(!sim.ae.targetAt(1) && !sim.ae.requestLogExposureAt(1));
+    }
+    // Video, responsive (Rawr 17U fork): the scene brightens 3 EV (walking out of a doorway). Upstream video runs the
+    // Slow filter and the sensor follows the eased target, so the highlights clip on the sensor for the whole fade;
+    // with the sensor leading the darkening they clip only for the latency, while the shown exposure still eases.
+    {
+        auto run = [](bool responsive) {
+            Sim sim;
+            sim.fps = 60.0;
+            sim.tickFrames = 6;
+            sim.filter = filterPolicyForSpeed(responsive ? 1 : 0);
+            sim.filter.sensorLeadsDarkening = responsive;
+            const Scene dim{kDayKey, kDayKey + 2.5};
+            Scene bright = dim;
+            bright.keyEv += 3.0;
+            bright.highlightEv += 3.0;
+            sim.run(dim, 3.0);
+            const int before = sim.clippedFrames;
+            const std::size_t from = sim.preview.size();
+            sim.run(bright, 4.0);
+            struct R {
+                int clipped;
+                double maxStep, finalPreview;
+                std::vector<double> preview;
+                std::size_t from;
+            };
+            return R{sim.clippedFrames - before, maxAbsDelta(sim.preview, from + 2, sim.preview.size()),
+                     sim.preview.back(), sim.preview, from};
+        };
+        const auto slow = run(false);
+        const auto fast = run(true);
+        std::printf("video brighten 3 EV: clipped frames upstream=%d responsive=%d, max preview step %.3f / %.3f EV\n",
+                    slow.clipped, fast.clipped, slow.maxStep, fast.maxStep);
+        assert(fast.clipped * 3 < slow.clipped);
+        // Same place in the end; the shown exposure moves no more abruptly than upstream's (beyond the first frames,
+        // which carry the scene's own 3 EV jump).
+        assert(near(fast.finalPreview, slow.finalPreview, 0.05));
+        assert(fast.maxStep <= slow.maxStep * 1.6 + 0.02);
+        // The shown exposure reaches the new key faster (Normal speed instead of Slow).
+        auto settle = [](const std::vector<double>& v, std::size_t from, double end) {
+            for (std::size_t i = v.size(); i-- > from;)
+                if (std::abs(v[i] - end) > 0.1) return i + 1 - from;
+            return std::size_t(0);
+        };
+        assert(settle(fast.preview, fast.from, fast.finalPreview) < settle(slow.preview, slow.from, slow.finalPreview));
+        // Darkening scenes are unchanged in kind: the sensor does not lead a brightening (noise).
+        Sim sim;
+        sim.fps = 60.0;
+        sim.tickFrames = 6;
+        sim.filter = filterPolicyForSpeed(1);
+        sim.filter.sensorLeadsDarkening = true;
+        const Scene bright{kDayKey + 2.0, kDayKey + 4.0};
+        sim.run(bright, 3.0);
+        Scene dim = bright;
+        dim.keyEv -= 3.0;
+        dim.highlightEv -= 3.0;
+        const double before = std::log2(double(sim.applied.back().shutterNs) * double(sim.applied.back().iso));
+        sim.run(dim, 0.1);
+        const double after = std::log2(double(sim.applied.back().shutterNs) * double(sim.applied.back().iso));
+        assert(after - before < 1.5);  // eases up, no 3 EV jump in sensor exposure within 0.1 s
     }
     std::puts("rawr_auto_exposure_test ok");
     return 0;

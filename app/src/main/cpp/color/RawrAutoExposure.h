@@ -409,6 +409,11 @@ struct FilterPolicy {
     float darkenTauSec = 0.25f;
     float sceneChangeEv = 1.5f;
     float sceneChangeTauSec = 0.12f;
+    // Rawr 17U fork: when the measured exposure is below the shown (eased) one by more than startEv, the sensor
+    // request follows the measurement at once and the residual gain lifts the frame to the eased exposure. A
+    // brightening scene then no longer clips on the sensor for the whole fade (clipped data cannot be recovered
+    // by the negative gain the eased exposure would otherwise need). Brightening the sensor still eases (noise).
+    bool sensorLeadsDarkening = false;
 };
 
 // Adaptation speed setting (0 slow, 1 normal, 2 fast): scales the time
@@ -468,6 +473,8 @@ class ExposureFilter {
     [[nodiscard]] double value() const noexcept { return x_; }
     [[nodiscard]] bool settled() const noexcept { return primed_ && !moving_; }
     void reset() noexcept { *this = ExposureFilter{}; }
+    // The measurement (short EMA of the desired exposure), before the eased approach.
+    [[nodiscard]] double measured() const noexcept { return measured_; }
 
    private:
     double x_ = 0.0, v_ = 0.0, measured_ = 0.0, goal_ = 0.0;
@@ -538,7 +545,9 @@ class Controller {
         // the viewfinder never has to show an exposure the photo cannot get.
         const auto reachable = solve(requestFor(m->desiredLogExposure - headroom, s)).logExposure() + headroom;
         const double target = filter_.update(reachable, f.timestampNs, fp);
-        Step step{solve(requestFor(target - headroom, s)), target, *m, headroom};
+        const double sensorTarget =
+            fp.sensorLeadsDarkening && filter_.measured() < target - double(fp.startEv) ? filter_.measured() : target;
+        Step step{solve(requestFor(sensorTarget - headroom, s)), target, *m, headroom};
         // Requests only change by a visible-to-the-sensor amount; the
         // residual gain covers the rest exactly (no stream of tiny
         // re-submissions while the filter's tail settles).

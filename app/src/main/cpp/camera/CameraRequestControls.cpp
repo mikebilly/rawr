@@ -1,3 +1,4 @@
+#include <sys/system_properties.h>
 #include "camera/CameraRequestControls.h"
 
 #include <camera/NdkCameraMetadataTags.h>
@@ -12,6 +13,8 @@
 #include "camera/CameraWorkarounds.h"
 #include "camera/CameraRequestCadence.h"
 #include "camera/StillFocus.h"
+#include "geometry/Stabilizer.h"
+#include "geometry/StabilizerTuning.h"
 #include "camera/ViewfinderExposure.h"
 #include "camera/WhiteBalanceMath.h"
 #include "color/WbDisplayEstimate.h"
@@ -59,6 +62,11 @@ CameraSessionCadenceApplyResult applyCameraSessionCadence(CameraRequest* request
             request->setI32(ACAMERA_CONTROL_AE_TARGET_FPS_RANGE, 2, result.fpsRange->data());
     }
     return result;
+}
+
+uint8_t continuousAfMode(const CameraControlState& state) {
+    return state.videoMode && state.capabilities.continuousVideoAfSupported ? ACAMERA_CONTROL_AF_MODE_CONTINUOUS_VIDEO
+                                                                            : ACAMERA_CONTROL_AF_MODE_CONTINUOUS_PICTURE;
 }
 
 CameraControlApplyResult applyCameraControlState(CameraRequest* request, const CameraControlState& state,
@@ -284,7 +292,7 @@ CameraControlApplyResult applyCameraControlState(CameraRequest* request, const C
         }
     }
 
-    uint8_t af = ACAMERA_CONTROL_AF_MODE_CONTINUOUS_PICTURE;
+    uint8_t af = continuousAfMode(state);
     const bool focusHold = state.viewfinderFocusHold && std::isfinite(*state.viewfinderFocusHold) &&
                            state.focusMode == FocusControlMode::Continuous && !state.tapAfActive &&
                            state.capabilities.manualFocusSupported;
@@ -311,7 +319,13 @@ CameraControlApplyResult applyCameraControlState(CameraRequest* request, const C
     else
         (void)request->setU8(ACAMERA_STATISTICS_FACE_DETECT_MODE, 1, &faceDetect);
 
-    const uint8_t ois = (state.capabilities.oisSupported && state.oisEnabled)
+    // The app turns OIS off while the gyro stabilisation is applied to recorded frames (OIS + full EIS doubled the
+    // fine jitter): CaptureSettingsSync, StabilizerState.applied.
+    // Optical + image stabilisation (geometry/ImagePath.h) keeps OIS on: the app's setting does that through
+    // oisEnabled (CaptureSettingsSync, respecting the OIS setting); debug.rawr.img_stab=1 forces it for tests.
+    char imgStabValue[PROP_VALUE_MAX] = {};
+    const bool imgStab = __system_property_get("debug.rawr.img_stab", imgStabValue) > 0 && imgStabValue[0] == '1';
+    const uint8_t ois = (state.capabilities.oisSupported && (state.oisEnabled || imgStab))
                             ? ACAMERA_LENS_OPTICAL_STABILIZATION_MODE_ON
                             : ACAMERA_LENS_OPTICAL_STABILIZATION_MODE_OFF;
     (void)request->setU8(ACAMERA_LENS_OPTICAL_STABILIZATION_MODE, 1, &ois);

@@ -550,6 +550,10 @@ void testProfileJson() {
         assert(bayer->lenses[1].photoReduced && bayer->lenses[1].photoReduced25 && !bayer->lenses[1].photoPhaseFit);
         assert(bayer->lenses[2].photoReduced && bayer->lenses[2].photoReduced25);
         assert(serializeCameraProfile(*parseCameraProfile(serializeCameraProfile(*bayer))) == serializeCameraProfile(*bayer));
+        // A single quad stream (1x ISZ) keeps the per-position correction for the stills remosaiced from it.
+        const auto isz = parseCameraProfile(R"({"lenses":[{"id":"i","cameraId":"2","cfa":{"block":2,"photoPhaseFit":true}}]})");
+        assert(isz && isz->lenses[0].photoPhaseFit);
+        assert(serializeCameraProfile(*parseCameraProfile(serializeCameraProfile(*isz))) == serializeCameraProfile(*isz));
         assert(serializeCameraProfile(*bayer).find("\"photoOutput\":\"reduced25\"") != std::string::npos);
         assert(still->lenses[0].vendorKeys[0].scope == CameraKeySetting::Scope::Still);
         assert(still->lenses[0].vendorKeys[1].scope == CameraKeySetting::Scope::Decision);

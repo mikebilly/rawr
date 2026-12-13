@@ -163,6 +163,9 @@ struct CameraControlCapabilities {
     // the uncalibrated gains inverse.
     metadata::StaticColorCalibration wbDisplayCalibration{};
     bool tapAfSupported = false;
+    // The lens advertises CONTINUOUS_VIDEO: video mode uses it instead of
+    // CONTINUOUS_PICTURE, whose fast sweeps show as hunting in a recording.
+    bool continuousVideoAfSupported = false;
     // A tap's focus holds until the next tap instead of returning to continuous
     // AF after a dwell: on vivo-gated routes the AUTO -> continuous switch in a
     // dim scene crashes the X300 Ultra camera provider (vivo's camera never
@@ -212,6 +215,8 @@ struct CameraControlState {
     bool flashSequence = false;
     FocusControlMode focusMode = FocusControlMode::Continuous;
     bool tapAfActive = false;
+    // A continuous-AF tap past its dwell whose area AF still follows (faces do not take it over).
+    bool tapKept = false;
     uint64_t focusRequestId = 0;
     bool spotAeActive = false;
     // Snapshot projection of native cadence/angle intent, copied under the

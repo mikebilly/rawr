@@ -533,7 +533,8 @@
         "sensorLayout": {
           "block": 2,
           "liveRemosaic": "standard",
-          "photoRemosaic": "detail"
+          "photoRemosaic": "detail+",
+          "photoPhaseFit": true
         }
       }
     },
