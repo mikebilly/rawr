@@ -92,7 +92,7 @@ class ImageMotionWorker final {
                 const double ms =
                     std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
                 // The measured path for OIS + image stabilisation (geometry/ImagePath.h), in RAW px.
-                geometry::imagePathLog().add(previous.t, job.t, r.dx * job.block, r.dy * job.block, r.confidence,
+                geometry::imagePathLog().add(previous.t, job.t, r.dx * job.block, r.dy * job.block, r.rotation, r.confidence,
                                              r.valid, geometry::imageStabSettings().minConfidence,
                                              geometry::imageStabSettings().hold);
                 auto& diag = geometry::stabilizerDiag();

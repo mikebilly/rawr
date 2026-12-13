@@ -196,7 +196,8 @@ std::optional<VideoFastPath::Warp> VideoRecorder::computeStabilizerWarp(bool fas
     int imgState = 0;
     if (const auto img = imageStabSettings(); img.on && motion.valid && geom.focalPx > 0.0f) {
         static uint32_t lastRun = ~0u;
-        static float slowX = 0.0f, slowY = 0.0f;
+        static float slowX = 0.0f, slowY = 0.0f, slowR = 0.0f;
+        static float fuseX = 0.0f, fuseY = 0.0f, fuseR = 0.0f;  // low-passed (gyro path - image path)
         static int64_t lastT = 0;
         if (const auto sample = imagePathLog().at(timing.row0MidExposureNs, img.look)) {
             const bool restart = sample->run != lastRun || lastT == 0 || query.midTimeNs < lastT ||
@@ -204,14 +205,36 @@ std::optional<VideoFastPath::Warp> VideoRecorder::computeStabilizerWarp(bool fas
             const float dt = restart ? 0.0f : float(query.midTimeNs - lastT) * 1.0e-9f;
             lastRun = sample->run;
             lastT = query.midTimeNs;
+            // Gyro/image fusion: fused = image + low-pass(gyro - image) = high-pass(image) + low-pass(gyro). The gyro
+            // path in the image's units: x = -raw.y * f, y = raw.x * f, rotation = -raw.z (measured on the Dec 13
+            // walking clip: image dx ~ -rawY*f, dy ~ rawX*f, rotation ~ -rawZ).
+            const Vec3 raw = motion.rawIntegrated;
+            const float gx = -raw.y * geom.focalPx, gy = raw.x * geom.focalPx, gr = -raw.z;
+            if (img.crossoverMs <= 0.0f) {
+                fuseX = fuseY = fuseR = 0.0f;
+            } else if (restart) {
+                fuseX = gx - sample->x;
+                fuseY = gy - sample->y;
+                fuseR = gr - sample->r;
+            } else {
+                const float c = 1.0f - std::exp(-dt * 1000.0f / img.crossoverMs);
+                fuseX += ((gx - sample->x) - fuseX) * c;
+                fuseY += ((gy - sample->y) - fuseY) * c;
+                fuseR += ((gr - sample->r) - fuseR) * c;
+            }
+            const float px = sample->x + fuseX, py = sample->y + fuseY, pr = sample->r + fuseR;
+            const float mx = sample->meanX + fuseX, my = sample->meanY + fuseY, mr = sample->meanR + fuseR;
             if (restart) {
-                slowX = sample->meanX;
-                slowY = sample->meanY;
+                slowX = mx;
+                slowY = my;
+                slowR = mr;
             }
             const float a = restart ? 1.0f : 1.0f - std::exp(-dt * 1000.0f / img.tauMs);
-            slowX += (sample->meanX - slowX) * a;
-            slowY += (sample->meanY - slowY) * a;
-            float devX = sample->x - slowX, devY = sample->y - slowY;
+            slowX += (mx - slowX) * a;
+            slowY += (my - slowY) * a;
+            slowR += (mr - slowR) * a;
+            float devX = px - slowX, devY = py - slowY;
+            const float devR = pr - slowR;
             // Soft limit within the crop's room (as the solver computes it): near the edge the smooth path follows
             // the picture instead of the solver scaling the whole warp down (walking: 72% of frames, to 5%).
             if (img.clamp > 0.0f) {
@@ -248,7 +271,7 @@ std::optional<VideoFastPath::Warp> VideoRecorder::computeStabilizerWarp(bool fas
                     out.x += rv.x - mid.x;
                     out.y += rv.y - mid.y;
                 }
-                out.z = img.roll ? rv.z : 0.0f;
+                out.z = img.roll == 2 ? -devR * img.kr : (img.roll == 1 ? rv.z : 0.0f);  // correction = -(rotation - smooth)
                 motion.sliceQuats[k] = Quat::expMap(out);
             }
             motion.midShake = motion.sliceQuats[kStabilizerSlices / 2].logMap();
