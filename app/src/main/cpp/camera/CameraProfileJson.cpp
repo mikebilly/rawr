@@ -1170,12 +1170,13 @@ std::optional<LensRoute> readLens(const Json& l, std::string* error) {
         r.photoReduced = photoOutput != "full";
         r.photoReduced25 = photoOutput == "reduced25";
         r.photoHalf = photoOutput == "half";
-        if (r.photoHalf && photoBlock != 1.0) {
-            if (error) *error = "sensorLayout photoOutput half needs photoBlock 1 (Bayer) for lens " + r.lensId;
+        // Rawr 17U fork: "half" on a quad (photoBlock 2) lens remosaics first, then reduces (quadHalfRequested).
+        if (r.photoHalf && photoBlock != 1.0 && photoBlock != 2.0) {
+            if (error) *error = "sensorLayout photoOutput half needs photoBlock 1 (Bayer) or 2 (quad) for lens " + r.lensId;
             return std::nullopt;
         }
         r.photoPhaseFit = c->flag("photoPhaseFit", false);
-        if (r.photoReduced && photoBlock != 4.0 && photoBlock != 1.0) {
+        if (r.photoReduced && photoBlock != 4.0 && photoBlock != 1.0 && !(r.photoHalf && photoBlock == 2.0)) {
             if (error) *error = "sensorLayout photoOutput " + photoOutput + " needs photoBlock 1 or 4 for lens " + r.lensId;
             return std::nullopt;
         }

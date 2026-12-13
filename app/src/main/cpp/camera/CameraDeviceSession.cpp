@@ -901,7 +901,7 @@ bool CameraDeviceSession::createSession(ANativeWindow* window, const std::option
             stillKeys_ = keysForLens(*selected);
             stillKeysCameraId_ = selected->cameraId;
             stillHoldsViewfinderWb_ =
-                selected->photoSensorLayoutBlock == 2u && !selected->photoReduced &&
+                selected->photoSensorLayoutBlock == 2u && (!selected->photoReduced || selected->photoHalf) &&
                 std::any_of(stillKeys_.begin(), stillKeys_.end(), [](const CameraKeySetting& k) {
                     return k.enabled && k.scope == CameraKeySetting::Scope::Still;
                 });

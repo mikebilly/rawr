@@ -697,3 +697,13 @@ object FilmFactoryPresets {
         )
     )
 }
+
+/**
+ * Rawr 17U fork: the look as a video recording runs it. Halation, the scanner and the print diffusion cost more GPU
+ * time than a frame has (measured on the 17 Ultra; the native videoFilmLook turns the same ones off), so the Video
+ * viewfinder leaves them out too.
+ */
+fun FilmSimLook.forVideo(video: Boolean): FilmSimLook =
+    if (!video) this else copy(halationEnabled = false, scannerEnabled = false, printDiffusionEnabled = false,
+        // A recording's grain moves on every frame (VideoRecorder::runFilmEngine): the viewfinder's too.
+        grainAnimate = true)

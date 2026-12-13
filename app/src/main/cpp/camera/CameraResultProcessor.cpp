@@ -103,8 +103,11 @@ CameraResultActions CameraResultProcessor::process(const CameraRequest* requestC
     actions.requestAfMode = requestObservation.afMode;
     actions.resultAfMode = observation.afMode;
     actions.resultLensState = observation.lensState;
+    const bool hadWbSeed = control.hasManualWhiteBalanceTransformSeed;
     const auto audit = resultState_.observe(control, *frame, std::move(observation), provenance,
                                             latestSubmittedRequestSerial, sensorModeOverridden);
+    actions.manualWbSeeded = !hadWbSeed && control.hasManualWhiteBalanceTransformSeed &&
+                             control.whiteBalanceMode == WhiteBalanceControlMode::ManualTempTint;
     if (audit) {
         if (audit->shouldLog) diag(describeCameraPriorityAudit(*audit));
         if (audit->fallbackToAuto) {

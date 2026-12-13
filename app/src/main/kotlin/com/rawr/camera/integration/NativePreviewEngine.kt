@@ -30,7 +30,7 @@ class NativePreviewEngine {
     external fun destroy(handle: Long)
 
     external fun setSurface(handle: Long, surface: Surface?, displayRotationDegrees: Int): Boolean
-    external fun setVideoSurface(handle: Long, surface: Surface?, width: Int, height: Int, bitDepth: Int): Boolean
+    external fun setVideoSurface(handle: Long, surface: Surface?, width: Int, height: Int, bitDepth: Int, fps: Int): Boolean
     /** Photo aspect for the next shutters (JPEG crop); 0:0 = full frame. Thread-safe, no posting needed. */
     external fun setPhotoAspect(num: Int, den: Int)
     /** Rawr 17U fork: how long a tap's focus holds in continuous AF (ms; 0 = until the next tap). Thread-safe. */

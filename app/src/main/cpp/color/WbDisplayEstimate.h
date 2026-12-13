@@ -29,4 +29,11 @@ std::optional<std::array<int32_t, 2>> estimateWbDisplayTempTint(
     const std::array<float, 3>& cameraNeutral,
     const metadata::StaticColorCalibration& calibration);
 
+// Rawr 17U fork: the inverse, for Manual WB. The camera neutral (RGB, green 1) of the white at [temperatureK]
+// and [tint] (same Duv-per-step scale) through the device calibration, so a temperature and tint mean the same
+// white on every lens and in every session, whatever the camera's AWB saw first. Nullopt when the calibration
+// is incomplete or degenerate.
+std::optional<std::array<float, 3>> cameraNeutralForWbTempTint(
+    int32_t temperatureK, int32_t tint, const metadata::StaticColorCalibration& calibration);
+
 }  // namespace rawrcam::color

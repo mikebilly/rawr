@@ -183,7 +183,10 @@ VideoProcessingResources::Prepared VideoProcessingResources::prepare(rawrcam::vu
     for (auto& image : out.monitor)
         image = rawrcam::vulkan::createOwnedImage(context.physicalDevice(), context.device(), (key.width + 1u) / 2u,
                                                   (key.height + 1u) / 2u, VK_FORMAT_R8G8B8A8_UNORM,
-                                                  VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT);
+                                                  // Rawr 17U fork: TRANSFER_DST for film in video (the film frame
+                                                  // is blitted down into the monitor).
+                                                  VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT |
+                                                      VK_IMAGE_USAGE_TRANSFER_DST_BIT);
     out.dummyMonitor = rawrcam::vulkan::createOwnedImage(context.physicalDevice(), context.device(), 1, 1,
                                                          VK_FORMAT_R8G8B8A8_UNORM, VK_IMAGE_USAGE_STORAGE_BIT);
     VkQueryPoolCreateInfo queryInfo{};
@@ -217,11 +220,12 @@ VideoProcessingResources::Prepared VideoProcessingResources::prepare(rawrcam::vu
     // Rawr 17U fork: a recording that follows the zoom (Photography Kit, Leitz ring) gets it too when its base
     // area is the 1:1 crop, used while the zoom is at 1x (it lost the fast path at 4K60: 23% frames dropped).
     if (fastProp[0] != '0' && (fastTenBit || key.outputFormat == VK_FORMAT_R8G8B8A8_UNORM) &&
-        out.demosaic->fastGeometry()) {
+        (out.demosaic->fastGeometry() || out.demosaic->fastHalfGeometry())) {
         try {
             out.fastBake = makeTonemap(context, VK_FORMAT_R16G16B16A16_SFLOAT, renderLut);
             out.fast = std::make_unique<VideoFastPath>(context.physicalDevice(), context.device(), key.width,
-                                                       key.height, fastTenBit);
+                                                       key.height, fastTenBit,
+                                                       out.demosaic->fastHalfGeometry());
         } catch (const std::exception& error) {
             __android_log_print(ANDROID_LOG_WARN, "RawrNativeVideo", "VIDEO_FAST_PATH unavailable: %s", error.what());
             out.fast.reset();
@@ -309,6 +313,9 @@ void VideoProcessingResources::collectStageTiming(uint32_t frameSlot) {
     }
     ++stageSamples_;
     totalPeak_.add(steadyNs(), total);
+    lastToneMs_[frameSlot] = stage[7];
+    lastTotalMs_[frameSlot] = total;
+    lastFresh_[frameSlot] = true;
     // Recording-only GPU cost per stage, every 2 s at 60 fps (averages since record start).
     if (stageSamples_ % 120 == 0)
         __android_log_print(ANDROID_LOG_INFO, "RawrNativeVideo", "VIDEO_GPU_STAGES %s", stageTimingJson().c_str());

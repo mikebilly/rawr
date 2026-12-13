@@ -103,7 +103,6 @@ internal fun LookControls(
     onSelectRenderProfile: (RenderProfileSelection) -> Unit,
     filmQuick: FilmSimQuickState?,
     onFilmEvent: (CaptureFilmEvent) -> Unit,
-    videoMode: Boolean,
     onCompare: (Boolean) -> Unit,
     onClose: () -> Unit,
     modifier: Modifier,
@@ -111,7 +110,7 @@ internal fun LookControls(
     embedded: Boolean = false,
     history: LookHistory
 ) {
-    val source = rememberLookSource(state, dispatch, renderProfiles, onSelectRenderProfile, filmQuick, onFilmEvent, videoMode, history)
+    val source = rememberLookSource(state, dispatch, renderProfiles, onSelectRenderProfile, filmQuick, onFilmEvent, history)
     LookDrawer(source, onCompare, onClose, embedded, modifier)
 }
 
@@ -124,13 +123,13 @@ internal fun rememberLookSource(
     onSelectRenderProfile: (RenderProfileSelection) -> Unit,
     filmQuick: FilmSimQuickState?,
     onFilmEvent: (CaptureFilmEvent) -> Unit,
-    videoMode: Boolean,
     history: LookHistory
 ): LookSource {
     val sent = remember { mutableMapOf<String, Float>() }
     // Gesture handlers outlive recompositions, so the callbacks below read the live state, never a captured copy.
     val live by rememberUpdatedState(state)
-    val film = filmQuick.takeIf { state.filmSimEnabled && !videoMode }
+    // Rawr 17U fork: film in video too (the recording keeps what its size and frame rate afford, VideoFilmScale.h).
+    val film = filmQuick.takeIf { state.filmSimEnabled }
     val profileChoices = renderProfiles.options.map { option ->
         LookChoice(option.label, option.label.replace('_', ' '), option.id == renderProfiles.selectedId) { onSelectRenderProfile(option.id) }
     }

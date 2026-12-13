@@ -3,6 +3,7 @@ package com.rawr.camera
 import com.rawr.camera.ui.isFrontLens
 import com.rawr.camera.video.VideoCodecSettings.Format as VideoFormat
 import kotlinx.coroutines.flow.drop
+import com.rawr.camera.settings.model.forVideo
 import com.rawr.camera.settings.model.withLensSelected
 import com.rawr.camera.settings.model.MultiframeNumericParameter
 import com.rawr.camera.settings.model.activeLensHasOwnLook
@@ -577,7 +578,8 @@ class CaptureViewModel(application: Application) : AndroidViewModel(application)
             }
         }
         mutableFilmSimQuick.value = next.toFilmSimQuickState()
-        previewCoordinator.setFilmSimLook(next.filmSimLook.toFloatArray(), next.filmSimLook.toIntArray())
+        val shown = next.filmSimLook.forVideo(next.isVideo)
+        previewCoordinator.setFilmSimLook(shown.toFloatArray(), shown.toIntArray())
     }
 
     @Volatile private var lastControlsBeforeReset: String? = null

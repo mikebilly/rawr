@@ -25,6 +25,10 @@ import com.rawr.camera.settings.model.*
 
 @Composable
 internal fun DisplayControlsSettings(state: SettingsUiState, dispatch: SettingsDispatch) {
+    // Rawr 17U fork: on the Original layout (Ed's own capture screen) the fork's capture-screen options do nothing:
+    // they stay greyed out with a note, so a switch of layout explains itself (Dec 12, a user's pinch zoom).
+    val original = com.rawr.camera.ui.DockLayout.edUi
+    fun forkOnly(text: String?): String = if (original) NOT_IN_ORIGINAL + (text?.let { " $it" } ?: "") else text ?: ""
     SettingsPageContainer(testTag = SettingsTestTags.sectionRoot("DisplayControls")) {
         SettingsGroup(title = "Display") {
             GridModeSettingsRow(state.values.gridMode) { dispatch.invoke(SetGridMode(it)) }
@@ -39,39 +43,44 @@ internal fun DisplayControlsSettings(state: SettingsUiState, dispatch: SettingsD
             SettingsSwitchRow(
                 title = "Light meter",
                 checked = state.values.lightMeterEnabled,
-                supportingText = "Reads the sensors beside the rear cameras: lux, incident EV, colour temperature, " +
+                supportingText = forkOnly("Reads the sensors beside the rear cameras: lux, incident EV, colour temperature, " +
                     "mains flicker and the laser AF distance, with a warning when the shutter speed will band. " +
-                    "Phones without these sensors show nothing.",
+                    "Phones without these sensors show nothing."),
+                enabled = !original,
                 testTag = SettingsTestTags.row("DisplayControls", "light_meter")
             ) { dispatch.invoke(SetLightMeter(it)) }
             SettingDivider()
             SettingsSwitchRow(
                 title = "DCP Quick Select",
                 checked = state.values.showDcpQuickSelect,
-                supportingText = "Classic: a DCP key in the top bar with the lens's profile (a tap lists the profiles, a long press " +
+                supportingText = forkOnly("Classic: a DCP key in the top bar with the lens's profile (a tap lists the profiles, a long press " +
                     "opens Settings > Lens). Studio and Minimal have a DCP " +
-                    "key in the Fn row instead (Fn > EDIT moves or hides it); Original places a DCP element.",
+                    "key in the Fn row instead (Fn > EDIT moves or hides it); Original places a DCP element."),
+                enabled = !original,
                 testTag = SettingsTestTags.row("DisplayControls", "dcp_quick_select")
             ) { dispatch.invoke(SetShowDcpQuickSelect(it)) }
             SettingDivider()
             SettingsSwitchRow(
                 title = "Exposure row on viewfinder",
                 checked = state.values.vfShowExposure,
-                supportingText = "ISO, shutter, EV, WB and AF buttons over the preview.",
+                supportingText = forkOnly("ISO, shutter, EV, WB and AF buttons over the preview."),
+                enabled = !original,
                 testTag = SettingsTestTags.row("DisplayControls", "vf_show_exposure")
             ) { dispatch.invoke(SetViewfinderControlVisible(VfControl.Exposure, it)) }
             SettingDivider()
             SettingsSwitchRow(
                 title = "Info bar",
                 checked = state.values.vfShowInfoBar,
-                supportingText = "The exposure readout under the top bar.",
+                supportingText = forkOnly("The exposure readout under the top bar."),
+                enabled = !original,
                 testTag = SettingsTestTags.row("DisplayControls", "vf_show_info_bar")
             ) { dispatch.invoke(SetViewfinderControlVisible(VfControl.InfoBar, it)) }
             SettingDivider()
             SettingsSwitchRow(
                 title = "Eye button shows/hides these",
                 checked = state.values.vfEyeControls,
-                supportingText = "Adds a VF tab to the viewfinder top sheet (eye button or swipe down from the top) to toggle them while shooting.",
+                supportingText = forkOnly("Adds a VF tab to the viewfinder top sheet (eye button or swipe down from the top) to toggle them while shooting."),
+                enabled = !original,
                 testTag = SettingsTestTags.row("DisplayControls", "vf_eye_controls")
             ) { dispatch.invoke(SetEyeControlsViewfinder(it)) }
             SettingDivider()
@@ -87,15 +96,16 @@ internal fun DisplayControlsSettings(state: SettingsUiState, dispatch: SettingsD
             SettingsSwitchRow(
                 title = "Keep the bottom layout in landscape",
                 checked = com.rawr.camera.settings.model.LandscapeLayoutSettings.keepBottomLayout,
-                supportingText = "Held sideways, the controls stay under the picture as in portrait and only their " +
-                    "labels turn. Off: they move to a panel beside the picture.",
+                supportingText = forkOnly("Held sideways, the controls stay under the picture as in portrait and only their " +
+                    "labels turn. Off: they move to a panel beside the picture."),
+                enabled = !original,
                 testTag = SettingsTestTags.row("DisplayControls", "landscape_keep_bottom")
             ) { com.rawr.camera.settings.model.LandscapeLayoutSettings.update(it) }
         }
         SettingsGroup(title = "Controls") {
-            LensBarGroupingRow(state.values.lensBarGrouping) { dispatch.invoke(SetLensBarGrouping(it)) }
+            LensBarGroupingRow(state.values.lensBarGrouping, original) { dispatch.invoke(SetLensBarGrouping(it)) }
             SettingDivider()
-            LensBarSizeRow(state.values.lensBarSize) { dispatch.invoke(SetLensBarSize(it)) }
+            LensBarSizeRow(state.values.lensBarSize, original) { dispatch.invoke(SetLensBarSize(it)) }
             SettingDivider()
             // Rawr 17U fork: a double tap on the lens in use steps to its next variant (iG0Lka's request).
             val doubleTapContext = androidx.compose.ui.platform.LocalContext.current
@@ -103,8 +113,9 @@ internal fun DisplayControlsSettings(state: SettingsUiState, dispatch: SettingsD
             SettingsSwitchRow(
                 title = "Double tap for the next variant",
                 checked = com.rawr.camera.settings.model.LensDoubleTapSettings.enabled,
-                supportingText = "A double tap on the lens in use steps through its variants (10x, H10x, 20x...). " +
-                    "A single tap then opens the variants a moment later.",
+                supportingText = forkOnly("A double tap on the lens in use steps through its variants (10x, H10x, 20x...). " +
+                    "A single tap then opens the variants a moment later."),
+                enabled = !original,
                 testTag = SettingsTestTags.row("DisplayControls", "lens_double_tap")
             ) { com.rawr.camera.settings.model.LensDoubleTapSettings.update(it) }
             SettingDivider()
@@ -112,8 +123,9 @@ internal fun DisplayControlsSettings(state: SettingsUiState, dispatch: SettingsD
             SettingsSwitchRow(
                 title = "Tap again for the next variant",
                 checked = com.rawr.camera.settings.model.LensDoubleTapSettings.singleTap,
-                supportingText = "A tap on the lens in use steps through its variants (1x DCG, 50MP, ISZ...) " +
-                    "instead of opening the list.",
+                supportingText = forkOnly("A tap on the lens in use steps through its variants (1x DCG, 50MP, ISZ...) " +
+                    "instead of opening the list."),
+                enabled = !original,
                 testTag = SettingsTestTags.row("DisplayControls", "lens_single_tap")
             ) { com.rawr.camera.settings.model.LensDoubleTapSettings.updateSingleTap(it) }
             SettingDivider()
@@ -137,7 +149,8 @@ internal fun DisplayControlsSettings(state: SettingsUiState, dispatch: SettingsD
             SettingsSwitchRow(
                 title = "Pinch to zoom",
                 checked = pinchZoom,
-                supportingText = "Digital zoom up to 16x on the lens in use: viewfinder, JPEG and HEVC / APV video. The DNG and RAW video stay the whole frame",
+                supportingText = forkOnly("Digital zoom up to 16x on the lens in use: viewfinder, JPEG and HEVC / APV video. The DNG and RAW video stay the whole frame"),
+                enabled = !original,
                 testTag = SettingsTestTags.row("DisplayControls", "pinch_zoom")
             ) { com.rawr.camera.settings.model.DigitalZoomSettings.setEnabled(it) }
             SettingDivider()
@@ -152,8 +165,8 @@ internal fun DisplayControlsSettings(state: SettingsUiState, dispatch: SettingsD
             SettingsSwitchRow(
                 title = "Pinch while recording",
                 checked = pinchRecording,
-                enabled = pinchZoom,
-                supportingText = "HEVC / APV recordings follow the pinch zoom. No gyro stabilisation with this on, and at 4K60 a few frames can drop when the zoom leaves 1x",
+                enabled = pinchZoom && !original,
+                supportingText = forkOnly("HEVC / APV recordings follow the pinch zoom. No gyro stabilisation with this on, and at 4K60 a few frames can drop when the zoom leaves 1x"),
                 testTag = SettingsTestTags.row("DisplayControls", "pinch_zoom_recording")
             ) { com.rawr.camera.settings.model.DigitalZoomSettings.setWhileRecording(it) }
             SettingDivider()
@@ -163,6 +176,8 @@ internal fun DisplayControlsSettings(state: SettingsUiState, dispatch: SettingsD
             SettingsRow(
                 title = "Tele Zoom Control",
                 value = teleStyle.label,
+                supportingText = if (original) NOT_IN_ORIGINAL else null,
+                enabled = !original,
                 testTag = SettingsTestTags.row("DisplayControls", "tele_zoom_style"),
                 onClick = { dispatch.invoke(SetTeleZoomStyle(teleStyle.next().id)) }
             )
@@ -170,6 +185,8 @@ internal fun DisplayControlsSettings(state: SettingsUiState, dispatch: SettingsD
             SettingsSwitchRow(
                 title = "Tele Zoom Always On",
                 checked = state.values.teleZoomAlwaysOn,
+                supportingText = if (original) NOT_IN_ORIGINAL else null,
+                enabled = !original,
                 testTag = SettingsTestTags.row("DisplayControls", "tele_zoom_always_on")
             ) { dispatch.invoke(SetTeleZoomAlwaysOn(it)) }
             SettingDivider()
@@ -580,15 +597,17 @@ private fun GridModeSettingsRow(selected: GridMode, onSelect: (GridMode) -> Unit
 }
 
 @Composable
-private fun LensBarGroupingRow(value: LensBarGrouping, onSelect: (LensBarGrouping) -> Unit) {
+private fun LensBarGroupingRow(value: LensBarGrouping, original: Boolean = false, onSelect: (LensBarGrouping) -> Unit) {
     val expanded = remember { mutableStateOf(false) }
     Box {
         SettingsRow(
             "Lens Bar",
             value.label,
-            supportingText = "Auto keeps every lens on one row while they fit, and falls back to one button per " +
+            supportingText = (if (original) "$NOT_IN_ORIGINAL " else "") +
+                "Auto keeps every lens on one row while they fit, and falls back to one button per " +
                 "lens with its modes above it when they don't. Grouped always does that; All lenses never does, " +
                 "and scrolls sideways instead.",
+            enabled = !original,
             testTag = SettingsTestTags.row("DisplayControls", "lens_bar_grouping"),
             onClick = { expanded.value = true }
         )
@@ -607,13 +626,14 @@ private fun LensBarGroupingRow(value: LensBarGrouping, onSelect: (LensBarGroupin
 }
 
 @Composable
-private fun LensBarSizeRow(value: LensBarSize, onSelect: (LensBarSize) -> Unit) {
+private fun LensBarSizeRow(value: LensBarSize, original: Boolean = false, onSelect: (LensBarSize) -> Unit) {
     val expanded = remember { mutableStateOf(false) }
     Box {
         SettingsRow(
             "Lens Button Size",
             value.label,
-            supportingText = "Scales the lens buttons and the area that answers a tap.",
+            supportingText = (if (original) "$NOT_IN_ORIGINAL " else "") + "Scales the lens buttons and the area that answers a tap.",
+            enabled = !original,
             testTag = SettingsTestTags.row("DisplayControls", "lens_bar_size"),
             onClick = { expanded.value = true }
         )
@@ -697,3 +717,6 @@ private fun ExposureMemoryGroup() {
         )
     }
 }
+
+/** Rawr 17U fork: the note on options the Original layout (Ed's capture screen) does not use; a sentence of its own for tr(). */
+private const val NOT_IN_ORIGINAL = "Not in Original (Ed's screen)."

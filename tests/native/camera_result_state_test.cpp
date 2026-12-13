@@ -142,6 +142,7 @@ void whiteBalanceFreezing() {
     const auto neutral = state.lastHalNeutral;
     const auto transform = state.manualWhiteBalanceTransformSeed;
     state.whiteBalanceMode = WhiteBalanceControlMode::ManualTempTint;
+    observedFrame.awbMode = 0;  // Manual WB applied: the result echoes AWB OFF and our own gains.
     observedFrame.colorCorrectionGainsRggb = {4, 4, 4, 4};
     observedFrame.neutralColorPoint = {0.2f, 0.2f, 0.2f};
     observedFrame.colorCorrectionTransform.rowMajor.fill(2);
@@ -163,6 +164,22 @@ void whiteBalanceFreezing() {
     results.observe(state, observedFrame, {}, nullptr, 0, false);
     assert(state.lastHalAwbGains == observedFrame.colorCorrectionGainsRggb &&
            state.lastHalNeutral == observedFrame.neutralColorPoint);
+    // Rawr 17U fork: Manual WB that fell back to the camera's AWB (no seed yet) seeds from those AWB results.
+    state.whiteBalanceMode = WhiteBalanceControlMode::ManualTempTint;
+    state.hasManualWhiteBalanceTransformSeed = false;
+    observedFrame.awbMode = 1;
+    observedFrame.colorCorrectionTransform.valid = true;
+    observedFrame.colorCorrectionTransform.rowMajor.fill(1.5f);
+    observedFrame.awbState = 1;  // SEARCHING: a fresh session's start transform is not a seed
+    results.observe(state, observedFrame, {}, nullptr, 0, false);
+    assert(!state.hasManualWhiteBalanceTransformSeed);
+    observedFrame.awbState = 2;  // CONVERGED
+    state.hasManualWhiteBalanceEntryGains = false;
+    results.observe(state, observedFrame, {}, nullptr, 0, false);
+    assert(state.hasManualWhiteBalanceTransformSeed && state.manualWhiteBalanceTransformSeed[0] == 1.5f);
+    // ...and the same settled result is the entry baseline a restored Manual WB had none of.
+    assert(state.hasManualWhiteBalanceEntryGains &&
+           state.manualWhiteBalanceEntryGains == observedFrame.colorCorrectionGainsRggb);
 }
 
 void sensitivityCoordinate() {

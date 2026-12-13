@@ -14,7 +14,7 @@ enum class CaptureElement(val id: String, val label: String, val photo: Boolean 
     WhiteBalance("white_balance", "White balance"),
     Focus("focus", "Focus"),
     Multiframe("multiframe", "Multiframe", video = false),
-    FilmSim("film_sim", "Film simulation", video = false),
+    FilmSim("film_sim", "Film simulation"),
     VideoResolution("video_resolution", "Video resolution", photo = false),
     VideoFps("video_fps", "Frame rate", photo = false),
     AeMode("ae_mode", "Auto exposure"),

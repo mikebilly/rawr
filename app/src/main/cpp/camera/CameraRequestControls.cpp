@@ -17,6 +17,7 @@
 #include "geometry/StabilizerTuning.h"
 #include "camera/ViewfinderExposure.h"
 #include "camera/WhiteBalanceMath.h"
+#include "color/WbDisplayEstimate.h"
 
 namespace rawrcam::camera {
 namespace {
@@ -257,6 +258,15 @@ CameraControlApplyResult applyCameraControlState(CameraRequest* request, const C
                          clampGain(entryG * fwdNew[1] / fwdEntry[1]),
                          clampGain(entryB * fwdNew[3] / fwdEntry[3])};
             }
+        }
+        // Rawr 17U fork: through the device calibration when it has one, the temperature and tint give the same
+        // white on every lens and in every session (the inverse of the readout's estimate, so entering Manual from
+        // AWB keeps the picture). The relative gains above hang on the baseline the session's AWB saw: a MEM
+        // restored on the tele, or the app reopened, came out green or just different (Dec 12).
+        if (const auto neutral = color::cameraNeutralForWbTempTint(state.requestedWhiteBalanceTemperatureK,
+                                                                  state.requestedWhiteBalanceTint,
+                                                                  state.capabilities.wbDisplayCalibration)) {
+            gains = {clampGain(1.0f / (*neutral)[0]), 1.0f, 1.0f, clampGain(1.0f / (*neutral)[2])};
         }
         (void)request->setFloat(ACAMERA_COLOR_CORRECTION_GAINS, 4, gains.data());
         // COLOR_CORRECTION_TRANSFORM is rational[9]; carry the HAL seed at

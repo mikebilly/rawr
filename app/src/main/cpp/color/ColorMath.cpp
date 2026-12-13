@@ -148,6 +148,15 @@ float deltaUvFromPlanckian(const Xy& xy, float cctKelvin) {
     return static_cast<float>(uv[1] - uvPlanck[1]);
 }
 
+Xy xyFromCctDuv(float cctKelvin, float duv) {
+    if (!(cctKelvin > 0.0f) || !std::isfinite(cctKelvin) || !std::isfinite(duv)) return Xy{0.0f, 0.0f, false};
+    const auto uv = xyToUv1960(planckianXy(cctKelvin));
+    const double u = uv[0], v = uv[1] + duv;
+    const double d = 2.0 * u - 8.0 * v + 4.0;
+    if (!std::isfinite(u) || !std::isfinite(v) || std::abs(d) < 1.0e-12) return Xy{0.0f, 0.0f, false};
+    return Xy{static_cast<float>(3.0 * u / d), static_cast<float>(2.0 * v / d), true};
+}
+
 std::optional<float> referenceIlluminantCctKelvin(int32_t illuminant) {
     switch (illuminant) {
         case 17:

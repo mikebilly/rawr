@@ -36,6 +36,7 @@ import androidx.compose.ui.semantics.toggleableState
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.state.ToggleableState
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.rawr.camera.architecture.CancelSelfTimer
@@ -239,6 +240,21 @@ internal fun CaptureTopBar(
                     }
                 }
             }
+            // Rawr 17U fork: FILM in Video too (a recording runs the film, VideoFilmScale.h). In the Fn row until
+            // moved up with EDIT; Paulo, Dec 13: Video had no way to turn it on, only Photo's key.
+            if (dockSplit) cell("film") {
+                // On, but this video leaves it out: the reason in its place, unlit (LOG / HDR, more than 30 fps, a lens
+                // DCP profile - VideoRecorder's filmWanted).
+                val filmOut = if (state.videoLogEnabled) "LOG" else if (state.videoFps > 30) "30+"
+                    else if (DockDcp.current?.selectedFile != null) "DCP" else null
+                DockToggleCell("FILM", if (!state.filmSimEnabled) "OFF" else filmOut ?: "ON",
+                    state.filmSimEnabled && filmOut == null, o,
+                    onLongClick = {
+                        dockContext.startActivity(com.rawr.camera.settings.SettingsActivity.openIntent(
+                            dockContext, com.rawr.camera.settings.model.SettingsSection.FilmSim))
+                    }
+                ) { if (!videoLocked) dispatch(com.rawr.camera.architecture.ToggleFilmSim) }
+            }
         } else {
             cell("file") {
                 // A DNG-only (200 MP) lens pins the button to DNG; the saved choice returns on other lenses.
@@ -261,7 +277,7 @@ internal fun CaptureTopBar(
                         "FILE",
                         when (format) {
                             com.rawr.camera.model.CaptureOutputFormat.Dng -> "DNG"
-                            com.rawr.camera.model.CaptureOutputFormat.DngAndJpeg -> "DNG+J"
+                            com.rawr.camera.model.CaptureOutputFormat.DngAndJpeg -> "DNG+JPG"
                             com.rawr.camera.model.CaptureOutputFormat.Jpeg -> "JPEG"
                         },
                         false, !dngOnly, o
@@ -1037,9 +1053,17 @@ private fun DockFace(
             maxLines = 1,
             softWrap = false
         )
+        // Rawr 17U fork: a value made of two names joined by "+" (FILE's DNG+JPG) keeps the names at the
+        // neighbours' size, with a smaller, dimmer "+" between them, so both read in full (DNG+J was cut short).
+        val joined = !turned && value.count { it == '+' } == 1 && value.length > 5
         Text(
             // Turned (landscape) the text runs along the cell's height: two words go on two lines, long ones get smaller.
-            if (turned) tr(value).replace(' ', '\n') else tr(value),
+            if (joined) androidx.compose.ui.text.buildAnnotatedString {
+                val (left, right) = value.split('+')
+                append(left)
+                withStyle(androidx.compose.ui.text.SpanStyle(fontSize = 7.sp, color = DockLayout.Label)) { append("+") }
+                append(right)
+            } else androidx.compose.ui.text.AnnotatedString(if (turned) tr(value).replace(' ', '\n') else tr(value)),
             color = when {
                 !enabled -> androidx.compose.ui.graphics.Color(0xFF5A5C61)
                 active -> DockLayout.AccentText
@@ -1047,6 +1071,7 @@ private fun DockFace(
             },
             fontFamily = CaptureMono,
             fontSize = if (turned) (if (value.split(' ').maxOf { it.length } > 5) 8.5.sp else 10.5.sp)
+                else if (joined) 9.5.sp
                 else if (value.length > 8) 9.sp else if (value.length > 5) 10.sp else 11.5.sp,
             lineHeight = if (turned) 11.sp else 14.sp,
             fontWeight = FontWeight.SemiBold,

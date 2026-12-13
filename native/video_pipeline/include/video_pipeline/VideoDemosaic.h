@@ -82,6 +82,15 @@ class VideoDemosaic final {
         if (live_) return !base_.reduceCfa && !base_.resample;
         return !reduceCfa_ && !resample_;
     }
+    // Rawr 17U fork: the record area is a quad crop reduced exactly 2x by the resample (1080p from the 4K crop):
+    // what the fast path's 2x variant takes (it averages each 2x2 of demosaiced pixels itself).
+    bool fastHalfGeometry() const noexcept {
+        if (!quad_) return false;
+        // A recording that follows the zoom qualifies when its base area is that 2x crop (used while at 1x); its
+        // base rect is the 2x Bayer reduction's (reduceCfa), which the live recording demosaics 1:1 and resamples.
+        if (live_) return base_.width == 2u * outputWidth_ && base_.height == 2u * outputHeight_;
+        return (reduceCfa_ || resample_) && sourceWidth_ == 2u * outputWidth_ && sourceHeight_ == 2u * outputHeight_;
+    }
     // A recording that follows the zoom, at this frame's 1x: the window is the base area itself.
     bool liveAtBase() const noexcept {
         return live_ && cropX_ == base_.x && cropY_ == base_.y && sourceWidth_ == base_.width &&

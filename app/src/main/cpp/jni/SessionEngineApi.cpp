@@ -26,8 +26,8 @@ bool setSurface(EngineHandle h, JNIEnv* env, jobject surface, int rotation) noex
     return h && engine(h)->setSurface(env, surface, rotation);
 }
 bool setVideoSurface(EngineHandle h, JNIEnv* env, jobject surface, uint32_t width, uint32_t height,
-                     uint32_t bitDepth) noexcept {
-    return h && engine(h)->setVideoSurface(env, surface, width, height, bitDepth);
+                     uint32_t bitDepth, uint32_t fps) noexcept {
+    return h && engine(h)->setVideoSurface(env, surface, width, height, bitDepth, fps);
 }
 void requestVideoPrewarm(EngineHandle h, uint32_t width, uint32_t height, uint32_t bitDepth) noexcept {
     if (h) engine(h)->requestVideoPrewarm(width, height, bitDepth);

@@ -1,0 +1,11 @@
+{
+  "action": "android.media.action.STILL_IMAGE_CAMERA",
+  "iconId": "@2131233198",
+  "isOverlay": false,
+  "isSystemDefault": false,
+  "nameId": "@2132019648",
+  "packageName": "com.android.camera",
+  "tag": "CAMERA_CAPTURE",
+  "targetClass": "com.rawr.camera.CameraIntentActivity",
+  "targetPackage": "x17u.rawr.camera"
+}

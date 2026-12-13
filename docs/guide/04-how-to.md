@@ -38,6 +38,36 @@ Short recipes for common situations. Each one uses only what parts 2 and 3 descr
 2. Pick one, or the camera's own colour (DEFAULT). The key shows the profile in use; a long press opens the lens
    settings.
 
+## Open Rawr from the lock screen's camera shortcut (HyperOS)
+HyperOS's double press on the power button always opens Xiaomi's camera, but the camera shortcut on the lock screen
+can open Rawr. It is set once from a Windows computer with adb (Google's
+[platform-tools](https://developer.android.com/tools/releases/platform-tools), unzipped anywhere):
+1. On the phone, in **Settings > Additional settings > Developer options**, turn on **USB debugging** and
+   **USB debugging (Security settings)** (Xiaomi may ask for the Mi account and a SIM card). Connect the phone and
+   allow the computer when the phone asks.
+2. On the computer, open a Command Prompt and download the script and its two files into one folder:
+   ```
+   mkdir %USERPROFILE%\Downloads\rawr-hyperos
+   cd /d %USERPROFILE%\Downloads\rawr-hyperos
+   curl -LO https://raw.githubusercontent.com/utalpt/rawr/xiaomi-17u/tools/hyperos/lock-screen-camera.bat
+   curl -LO https://raw.githubusercontent.com/utalpt/rawr/xiaomi-17u/tools/hyperos/lock-screen-camera-release.json
+   curl -LO https://raw.githubusercontent.com/utalpt/rawr/xiaomi-17u/tools/hyperos/lock-screen-camera-debug.json
+   ```
+3. Tell the script where adb is (change the path to where you unzipped platform-tools) and run it with `release`
+   (or `debug` for the test build):
+   ```
+   set ADB=%USERPROFILE%\Downloads\platform-tools\adb.exe
+   lock-screen-camera.bat release
+   ```
+   It saves the current shortcut to `lock-screen-camera-backup.txt` first, then shows the new one: its
+   `targetPackage` should be `x17u.rawr.camera` (`x17u.rawr.camera.debug` for the test build).
+4. Turn **USB debugging (Security settings)** off again: the shortcut stays.
+5. On the lock screen, drag the camera icon: the phone asks to unlock, then Rawr opens in Photo. The icon is still
+   Xiaomi's camera icon.
+
+To put Xiaomi's camera back, run `lock-screen-camera.bat stock` from the same folder. Editing the lock screen
+shortcuts in HyperOS's own menu, or a system update, may also put it back.
+
 ## Save settings you use often
 1. Show **MEM** (**Fn > EDIT**, the **+** on MEM, DONE).
 2. Set the exposure, white balance, focus, look and file type, then long press a MEM place to save them.

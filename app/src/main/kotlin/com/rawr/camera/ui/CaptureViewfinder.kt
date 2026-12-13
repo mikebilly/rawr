@@ -574,6 +574,17 @@ internal fun CaptureViewfinder(
             } else if (state.capabilities.profileError.isNotEmpty()) {
                 ProfileErrorNotice(state.capabilities.profileError, state.orientation, Modifier.align(Alignment.Center))
             }
+            // Rawr 17U fork: FILM on, but this video's settings leave it out of the recording.
+            FilmNotRecordedNotice(
+                text = if (state.captureMode != com.rawr.camera.model.CaptureMode.Video || !state.filmSimEnabled) null
+                else if (state.videoLogEnabled) FilmVideoLimits.LOG_NOTICE
+                else if (state.videoFps > 30) FilmVideoLimits.FPS_NOTICE
+                else if (quick.dcps.firstOrNull { it.lensId == state.selectedLensId }?.selectedFile != null)
+                    FilmVideoLimits.DCP_NOTICE
+                else null,
+                orientation = state.orientation,
+                modifier = Modifier.align(Alignment.TopCenter).padding(top = 16.dp)
+            )
             HdrBracketedNotice(
                 active = state.hdrPlusBracketedActive,
                 orientation = state.orientation,

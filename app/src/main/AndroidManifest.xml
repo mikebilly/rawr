@@ -120,6 +120,22 @@
                 android:name="android.app.shortcuts"
                 android:resource="@xml/shortcuts" />
         </activity>
+        <!-- Rawr 17U fork: Rawr in Android's camera list (the double press on the power button opens it in Photo; the
+             video camera action in Video). It only brings the viewfinder to the front (CameraIntentActivity). -->
+        <activity
+            android:name=".CameraIntentActivity"
+            android:exported="true"
+            android:excludeFromRecents="true"
+            android:theme="@android:style/Theme.Translucent.NoTitleBar">
+            <intent-filter>
+                <action android:name="android.media.action.STILL_IMAGE_CAMERA" />
+                <category android:name="android.intent.category.DEFAULT" />
+            </intent-filter>
+            <intent-filter>
+                <action android:name="android.media.action.VIDEO_CAMERA" />
+                <category android:name="android.intent.category.DEFAULT" />
+            </intent-filter>
+        </activity>
         <!-- Rawr 17U fork: the Photography Kit grip. Attaching it offers Rawr in the system's "open with" dialog; with
              "always" the USB permission is kept, so Rawr reads the grip without asking each time. -->
         <activity

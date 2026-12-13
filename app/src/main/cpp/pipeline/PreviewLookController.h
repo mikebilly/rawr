@@ -45,6 +45,15 @@ class PreviewLookController final {
     const tonemap::TonemapParams& toneParams() const noexcept { return tonemapParams_; }
     tonemap::TonemapEngine* tone() const noexcept { return tonemap_.get(); }
     std::shared_ptr<spektrafilm_native::SpektraFilm> acquireFilm() const;
+    // Rawr 17U fork: film in video. An engine whose arena is the whole recorded frame (the viewfinder's is half the
+    // preview), built at the start of a recording with the look in use. Blocking (~1 s); throws on failure.
+    // Whether an engine built for [a] also serves [b] (the same film, paper and other baked choices).
+    static bool filmBakeMatches(const spektrafilm_native::FilmLook& a,
+                                const spektrafilm_native::FilmLook& b) noexcept {
+        return sameBakedFilm(a, b);
+    }
+    std::shared_ptr<spektrafilm_native::SpektraFilm> createVideoFilm(const spektrafilm_native::FilmLook& look,
+                                                                     uint32_t width, uint32_t height) const;
     // Rawr 17U fork: split compare while a film-sheet card is held. setFilmCompare(look) prepares (or takes from
     // the engine cache) an engine for the held look; null ends the compare and keeps the engine in the cache.
     // mode: 0 = the held look on the second half of the viewfinder; 1 = over the whole viewfinder (halation);
@@ -82,7 +91,8 @@ class PreviewLookController final {
     void stashFilm(PreparedFilm prepared);
     std::optional<PreparedFilm> takeCachedFilm(const spektrafilm_native::FilmLook& look);
     void clearFilmCache();
-    PreparedFilm prepareFilm(const spektrafilm_native::FilmLook& look, uint32_t width, uint32_t height) const;
+    PreparedFilm prepareFilm(const spektrafilm_native::FilmLook& look, uint32_t width, uint32_t height,
+                             bool fullFrameArena = false) const;
     bool preparedFilmFits(const PreparedFilm& prepared) const noexcept;
     void installPreparedFilm(PreparedFilm prepared);
     bool applyFilmSimState(bool enabled, const spektrafilm_native::FilmLook& bakedLook, bool isLookUpdate = false);

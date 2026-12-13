@@ -1,5 +1,6 @@
 package com.rawr.camera.ui
 
+import com.rawr.camera.model.forVideoSheet
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
@@ -156,7 +157,8 @@ private fun CompactStripStack(
             .padding(6.dp) else Modifier
         if (filmOwner) {
             FilmStrip(
-                quick = filmQuick,
+                quick = if (state.captureMode == com.rawr.camera.model.CaptureMode.Video) filmQuick.forVideoSheet()
+                    else filmQuick,
                 onSelectPreset = { onFilmEvent(CaptureFilmEvent.SelectPreset(it)) },
                 onScrubParam = { key, value -> onFilmEvent(CaptureFilmEvent.ScrubNumeric(
                     com.rawr.camera.settings.model.FilmSimNumericParameter.valueOf(key), value)) },

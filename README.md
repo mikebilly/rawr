@@ -6,7 +6,7 @@
 
 > **Rawr 17U - unofficial modified version of Rawr.**
 > Based on Rawr 0.5.2 by adityawarmanfw (GPL-3.0-only, see `NOTICE` and `LICENSE`), synced with its main
-> branch up to #194 (its capture elements UI, #188 and #193, is the Original layout):
+> branch up to #204 (its capture elements UI, #188 and #193, is the Original layout):
 > [github.com/adityawarmanfw/rawr](https://github.com/adityawarmanfw/rawr)
 >
 > Modified by Paulo Gonçalves ([@utalpt](https://github.com/utalpt)), November 2026. Not affiliated with
@@ -55,7 +55,7 @@
 
 Everything the fork adds, kept here also once Ed has taken it into Rawr: those items say *(Already in
 Rawr: Ed's #N)*, with the pull request it came in. Entry by entry, with how each was checked:
-[CHANGELOG.md](CHANGELOG.md). Synced with Ed's main up to #194 (10 Dec 2026; his capture elements UI, #188 and #193, is the Original layout). Where each feature lives in the code,
+[CHANGELOG.md](CHANGELOG.md). Synced with Ed's main up to #204 (11 Dec 2026; his capture elements UI, #188 and #193, is the Original layout). Where each feature lives in the code,
 its commits and whether it is generic or 17U-only: [Porting notes](#porting-notes-for-ed-and-other-forks).
 
 **Photo: 50 and 200 MP**
@@ -65,7 +65,8 @@ its commits and whether it is generic or 17U-only: [Porting notes](#porting-note
   17 Ultra and 15 Ultra built-in profiles.)*
 - **200 MP tele** at 3.2x and 4.3x: `200>50` merges up to 6 frames into a 50 MP DNG (2x2 binning of the
   quad-Bayer blocks), `200>25` the same at 25 MP, and `200 SF` writes one full 200 MP DNG (about 200 MB).
-  *(Already in Rawr: Ed's #143.)*
+  *(Already in Rawr: Ed's #143.)* Tele 200>50 and Tele 200>25 are now out of the lens bar by default (Settings >
+  Photo > Capture > Comparison Lenses (test)): Tele 50MP Q gives less false colour with the same detail.
 - **Zero-copy 200 MP bursts:** the GPU reduces each 200 MP frame straight from the camera buffer, with no
   CPU unpack; the 6 frames are in after about 1.5 s (2.7-4.7 s before). *(Already in Rawr: Ed's #144.)*
 - **The 200 MP JPEG developed straight from the 4x4 blocks** (no stair-stepped edges from binning the
@@ -96,9 +97,12 @@ its commits and whether it is generic or 17U-only: [Porting notes](#porting-note
   Rawr: Ed's #150.)*
 - **1x 50>25:** the main camera's 50 MP photo resampled to 25 MP (5792x4344) before it is stored and merged,
   like the tele's 200>25: faster merges and half-size DNGs (photo output **Half (25 MP)** in the lens editor).
-- **1x 50MP Q and Tele 50MP Q** (experimental): the main camera's and the tele's 50 MP quad RAW (sensor modes 11
-  and 2) remosaiced by Rawr (Ed's Detail+ with his per-position correction, #191, #164, #166) instead of the camera,
-  next to 1x 50MP and Tele 50MP, to compare; in Auto WB the photo takes the viewfinder's white balance.
+  Out of the lens bar by default since 1x 50>25 Q (Settings > Photo > Capture > Comparison Lenses (test)).
+- **1x 50MP Q, Tele 50MP Q, 1x 50>25 Q and Tele 50>25 Q** (experimental): the main camera's and the tele's 50 MP
+  quad RAW (sensor modes 11 and 2) remosaiced by Rawr (Ed's Detail+ with his per-position correction, #191, #164,
+  #166) instead of the camera; the 50>25 Q lenses then resample to 25 MP, like 1x 50>25. In Auto WB the photo takes
+  the viewfinder's white balance. The camera keeps 8 full-size frames for them, so "Hold still" is about 1.1 s with
+  17 frames.
 - **LOFIC on the main camera** (needs Anton Tretiakov's X17U LOFIC RAW root module; from his specification, demo
   app and feedback; tested on xiaomi.eu builds 309 and 312 only - on other builds, HyperOS 4 among them, it may not
   work): a **1x LOFIC** lens (Settings > Photo > Capture > LOFIC Lens, off by default) whose photo merges
@@ -125,6 +129,8 @@ its commits and whether it is generic or 17U-only: [Porting notes](#porting-note
   about 25 s past a 30 s photo), and the notification reads "Taking photos" while the exposure runs.
 - **Full-size photos keep the manual white balance** of the viewfinder (the full-size still ran the camera's own
   auto WB). From apos-fandango's Rawr X14U (5d963407).
+- **Manual WB through the sensor's calibration:** a temperature and tint give the same white on every lens, after a
+  MEM and after reopening the app (they were worked out from the camera's auto white balance of the moment).
 - **NIGHT mode** (in testing; the planner, stop and Astro from apos-fandango's Rawr X14U): a third tab, PHOTO / VIDEO /
   NIGHT, for tripod shots. PLAN (AUTO / LOW LIGHT / ASTRO) and TIME (AUTO, 30 s to 6 min) in a row of chips at the
   foot of the picture, with the shot it will take and STEADY or TRIPOD from the gyro. The press plans from the
@@ -219,6 +225,12 @@ its commits and whether it is generic or 17U-only: [Porting notes](#porting-note
 - **ALL PARAMS** (the last tab of the film sheet): every film parameter in three rows in the sheet's space -
   sections, subsections, and the values five across. A section whose switch is off shows OFF and its values are
   dimmed (they stay editable); the idea comes from apos-fandango's Rawr X14U fork.
+- **Film in video** *(in testing)*: Spektrafilm on every frame of SDR recordings up to 30 fps, in 4K and 1080p -
+  the engine at about 960x540 inside the one-pass fast path, the film brought back to the video's size with each
+  pixel's own detail; grain (new on every frame), DIR couplers and the camera diffusion (mist, glow) in a realtime
+  form; halation, the scanner and the print diffusion photo only. On the 17U, 30 fps 10-bit with grain, DIR and
+  Black Pro-Mist: 4K for 5 minutes with no dropped frames at 3.4-3.8 W. A FILM key and the film sheet in Video;
+  with LOG / HDR, above 30 fps or a lens DCP the key shows why the film is left out.
 - **A photo's look as a preset:** every JPEG now carries the processing recipe a DNG already carries (Ed's), and
   "+ FROM PHOTO" in the PRESETS tab (or Import look file in Settings) turns a JPEG or DNG taken with Rawr into a
   preset named after the shot's time and film, never saving the same look twice; JPEGs exported from the
@@ -257,7 +269,8 @@ its commits and whether it is generic or 17U-only: [Porting notes](#porting-note
   after updating, and its DCP shortcut is now a **DCP** key in the top bar (a tap lists the profiles, a long press
   opens Settings > Lens). Original is Ed's capture elements UI as he ships it (his #188, #193 and #194, not a fork
   addition), with the fork's gyro stabilisation and Do Not Disturb while recording behind it; NIGHT and the flash
-  are not there.
+  are not there. In Settings > Display & Control, the options only the fork's screens use are greyed out while
+  Original is on.
 - **Settings:** a row with a switch that also opens a page has a divider between its name and the switch, and
   Multiframe and Film Simulation say what is inside (iG0Lka_ru's request (Telegram)); a double tap on a slider or on
   its value puts the default back.
@@ -376,9 +389,17 @@ its commits and whether it is generic or 17U-only: [Porting notes](#porting-note
 - **Recording aspect ratios (cinema formats):** 1.43:1 IMAX 70mm, 1.66:1 European, 1.85:1 Flat, 1.90:1 DCI /
   IMAX digital, 2:1 Univisium, 2.20:1 Todd-AO 70mm, 2.39:1 Scope, 2.76:1 Ultra Panavision 70 and XPan
   65:24. *(Already in Rawr: Ed's #201.)*
+- **1080p in one GPU pass:** the 2x reduced recording from the 4K crop through the same fast path as 4K
+  (it took five passes), so it has the gyro stabilisation and Level horizon too.
+- **Auto exposure while recording** in the fast path: Rawr AE measures a small image of every frame (the exposure
+  stayed where a 4K recording began).
 - **Gyro stabilisation** (Standard, Strong) and **Level horizon**, built on apos-fandango's gyro integrator
-  from the Rawr X14U fork. The lens OIS is turned off only while the gyro stabilisation is applied; STAB on the
-  recording line shows which one is steadying the picture (GYRO, OIS or OFF).
+  from the Rawr X14U fork, in 4K and 1080p (with the film on, the frame moves but does not turn). The lens OIS
+  is turned off only while the gyro stabilisation is applied; STAB on the recording line shows which one is
+  steadying the picture (GYRO, OIS or OFF).
+- **Recording figures as bars** (GPU, CPU, power, heat, the clip's size, free storage), none shown twice; held
+  sideways, every figure in one column in the margin away from the shutter, nothing over the picture; in Open
+  Gate, in the panel in place of the PHOTO / VIDEO strip.
 - **Clean recording view** (controls fade out, a swipe shows them) and **Do not disturb while recording**;
   the scopes refresh about 10 times a second while recording, to leave the GPU to the video.
 - **Diagnostics bundle with the recordings' journals:** the last five, a sample a second (dropped frames and why,
@@ -482,6 +503,8 @@ Credits are in the commits and in the code comments.
 | Linear DNG export (Renderer) | `convert/DngConverter.cpp` (writeLinearDng), `jni/RendererJni.cpp` (linearDng), `renderer/RendererExportCoordinator.kt` (exportLinearDng) | caa82332 | Generic |
 | Clean recording view, DND while recording | `ClassicCaptureLayout.kt` (and the recording rate of the scopes) | 36752802 | Generic |
 | Top sheet | `ui/ViewfinderQuickRail.kt`, `CaptureViewfinder.kt` | 1f66f6e1 | Generic |
+| Film in video | `video/VideoFilmScale`, film variants in `VideoFastPath` and `shaders/video_fast_yuv.comp`, `VideoRecorder::runFilmEngine`, realtime diffusion in `native/spektrafilm` (`SpektraDiffusion.comp`) | 36a35cb6 | Generic shaders; tuned on the 17U |
+| 1080p fast pass, scene meter in the fast pass | `VideoFastPath` (2x and meter variants), `VideoDemosaic::fastHalfGeometry` | 36a35cb6 | Generic |
 | Film sheet, hold to compare, ALL PARAMS | `ui/FilmStockSheet.kt`, `ui/FilmStrip.kt`, `CaptureFilmEvent.kt` | 06d22725, 6eceae7e, afc69cc5 | Generic |
 | Look from a photo (recipe in JPEGs) | `settings/preferences/PhotoRecipe.kt`, `settings/ui/LookFiles.kt`, `JpegExif.cpp` | cdaba1c7 | Generic |
 | LOOK button and look sheet | `ui/LookSheet.kt`, `TonemapStrip.kt`, `CaptureControls.kt` | 98d0ecf7 | Generic |

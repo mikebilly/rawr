@@ -2306,5 +2306,14 @@
  "Photo aspect ratio": "Fotoğraf en-boy oranı",
  "Video aspect ratio": "Video en-boy oranı",
  "Full frame": "Tam kare",
- "Digital and IMAX": "Dijital ve IMAX"
+ "Digital and IMAX": "Dijital ve IMAX",
+ "Comparison Lenses (test)": "Karşılaştırma lensleri (test)",
+ "1x 50>25, Tele 200>50 and 200>25": "1x 50>25, Tele 200>50 ve 200>25",
+ "Not in Original (Ed's screen).": "Original'de yok (Ed'in ekranı).",
+  "Not in video: halation is too heavy to run on every frame. Photos keep it.": "Videoda yok: halasyon her karede çalıştırmak için çok ağır. Fotoğraflarda korunur.",
+  "Not in video: the scanner is too heavy to run on every frame. Photos keep it.": "Videoda yok: tarayıcı her karede çalıştırmak için çok ağır. Fotoğraflarda korunur.",
+  "Not in video: print diffusion is too heavy to run on every frame. Photos keep it.": "Videoda yok: baskı difüzyonu her karede çalıştırmak için çok ağır. Fotoğraflarda korunur.",
+  "FILM is not recorded with LOG or HDR on. This video keeps the LOG / HDR picture.": "LOG veya HDR açıkken FILM kaydedilmez. Bu video LOG / HDR görüntüsünü korur.",
+  "FILM is not recorded above 30 fps. This video keeps the picture without the film.": "30 fps üzerinde FILM kaydedilmez. Bu video film olmadan görüntüyü korur.",
+  "FILM is not recorded with a lens DCP profile. This video keeps the DCP colour.": "Lens DCP profiliyle FILM kaydedilmez. Bu video DCP rengini korur."
 }

@@ -257,6 +257,9 @@ struct CameraControlState {
     // ratios on top (see manualWhiteBalanceEntryGains).
     std::array<float, 9> manualWhiteBalanceTransformSeed{1, 0, 0, 0, 1, 0, 0, 0, 1};
     bool hasManualWhiteBalanceTransformSeed = false;
+    // Rawr 17U fork: results seen while Manual WB falls back to the camera's AWB for want of a seed
+    // (observeWhiteBalanceResult seeds from them only once the AWB has settled).
+    uint32_t manualWbFallbackFrames = 0;
     // Manual-gains entry baseline for relative white-point shifts. Captured
     // once on AUTO/preset->MANUAL from the live HAL AWB gains (raw RGGB),
     // with manualWhiteBalanceEntryTempK/Tint holding the neutral temp/tint
