@@ -37,6 +37,33 @@ class GalleryMediaStore(private val context: Context) {
         return Uri.withAppendedPath(collection, newest.first.toString())
     }
 
+    /**
+     * Rawr 17U fork: the newest Rawr capture of either kind - a photo or a video (HEVC / APV / DV files; a RAW
+     * recording is a folder of frames and is not looked for). The gallery button in VIDEO shows what was just shot.
+     */
+    fun findLatestRawrMedia(): Uri? {
+        val image = findLatestRawrImage()
+        val video = runCatching { latestRawrVideo() }.getOrNull() ?: return image
+        if (image == null) return video.first
+        val imageAdded = runCatching {
+            context.contentResolver.query(image, arrayOf(MediaStore.MediaColumns.DATE_ADDED), null, null, null)?.use {
+                if (it.moveToFirst()) it.getLong(0) else 0L
+            }
+        }.getOrNull() ?: 0L
+        return if (video.second > imageAdded) video.first else image
+    }
+
+    private fun latestRawrVideo(): Pair<Uri, Long>? {
+        val collection = MediaStore.Video.Media.EXTERNAL_CONTENT_URI
+        return context.contentResolver.query(
+            collection,
+            arrayOf(MediaStore.Video.Media._ID, MediaStore.Video.Media.DATE_ADDED),
+            "${MediaStore.Video.Media.DISPLAY_NAME} LIKE ? AND ${MediaStore.Video.Media.IS_PENDING} = 0",
+            arrayOf("RAWR_%"),
+            "${MediaStore.Video.Media.DATE_ADDED} DESC, ${MediaStore.Video.Media._ID} DESC"
+        )?.use { if (it.moveToFirst()) Uri.withAppendedPath(collection, it.getLong(0).toString()) to it.getLong(1) else null }
+    }
+
     private fun rememberedJpeg(): Uri? =
         prefs.getString("latest_jpeg_uri", null)?.let(Uri::parse)?.takeIf { remembered ->
             runCatching { context.contentResolver.openFileDescriptor(remembered, "r")?.use { true } ?: false }.getOrDefault(false)

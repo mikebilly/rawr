@@ -31,6 +31,7 @@ internal object NativeFocusPresentation {
     ): FocusUiState {
         val telemetry = current.copy(
             appliedFocusDiopters = snapshot.appliedFocusDistance,
+            afFocused = snapshot.afState == 2 || snapshot.afState == 4,
             backendNativeReadout = if (distanceReadoutTrustworthy)
                 snapshot.appliedFocusDistance?.let(ExposureFormat::formatFocusDistance) else null
         )
@@ -43,7 +44,9 @@ internal object NativeFocusPresentation {
                 2 -> FocusMode.Mf
                 else -> FocusMode.Af
             },
-            status = if (!snapshot.tapAfActive && snapshot.focusMode == 0) TargetStatus.Hidden else when (snapshot.afState) {
+            // A kept tap stays on screen (AF still follows it; tapping the box releases it), always as settled:
+            // continuous AF's passive scans would otherwise flash it red and restart its gesture.
+            status = if (!snapshot.tapAfActive && !snapshot.tapKept && snapshot.focusMode == 0) TargetStatus.Hidden else if (!snapshot.tapAfActive && snapshot.tapKept) TargetStatus.Settled else when (snapshot.afState) {
                 1, 3 -> TargetStatus.Settling
                 2, 4 -> TargetStatus.Settled
                 5, 6 -> TargetStatus.Failed

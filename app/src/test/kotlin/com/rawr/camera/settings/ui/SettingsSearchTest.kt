@@ -23,4 +23,18 @@ class SettingsSearchTest {
         assertTrue(searchSettings("denoise strength").any { it.section == SettingsSection.Denoise && !it.isPage })
         assertTrue(searchSettings("   ").isEmpty())
     }
+
+    @Test fun aLanguagesOwnWordsFindTheSetting() {
+        val german = mapOf("Denoise" to "Rauschminderung", "Strength" to "Stärke")
+        // Like the app, a path joined with " › " translates piece by piece.
+        val translate = { text: String -> text.split(" › ").joinToString(" › ") { german[it] ?: it } }
+        // The translated page and its option are found, and English still works.
+        val byGerman = searchSettings("rausch", translate = translate)
+        assertTrue(byGerman.any { it.isPage && it.section == SettingsSection.Denoise })
+        assertEquals(SettingsSection.Denoise, byGerman.first().section)
+        assertTrue(searchSettings("rauschminderung stärke", translate = translate).any { !it.isPage && it.section == SettingsSection.Denoise })
+        assertTrue(searchSettings("denoise", translate = translate).any { it.isPage && it.section == SettingsSection.Denoise })
+        // Without a translation the German word finds nothing.
+        assertTrue(searchSettings("rausch").isEmpty())
+    }
 }

@@ -190,9 +190,14 @@ rawr_test(film_scratch_estimate_test
 rawr_test(public_description_test
   "${RAWR_ROOT}/tests/native/public_description_test.cpp"
   "${RAWR_ROOT}/app/src/main/cpp/tonemap/ColorRenderProfile.cpp")
+rawr_test(cpu_align_policy_test
+  "${RAWR_ROOT}/tests/native/cpu_align_policy_test.cpp"
+  "${RAWR_ROOT}/app/src/main/cpp/capture/multiframe/CpuAlignPolicy.cpp")
 rawr_test(multiframe_exif_test
   "${RAWR_ROOT}/tests/native/multiframe_exif_test.cpp"
   "${RAWR_ROOT}/app/src/main/cpp/capture/multiframe/MultiframeDescription.cpp")
+rawr_test(full_size_base_frame_test
+  "${RAWR_ROOT}/tests/native/full_size_base_frame_test.cpp")
 rawr_test(frame_limits_test
   "${RAWR_ROOT}/tests/native/frame_limits_test.cpp")
 rawr_test(native_ownership_test
@@ -283,6 +288,8 @@ rawr_test(full_res_recipe_test
   "${APP}/geometry/LensDistortion.cpp")
 rawr_test(gles_bridge_policy_test
   "${RAWR_ROOT}/tests/native/gles_bridge_policy_test.cpp")
+rawr_test(raw16_cpu_compat_policy_test
+  "${RAWR_ROOT}/tests/native/raw16_cpu_compat_policy_test.cpp")
 rawr_test(sensor_mode_fps_policy_test
   "${RAWR_ROOT}/tests/native/sensor_mode_fps_policy_test.cpp")
 rawr_test(edge_crop_test
@@ -292,6 +299,8 @@ rawr_test(crop_window_fractions_test
   "${RAWR_ROOT}/tests/native/crop_window_fractions_test.cpp")
 rawr_test(video_crop_mirror_test
   "${RAWR_ROOT}/tests/native/video_crop_mirror_test.cpp")
+rawr_test(aspect_crop_test
+  "${RAWR_ROOT}/tests/native/aspect_crop_test.cpp")
 rawr_test(video_acquire_policy_test
   "${RAWR_ROOT}/tests/native/video_acquire_policy_test.cpp")
 rawr_test(camera_workarounds_test
@@ -360,6 +369,24 @@ rawr_test(dcp_render_test native/dcp_render_test.cpp
 target_include_directories(dcp_render_test PRIVATE "${RAWR_ROOT}/native/vk_common/testing")
 target_link_libraries(dcp_render_test PRIVATE Vulkan::Vulkan)
 
+# Shading-aware noise model of the wavelet denoise (multiframe chroma settings) on a host Vulkan device.
+set(RAW_DENOISE_BUILD_TESTS OFF CACHE BOOL "" FORCE)
+add_subdirectory("${RAWR_ROOT}/native/raw_denoise" "${CMAKE_CURRENT_BINARY_DIR}/raw_denoise")
+foreach(stage precondition atrous threshold backtransform)
+  embed_spirv(denoise_img_${stage} "${RAWR_ROOT}/native/raw_denoise/shaders/denoise_img_${stage}.comp"
+    denoise_img_${stage}_spv OUTPUT_DIR "${CMAKE_CURRENT_BINARY_DIR}/generated" HEADERS_VAR DENOISE_SPV_HEADERS)
+endforeach()
+rawr_test(raw_denoise_shading_vulkan_test native/raw_denoise_shading_vulkan_test.cpp ${DENOISE_SPV_HEADERS})
+target_include_directories(raw_denoise_shading_vulkan_test PRIVATE "${RAWR_ROOT}/native/vk_common/testing"
+  "${CMAKE_CURRENT_BINARY_DIR}/generated")
+target_link_libraries(raw_denoise_shading_vulkan_test PRIVATE raw_denoise::raw_denoise Vulkan::Vulkan)
+
+# The native-RGB site chroma of the multiframe output must not tint noisy grey (few-frame shadows).
+add_subdirectory("${RAWR_ROOT}/native/multiframe/output" "${CMAKE_CURRENT_BINARY_DIR}/multiframe_output")
+rawr_test(multiframe_site_chroma_bias_vulkan_test native/multiframe_site_chroma_bias_vulkan_test.cpp)
+target_include_directories(multiframe_site_chroma_bias_vulkan_test PRIVATE "${RAWR_ROOT}/native/vk_common/testing")
+target_link_libraries(multiframe_site_chroma_bias_vulkan_test PRIVATE raw_multiframe_output Vulkan::Vulkan)
+
 rawr_test(raw_reader_drain_test
   "${RAWR_ROOT}/tests/native/raw_reader_drain_test.cpp"
   "${APP}/imaging/RawFrameIngress.cpp")
@@ -368,3 +395,7 @@ target_include_directories(raw_reader_drain_test BEFORE PRIVATE "${CMAKE_CURRENT
 # Whether a prepared HEVC encoder may be reused, kept, or dropped: pure policy, no MediaCodec.
 rawr_test(video_encoder_prewarm_policy_test
   "${RAWR_ROOT}/tests/native/video_encoder_prewarm_policy_test.cpp")
+
+# LOFIC guided merge core and multi-frame stack alignment/merging (portable C++17).
+rawr_test(lofic_merge_test
+  "${RAWR_ROOT}/tests/native/lofic_merge_test.cpp")

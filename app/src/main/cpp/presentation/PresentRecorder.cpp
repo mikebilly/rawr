@@ -7,6 +7,7 @@
 
 #include "geometry/DisplayToSensorMapper.h"
 #include "geometry/OrientationTransform.h"
+#include "geometry/Stabilizer.h"
 namespace rawrcam::presentation {
 namespace {
 struct PresentPush {
@@ -27,6 +28,9 @@ struct PresentPush {
     float lensCx, lensCy, lensFx, lensFy, lensFxOut, lensFyOut;
     std::array<float, 8> k;
     uint32_t lensMirror;
+    // Rawr 17U fork: DUAL front camera (see present.frag).
+    uint32_t dualMode;
+    float dualX0, dualX1;
 };
 }  // namespace
 void PresentRecorder::record(const RecordInfo& i) {
@@ -113,7 +117,10 @@ void PresentRecorder::record(const RecordInfo& i) {
                          0.0f,
                          0.0f,
                          {},
-                         0u};
+                         0u,
+                         i.exifOrientation == 0u && i.diagnosticMode == 0u ? i.dualMode : 0u,
+                         i.dualX0,
+                         i.dualX1};
     // Live viewfinder only (no EXIF review or diagnostic view). With the idle
     // video crop the warp runs after it, in full-frame UV, like the recorder.
     PresentPush pcWarp = pc;
@@ -129,6 +136,18 @@ void PresentRecorder::record(const RecordInfo& i) {
         pcWarp.lensFxOut = float(m.fx * m.outputScale / m.width);
         pcWarp.lensFyOut = float(m.fy * m.outputScale / m.height);
         for (size_t k = 0; k < 8; ++k) pcWarp.k[k] = float(m.k[k]);
+    } else if (const auto& stab = rawrcam::geometry::presentStabilizerWarp();
+               stab.active && i.exifOrientation == 0u && i.diagnosticMode == 0u) {
+        // Rawr 17U fork: the idle video viewfinder's stabilisation in the lens fields (present.frag stabSource).
+        pcWarp.lensWarp = 2u;
+        pcWarp.lensCx = stab.cu;
+        pcWarp.lensCy = stab.cv;
+        pcWarp.lensFx = stab.fu;
+        pcWarp.lensFy = stab.fv;
+        pcWarp.lensFxOut = stab.rows[0];
+        pcWarp.lensFyOut = stab.rows[1];
+        for (size_t k = 0; k < 7; ++k) pcWarp.k[k] = stab.rows[k + 2];
+        pcWarp.k[7] = 0.0f;
     }
     static_assert(sizeof(PresentPush) <= 128, "push constants beyond the guaranteed minimum");
     vkCmdPushConstants(i.command, i.layout, VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(pcWarp), &pcWarp);
@@ -156,7 +175,7 @@ void PresentRecorder::record(const RecordInfo& i) {
         const PresentPush sp{
             s.quarterTurns, s.sourceAspect, static_cast<float>(ex - sx) / static_cast<float>(ey - sy), 100u, 0u,
             s.cornerRadius,
-            0u, 0u, 0.0f, 0.0f, 1.0f, 1.0f, 0u, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, {}, 0u};
+            0u, 0u, 0.0f, 0.0f, 1.0f, 1.0f, 0u, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, {}, 0u, 0u, 0.0f, 1.0f};
         vkCmdPushConstants(i.command, i.layout, VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(sp), &sp);
         vkCmdDraw(i.command, 3, 1, 0, 0);
     }

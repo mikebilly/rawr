@@ -1,0 +1,28 @@
+#version 450
+// Rawr 17U fork: replaces each listed hot site (rx_hot_detect) of one RAW frame with the median of its four orthogonal
+// same-colour neighbours (distance 2), in place, before the merge reads the frame.
+layout(local_size_x = 64) in;
+layout(set = 0, binding = 0, r16ui) uniform uimage2D raw;
+layout(set = 0, binding = 1, std430) readonly buffer HotList {
+    uint count;
+    uint pad0, pad1, pad2;
+    ivec2 sites[];
+} hot;
+layout(push_constant) uniform P {
+    int w, h;
+    int maxCount;
+}
+p;
+
+void main() {
+    uint i = gl_GlobalInvocationID.x;
+    if (i >= min(hot.count, uint(p.maxCount))) return;
+    ivec2 q = hot.sites[i];
+    if (q.x < 2 || q.y < 2 || q.x >= p.w - 2 || q.y >= p.h - 2) return;
+    uint a = imageLoad(raw, q + ivec2(-2, 0)).x, b = imageLoad(raw, q + ivec2(2, 0)).x;
+    uint c = imageLoad(raw, q + ivec2(0, -2)).x, d = imageLoad(raw, q + ivec2(0, 2)).x;
+    // Median of four: the mean of the middle two.
+    uint lo1 = min(a, b), hi1 = max(a, b), lo2 = min(c, d), hi2 = max(c, d);
+    uint mid1 = max(lo1, lo2), mid2 = min(hi1, hi2);
+    imageStore(raw, q, uvec4((mid1 + mid2 + 1u) / 2u, 0u, 0u, 0u));
+}

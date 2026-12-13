@@ -33,6 +33,11 @@ struct Params {
     float contrast = 10.0f;      // used when autoContrast is false, 0..200 (RT units)
     std::uint32_t iterations = 20;  // 1..250
     bool iterationCheck = true;  // RT "auto limit iterations"
+    // Banded Richardson-Lucy (cs_rl.comp) for radii up to 0.84 (3 and 5 taps) instead of the tiled
+    // deconvolution: the same disc-kernel iteration at about 2.3x the speed, but without the iteration check
+    // and with the image edges sharpened too. Used only with radiusOffset 0 and at most 12 iterations;
+    // larger radii and other cases run the tiled path.
+    bool banded = true;
 };
 
 inline bool validParams(const Params& p) noexcept {

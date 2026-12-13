@@ -8,10 +8,12 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <condition_variable>
 #include <cstdint>
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <deque>
 #include <string>
 #include <utility>
 
@@ -45,8 +47,12 @@ class VulkanContext;
 }  // namespace rawrcam::vulkan
 namespace rawrcam::video {
 class VideoSession;
+class VideoLookahead;
 }
 
+namespace rawrcam::video {
+class ImageMotionWorker;
+}
 namespace rawrcam::pipeline {
 struct FrameSlot;
 class FrameSlotPool;
@@ -97,6 +103,10 @@ class FrameSubmitCoordinator final {
     void resetConfiguration() noexcept;
     // Destroy device-owned background still resources before VulkanContext.
     void shutdownDeviceResources() noexcept;
+    // Stopping a recording with stabiliser look-ahead: lets the frames still in the ring reach the encoder (the
+    // frames that keep arriving push them out; they are not encoded themselves). Blocks, bounded by the window
+    // plus a margin; returns at once when the recording has no look-ahead. Any thread; call before the stop.
+    void drainLookahead() noexcept;
     void clearPairing() noexcept;
 
     void setDisplayRotationDegrees(int value) noexcept { displayRotationDegrees_ = value; }
@@ -160,6 +170,9 @@ class FrameSubmitCoordinator final {
     void setDistortionCorrectionEnabled(bool enabled) noexcept {
         distortionCorrectionEnabled_.store(enabled, std::memory_order_relaxed);
     }
+    [[nodiscard]] bool distortionCorrectionEnabled() const noexcept {
+        return distortionCorrectionEnabled_.load(std::memory_order_relaxed);
+    }
     void setHighlightMethod(uint32_t method, float threshold, float compression) noexcept {
         highlightMethod_ = method;
         highlightThreshold_ = threshold;
@@ -170,6 +183,9 @@ class FrameSubmitCoordinator final {
     bool submitMetadata(const rawrcam::metadata::FrameMetadataSnapshot& metadata);
     // The generation of the newest image+metadata pair accepted since the last call, or 0. A buffer that
     // arrives without usable results never counts, so it cannot mark a session as started.
+    // A multiframe frame needed the bridge images that were skipped at configure; read once by the session, which
+    // then allocates them (RealtimePipeline::ensureMultiframeBridge) outside the frame's recording.
+    [[nodiscard]] bool takeBridgeRequest() noexcept { return bridgeRequested_.exchange(false, std::memory_order_acq_rel); }
     [[nodiscard]] uint64_t takePairedGeneration() noexcept {
         return pairedGeneration_.exchange(0, std::memory_order_acq_rel);
     }
@@ -196,6 +212,8 @@ class FrameSubmitCoordinator final {
         cpuUpload_.setPacked14(packed);
     }
     [[nodiscard]] bool packed14() const noexcept { return packed14_.load(std::memory_order_relaxed); }
+    // Rawr 17U fork: viewfinder results arrive late (CameraContextMetadata::lateViewfinderResults), see trimPairer.
+    void setLateResults(bool late) noexcept { lateResults_.store(late, std::memory_order_relaxed); }
     // True once this configuration delivered a frame through CPU upload
     // (latched fallback, forced, or a RAW10 stream). Surfaced to the UI.
     // RAW16 readers then need GPU buffer access instead of image usage. A
@@ -203,6 +221,12 @@ class FrameSubmitCoordinator final {
     [[nodiscard]] bool raw16BufferIngressRequired() const noexcept {
         return !bridgeSelected_.load(std::memory_order_relaxed) &&
                (raw16ImageImportLatched_.load(std::memory_order_relaxed) || config_.cfaBlock > 1u);
+    }
+    // This configuration's RAW16 geometry has no usable GPU ingress on this device
+    // (pipeline/Raw16CpuCompatPolicy.h): every RAW16 frame of it uploads on the CPU, while the
+    // other lenses keep the GPU path. Cleared by every configure().
+    [[nodiscard]] bool raw16CpuCompatRequired() const noexcept {
+        return raw16CpuCompatLatched_.load(std::memory_order_relaxed);
     }
     [[nodiscard]] bool cpuIngressActive() const noexcept { return cpuIngressActive_.load(std::memory_order_relaxed); }
     // Rawr 17U fork: the LOFIC lens (packed RAW14) goes through the CPU upload by design.
@@ -267,11 +291,27 @@ class FrameSubmitCoordinator final {
     std::optional<AcquiredSubmit> acquireSubmitSlot(const SubmitParams& params, pipeline::FrameSlot* slot,
                                                     uint32_t slotIndex);
     RecordedSubmit recordSubmitCommands(const SubmitParams& params, const AcquiredSubmit& acquired);
+    // Rawr 17U fork, LOFIC viewfinder (phase 2): the levels a frame is read with. A frame merged with its Short
+    // (imaging/LoficViewfinderMerge.h) has its own black and white and is lifted back by `headroom`; any other
+    // frame keeps the camera's levels (headroom 1).
+    struct LoficView {
+        std::array<float, 4> black{};
+        float white = 0.0f;
+        float headroom = 1.0f;
+    };
+    static LoficView loficView(const SubmitParams& params, const rawrcam::vulkan::ImportedRaw& raw);
     // Live post gain; tagged one-shot frames (HDR+ bracket dark frames) are
     // lifted to the last repeating frame's exposure so the viewfinder does
     // not flash dark while they pass through.
     float previewPostGain(const rawrcam::metadata::FrameMetadataSnapshot& metadata);
     void submitSplitVideoAndMonitor(const SubmitParams& params, const AcquiredSubmit& acquired, bool& submitted);
+    // Rawr 17U fork: while a look-ahead recording renders a frame from 0.17 s ago, the viewfinder shows the live
+    // frame through the preview pass (stabilised in real time), as the stock camera does. Submitted last, it carries
+    // the slot fence. debug.rawr.live_monitor 0: the delayed recorded frame, as before.
+    void submitLiveMonitor(const SubmitParams& params, const AcquiredSubmit& acquired);
+    [[nodiscard]] static bool liveMonitorEnabled() noexcept;
+    // Stabiliser look-ahead ring for the current recording, or nullptr when off (video/VideoLookahead.h).
+    rawrcam::video::VideoLookahead* lookaheadForRecording();
     // Sets submitted=true once the queue submit succeeds; a later present
     // failure still leaves the slot submitted (recovered by fence retire).
     void submitAndPresent(const SubmitParams& params, const AcquiredSubmit& acquired, const RecordedSubmit& recorded,
@@ -305,6 +345,9 @@ class FrameSubmitCoordinator final {
     std::unique_ptr<rawrcam::imaging::FramePairer> framePairer_;
     // Generation of the latest accepted image+metadata pair; read once by takePairedGeneration().
     std::atomic<uint64_t> pairedGeneration_{0};
+    // Rawr 17U fork: generation of the first image+metadata pair of this camera session (trimPairer).
+    std::atomic<uint64_t> firstPairGeneration_{0};
+    std::atomic<bool> bridgeRequested_{false};
     FrameSubmitConfiguration config_{};
     bool configured_ = false;
     bool presentationPaused_ = true;
@@ -316,9 +359,51 @@ class FrameSubmitCoordinator final {
     uint64_t lastRawContentStatsNs_ = 0;
     double lastRepeatingExposure_ = 0.0;  // exposure time x sensitivity of the last untagged frame
     float lastRepeatingGain_ = 1.0f;      // its preview post-gain
+    uint32_t loficHoldFrames_ = 0;        // Rawr 17U fork: frames left to hold the pre-shot brightness (LOFIC photo)
+    double loficPreviousExposure_ = 0.0;  // the previous frame's exposure x ISO while held
+    double loficShownProduct_ = 0.0;  // LOFIC viewfinder: exposure x gain shown, smoothed (Rawr 17U fork)
     std::string lastSubmitFailure_;
     uint64_t repeatedSubmitFailures_ = 0;
     RawCpuUploadPool cpuUpload_;
+    // Stabiliser look-ahead (debug.rawr.stab_lookahead): latched per recording (videoOutput_->startedAtNs()).
+    std::unique_ptr<rawrcam::video::VideoLookahead> lookahead_;
+    int64_t lookaheadRecording_ = -1;
+    bool lookaheadFailed_ = false;
+    int64_t lookaheadLastRow0Ns_ = 0;
+    double lookaheadIntervalNs_ = 0.0;  // smoothed frame interval: sizes the look-ahead window
+    int lookaheadIntervalRejects_ = 0;  // consecutive intervals rejected as dropped frames
+    uint32_t lookaheadIdleFrames_ = 0;  // frames since the last recorded one (frees the ring)
+    void releaseLookahead() noexcept;
+    // Stop drain (drainLookahead): 0 none, 1 requested, 2 draining up to lookaheadDrainLastPts_, 3 done.
+    std::mutex lookaheadDrainMutex_;
+    std::condition_variable lookaheadDrainCv_;
+    std::atomic<int> lookaheadDrain_{0};
+    std::atomic<int64_t> lookaheadDrainBudgetNs_{0};  // > 0 while a recording runs with a ring
+    uint64_t lookaheadDrainLastPts_ = 0;
+    bool lookaheadDrained_ = false;  // the stop point was reached: later ring output is not encoded
+    // Rawr 17U fork: warm-up frames pushed so far in this recording, and whether the next frame is one too. While
+    // the ring fills the viewfinder keeps its last picture (acquireSubmitSlot): showing the live warm-up frames
+    // and then the delayed ones replayed the first 0.17 s and snapped by the warp difference at the switch.
+    uint32_t lookaheadWarmupFrames_ = 0;
+    bool lookaheadHoldMonitor_ = false;
+    bool liveMonitorPass_ = false;  // recordSubmitCommands is rendering the live viewfinder of a recording frame
+    bool liveMonitorFenceQueued_ = false;  // submitLiveMonitor queued the slot fence (its failure path must not)
+    // Image-motion tracker (debug.rawr.img_motion): ring thumbnails waiting for their frame's fence, and the worker.
+    struct PendingThumb {
+        const rawrcam::video::VideoLookahead* ring = nullptr;
+        uint32_t slot = 0;
+        VkFence fence = VK_NULL_HANDLE;
+        int64_t row0Ns = 0;
+        uint64_t seq = 0;
+    };
+    std::deque<PendingThumb> pendingThumbs_;
+    uint64_t thumbSeq_ = 0;
+    std::unique_ptr<rawrcam::video::ImageMotionWorker> imageMotion_;
+    void drainThumbnails() noexcept;
+    // VIDEO_START_DIAG (submit): the first 1.5 s of each recording.
+    int64_t startDiagRecording_ = -1, startDiagBeginNs_ = 0, startDiagLastNs_ = 0, lookaheadBuildMs_ = -1;
+    bool startDiagDone_ = true;
+    std::string startDiagLine_;
     // RAW16 through GLES when the driver's Vulkan refuses the camera buffer (vulkan/GlesRawBridge.h).
     rawrcam::vulkan::GlesRawBridge bridge_;
     // Set in configure(), read and cleared on the ingest thread.
@@ -328,7 +413,11 @@ class FrameSubmitCoordinator final {
     bool bridgeLogged_ = false;
     std::atomic<bool> bridgeSelected_{false};  // sticky: readers keep image usage
     std::atomic<bool> cpuIngressLatched_{false};
+    // RAW16 CPU compat for this configuration only (pipeline/Raw16CpuCompatPolicy.h). Separate from
+    // cpuIngressLatched_ so a 14 mm geometry cannot strand the RAW10 lenses on the CPU upload.
+    std::atomic<bool> raw16CpuCompatLatched_{false};
     std::atomic<bool> packed14_{false};
+    std::atomic<bool> lateResults_{false};
     std::atomic<bool> forceCpuIngress_{false};
     std::atomic<bool> cpuIngressActive_{false};
     bool cpuIngressLogged_ = false;

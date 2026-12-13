@@ -1,4 +1,5 @@
 #pragma once
+#include <functional>
 #include <vulkan/vulkan.h>
 
 #include <array>
@@ -7,6 +8,7 @@
 
 #include <tonemap/TonemapEngine.h>
 
+#include "geometry/Stabilizer.h"
 #include "imaging/FrameLimits.h"
 #include "video_pipeline/VideoDemosaic.h"
 #include "vulkan/ImageResources.h"
@@ -29,13 +31,12 @@ class VideoFastPath final {
     VideoFastPath(const VideoFastPath&) = delete;
     VideoFastPath& operator=(const VideoFastPath&) = delete;
 
-    // Stabilisation for one frame. With turn: rotation (cos and sin times a zoom scale <= 1) about the record crop's
-    // centre, then a sub-pixel shift, in the turned shader variant. Without: shiftX/Y are even crop shifts.
-    struct Warp {
-        float cosAngle = 1.0f, sinAngle = 0.0f, shiftX = 0.0f, shiftY = 0.0f;
-        bool turn = false;  // turned/zoomed variant (horizon levelling); otherwise an even crop shift
-    };
+    using Warp = rawrcam::geometry::StabilizerWarpPlan;
+    bool warpAvailable() const noexcept { return warpPipeline_ != VK_NULL_HANDLE; }
     bool turnAvailable() const noexcept { return turnPipeline_ != VK_NULL_HANDLE; }
+    VkImageView meterView(uint32_t frameSlot) const noexcept { return meter_[frameSlot].view; }
+    uint32_t meterWidth() const noexcept { return meterWidth_; }
+    uint32_t meterHeight() const noexcept { return meterHeight_; }
 
     struct EncoderTarget {
         VkBuffer buffer = VK_NULL_HANDLE;
@@ -45,8 +46,9 @@ class VideoFastPath final {
     // buffer, input, output, monitor and slot are filled in here.
     void record(VkCommandBuffer command, uint32_t frameSlot, const VideoDemosaic::Frame& frame,
                 const VideoDemosaic& geometry, tonemap::TonemapEngine& bake, tonemap::TonemapRecordInfo tone,
-                const EncoderTarget& target, uint32_t queueFamily, VkImageView monitorView, bool monitorEnabled, VkQueryPool stagePool,
-                const Warp* warp = nullptr);
+                const EncoderTarget& target, uint32_t queueFamily, VkImageView monitorView, bool monitorEnabled,
+                bool meterEnabled, VkQueryPool stagePool, const Warp* warp = nullptr,
+                const std::function<void()>& beforeRelease = {});
 
    private:
     struct HostBuffer {
@@ -61,12 +63,15 @@ class VideoFastPath final {
     VkPhysicalDevice physical_ = VK_NULL_HANDLE;
     VkDevice device_ = VK_NULL_HANDLE;
     uint32_t width_ = 0, height_ = 0;
+    uint32_t meterWidth_ = 0, meterHeight_ = 0;
     float shaperC_ = 0.0f, shaperLog2C_ = 0.0f, shaperScale_ = 0.0f;
 
     rawrcam::vulkan::OwnedImage grid_{};        // bake input: shaper grid, n x n*n RGBA16F
     rawrcam::vulkan::OwnedImage lut_{};         // bake output, sampled by the fused pass
     rawrcam::vulkan::OwnedImage bakeMonitor_{};  // unused monitor target the engine requires
     rawrcam::vulkan::OwnedImage dummyRaw_{};
+    std::array<rawrcam::vulkan::OwnedImage, kSlots> meter_{};
+    std::array<bool, kSlots> meterInitialized_{};
     HostBuffer gridUpload_{};
     bool imagesInitialized_ = false;
     VkSampler sampler_ = VK_NULL_HANDLE;
@@ -74,7 +79,8 @@ class VideoFastPath final {
     VkDescriptorSetLayout setLayout_ = VK_NULL_HANDLE;
     VkPipelineLayout pipelineLayout_ = VK_NULL_HANDLE;
     VkPipeline pipeline_ = VK_NULL_HANDLE;
-    VkPipeline turnPipeline_ = VK_NULL_HANDLE;   // turn and zoom (horizon levelling)
+    VkPipeline warpPipeline_ = VK_NULL_HANDLE;   // sub-pixel 3D homography + rolling shutter (Standard/Strong)
+    VkPipeline turnPipeline_ = VK_NULL_HANDLE;   // wider RGB ring for horizon levelling (~10 deg roll + zoom)
     VkDescriptorPool pool_ = VK_NULL_HANDLE;
     std::array<VkDescriptorSet, kSlots> sets_{};
     std::array<HostBuffer, kSlots> params_{};

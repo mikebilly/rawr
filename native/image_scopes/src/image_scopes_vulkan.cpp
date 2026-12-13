@@ -201,8 +201,9 @@ struct SceneMeasurePush {
     float invCeilR, invCeilG, invCeilB;
     std::uint32_t focus;
     std::uint32_t sample;  // WB sampler rectangle, packed like focus (Rawr 17U fork)
+    float inputScale;      // Rawr 17U fork: see SceneExposureStatsRecordInfo::inputScale
 };
-static_assert(sizeof(SceneMeasurePush) == 52);
+static_assert(sizeof(SceneMeasurePush) == 56);
 // Measure/reduce pipeline layouts: the scene meter's push block is the largest.
 constexpr std::uint32_t kMeasurePushBytes = sizeof(SceneMeasurePush);
 struct WaveMeasurePush {
@@ -680,7 +681,7 @@ void ImageScopes::recordSceneExposureStats(const SceneExposureStatsRecordInfo& i
     SceneMeasurePush mp{i.input.width,    i.input.height,   i.sampleBlockSize | (weighting << 8), i.lumaWeights[0],
                         i.lumaWeights[1], i.lumaWeights[2], i.clipLuma,        spotPacked,
                         invCeil[0],       invCeil[1],       invCeil[2],        focusPacked,
-                        samplePacked};
+                        samplePacked,     std::isfinite(i.inputScale) && i.inputScale > 0.0f ? i.inputScale : 1.0f};
     vkCmdBindPipeline(i.commandBuffer, VK_PIPELINE_BIND_POINT_COMPUTE, impl_->sceneMeasure);
     vkCmdBindDescriptorSets(i.commandBuffer, VK_PIPELINE_BIND_POINT_COMPUTE, impl_->measurePl, 0, 1, &ms, 0, nullptr);
     vkCmdPushConstants(i.commandBuffer, impl_->measurePl, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(mp), &mp);

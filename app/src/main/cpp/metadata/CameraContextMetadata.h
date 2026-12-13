@@ -47,6 +47,9 @@ struct CameraContextMetadata {
     // The lens profile's capture-stream reader usage (LensRoute::photoBufferUsage), if any.
     std::optional<uint64_t> photoBufferUsage;
     uint32_t photoBufferCount = 0;  // 0 keeps the reader default.
+    // The lens route has a separate full-size capture stream (LensRoute::photoStream): merges take its bursts, so
+    // the viewfinder-size multiframe ring and warm arena would never be used.
+    bool photoStream = false;
     // Recipe capture streams require a measured viewfinder floor before borrowing exposure.
     bool guardStillExposure = false;
     uint32_t rawPreviewCfa = 0;  // RGGB=0, GRBG=1, GBRG=2, BGGR=3.
@@ -60,6 +63,11 @@ struct CameraContextMetadata {
     // LensRoute::lofic: the viewfinder RAW16 buffer holds packed 14-bit samples (4 MSB bytes, then 3 bytes of
     // 6-bit LSBs per 4 pixels); ingress unpacks them on the CPU.
     bool rawPacked14 = false;  // CFA of the separate photo output before remosaic.
+    // Rawr 17U fork: a lens with a separate photo output and a fixed companion (the 15U's 95mm 50MP HR): its
+    // viewfinder results come a frame or more after the RAW, so the pairer keeps more images waiting.
+    bool lateViewfinderResults = false;
+    // Rawr 17U fork: merged bursts keep the photo stream's top-left corner (LensRoute::photoKeepsCorner).
+    bool photoKeepsCorner = false;
     // Raw columns/rows the HAL pads with no image (LensRoute::crop*). All four
     // are multiples of the CFA period, so the kept area keeps the camera's own
     // colour order. Zeroed on a frame whose edges have already been dropped.
@@ -83,7 +91,7 @@ struct CameraContextMetadata {
     std::shared_ptr<const CameraContextMetadata> binnedFallbackContext;
     // imaging::CfaRemosaicQuality for live frames (ingress) and single stills.
     uint32_t cfaLiveQuality = 1;
-    uint32_t cfaPhotoQuality = 2;
+    uint32_t cfaPhotoQuality = 3;  // CameraRoute::photoRemosaic (3 Detail, 4 Detail+: Detail and the thin-feature stage)
     int32_t lensFacing = -1;
     std::array<float, 4> baselineBlackLevelPhysicalRggb{0, 0, 0, 0};
     float baselineWhiteLevel = 0.0f;
@@ -116,11 +124,38 @@ struct CameraContextMetadata {
     std::shared_ptr<const color::DcpProfile> dcpProfile;
     bool hasFlashInfoAvailable = false;
     bool flashInfoAvailable = false;
+    // FLASH_INFO_STRENGTH_MAXIMUM_LEVEL (0 / 1 = the torch has a single brightness).
+    std::int32_t flashStrengthMaxLevel = 0;
     // SENSOR_INFO_TIMESTAMP_SOURCE: REALTIME stamps frames in CLOCK_BOOTTIME,
     // UNKNOWN in CLOCK_MONOTONIC.
     bool sensorTimestampRealtime = false;
 };
 
 using CameraContextMetadataPtr = std::shared_ptr<const CameraContextMetadata>;
+
+// Rawr 17U fork: the lens distortion the DNGs carry as WarpRectilinear (photos, RAW video's CinemaDNGs): the lens
+// profile's calibration, else the camera's own LENS_DISTORTION with LENS_INTRINSIC_CALIBRATION when it reports a
+// non-zero one (on the 17 Ultra only the 0.6x does). Camera2's [k1,k2,k3,p1,p2] map corrected -> sampled pixels as
+// OpenCV's [k1,k2,p1,p2,k3] do, on the pixel array.
+inline std::optional<geometry::LensDistortionModel> dngLensDistortion(const CameraContextMetadata& c) {
+    if (c.profileDistortion) return c.profileDistortion;
+    if (c.lensDistortion.size() != 5 || c.lensIntrinsicCalibration.size() != 5) return std::nullopt;
+    bool any = false;
+    for (float v : c.lensDistortion) any = any || v != 0.0f;
+    if (!any) return std::nullopt;
+    const auto& in = c.lensIntrinsicCalibration;
+    geometry::LensDistortionModel m;
+    m.width = c.geometry.pixelArrayWidth;
+    m.height = c.geometry.pixelArrayHeight;
+    m.fx = in[0];
+    m.fy = in[1];
+    m.cx = in[2];
+    m.cy = in[3];
+    const auto& d = c.lensDistortion;
+    m.k = {d[0], d[1], d[3], d[4], d[2], 0.0, 0.0, 0.0};
+    m.outputScale = 1.0;
+    if (!geometry::isValid(m)) return std::nullopt;
+    return m;
+}
 
 }  // namespace rawrcam::metadata

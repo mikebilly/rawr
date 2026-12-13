@@ -1,7 +1,9 @@
 #include <android/asset_manager_jni.h>
 #include <android/log.h>
+#include <android/native_window_jni.h>
 #include <sys/system_properties.h>
 #include <tonemap/TonemapMath.h>
+#include "camera/DigitalZoom.h"
 
 #include <algorithm>
 #include <atomic>
@@ -11,6 +13,7 @@
 #include <string>
 #include <vector>
 
+#include "camera/TapFocusHold.h"
 #include "camera/CameraProbe.h"
 #include "camera/CameraMetadataTags.h"
 #include "camera/VendorCameraGate.h"
@@ -43,7 +46,7 @@ std::string jString(JNIEnv* env, jstring value) {
 }
 bool multiframeChromaDenoise(JNIEnv* env, jfloatArray values) {
     const jsize count = values ? env->GetArrayLength(values) : 0;
-    if (count != 23 && count != 25 && count != 26 && count != 28 && count != 29 && count != 30 && count != 32) return false;
+    if (count != 23 && count != 25 && count != 26 && count != 28 && count != 29 && count != 30 && count != 32 && count != 33) return false;
     jfloat flag = 0.0f;
     env->GetFloatArrayRegion(values, 22, 1, &flag);
     return flag > 0.5f;
@@ -56,9 +59,10 @@ rawrcam::capture::multiframe::MultiframeTuning multiframeTuning(JNIEnv* env, jfl
     // flag (read separately by multiframeChromaDenoise()), then the merge
     // algorithm, HDR+ strength, (optionally) HDR+ tile size and (optionally)
     // the bracket EV (headroom limit), long-frame count and (optionally) the
-    // long-frame EV, then (optionally) the Rexture detail-restoration flag (index 29).
+    // long-frame EV, then (optionally) the Rexture detail-restoration flag (index 29), the HDR+ Bracketed under frames
+    // (30-31) and the CPU-alignment mode (index 32, Ed's #183; his index 30).
     // A length not listed here falls back to every default, so each appended value needs its own entry.
-    if (count != 22 && count != 23 && count != 25 && count != 26 && count != 28 && count != 29 && count != 30 && count != 32)
+    if (count != 22 && count != 23 && count != 25 && count != 26 && count != 28 && count != 29 && count != 30 && count != 32 && count != 33)
         return out;
     std::array<jfloat, 22> v{};
     env->GetFloatArrayRegion(values, 0, 22, v.data());
@@ -119,8 +123,8 @@ rawrcam::capture::multiframe::MultiframeTuning multiframeTuning(JNIEnv* env, jfl
     if (count >= 30) {
         jfloat detail = 1.0f;
         env->GetFloatArrayRegion(values, 29, 1, &detail);
-        if (!(detail == 0.0f || detail == 1.0f)) return {};
-        out.rextureDetailRestore = detail > 0.5f ? 1u : 0u;
+        if (!(detail == 0.0f || detail == 1.0f || detail == 2.0f)) return {};
+        out.rextureDetailRestore = static_cast<std::uint32_t>(detail);
     }
     if (count >= 32) {
         std::array<jfloat, 2> under{0.0f, -3.0f};
@@ -128,6 +132,13 @@ rawrcam::capture::multiframe::MultiframeTuning multiframeTuning(JNIEnv* env, jfl
         if (!inRange(under[0], 0.0f, 2.0f) || !inRange(under[1], -4.0f, -1.0f)) return {};
         out.underFrames = static_cast<std::uint32_t>(std::lround(under[0]));
         out.underEv = under[1];
+    }
+    if (count >= 33) {
+        // Ed's #183 (his index 30): Rexture CPU alignment mode.
+        jfloat mode = 0.0f;
+        env->GetFloatArrayRegion(values, 32, 1, &mode);
+        if (!(mode == 0.0f || mode == 1.0f || mode == 2.0f)) return {};
+        out.cpuAlignMode = static_cast<std::uint32_t>(mode);
     }
     return out;
 }
@@ -142,6 +153,7 @@ rawrcam::encoding::dng::DngCaptureContext makeDngContext(jint fd, jint rotation,
     rawrcam::encoding::dng::DngCaptureContext out{};
     out.outputFd = rawrcam::encoding::OutputFd(fd);
     out.deviceRotationDegrees = rotation;
+    out.digitalZoom = rawrcam::camera::currentDigitalZoom();
     out.wallClockUnixMillis = wallClockMillis;
     out.utcOffsetMinutes = utcOffsetMinutes;
     out.deviceMake = std::move(make);
@@ -184,6 +196,7 @@ void fillJpegContext(JNIEnv* env, rawrcam::capture::JpegCaptureRequest& jpeg, ji
     jpeg.output.quality = quality;
     jpeg.output.aspectNum = gPhotoAspectNum.load(std::memory_order_relaxed);
     jpeg.output.aspectDen = gPhotoAspectDen.load(std::memory_order_relaxed);
+    jpeg.output.digitalZoom = rawrcam::camera::currentDigitalZoom();
     jpeg.develop = rawrcam::jni::readCaptureDevelopSettings(
         {pipelineDiagnosticsEnabled, colorRenderProfile, jString(env, importedLutProfileId), dualAutoContrast,
          dualContrastPercent, fccSteps, defringeEnabled, defringeStrength, defringeEdgeThreshold, defringeLumaFloor,
@@ -204,6 +217,21 @@ extern "C" JNIEXPORT void JNICALL Java_com_rawr_camera_integration_NativePreview
     const bool valid = num > 0 && den > 0;
     gPhotoAspectNum.store(valid ? static_cast<uint32_t>(num) : 0u, std::memory_order_relaxed);
     gPhotoAspectDen.store(valid ? static_cast<uint32_t>(den) : 0u, std::memory_order_relaxed);
+}
+// Rawr 17U fork: digital zoom for the viewfinder and the next shutters (camera/DigitalZoom.h). Thread-safe.
+extern "C" JNIEXPORT void JNICALL Java_com_rawr_camera_integration_NativePreviewEngine_setDigitalZoom(JNIEnv*, jobject,
+                                                                                                     jfloat zoom) {
+    rawrcam::camera::digitalZoomSetting().store(zoom, std::memory_order_relaxed);
+}
+// Rawr 17U fork: recordings follow the digital zoom live (camera/DigitalZoom.h videoLiveZoom). Thread-safe.
+extern "C" JNIEXPORT void JNICALL Java_com_rawr_camera_integration_NativePreviewEngine_setVideoLiveZoom(JNIEnv*, jobject,
+                                                                                                       jboolean on) {
+    rawrcam::camera::videoLiveZoom().store(on == JNI_TRUE, std::memory_order_relaxed);
+}
+// Rawr 17U fork: Settings > Capture > Tap focus holds for (ms; 0 = until the next tap). From apos-fandango's X14U (dd8556fa).
+extern "C" JNIEXPORT void JNICALL Java_com_rawr_camera_integration_NativePreviewEngine_setTapFocusHold(JNIEnv*, jobject,
+                                                                                                     jint holdMs) {
+    rawrcam::camera::tapFocusHoldMs().store(holdMs > 0 ? int(holdMs) : 0, std::memory_order_relaxed);
 }
 extern "C" JNIEXPORT jlong JNICALL Java_com_rawr_camera_integration_NativePreviewEngine_create(
     JNIEnv* env, jobject, jstring filesDir, jstring nativeLibraryDir, jstring customDriverPath) {
@@ -263,6 +291,10 @@ extern "C" JNIEXPORT void JNICALL Java_com_rawr_camera_integration_NativePreview
     if (rawrcam::video::apvSelected()) {
         spec.apv = true;
         spec.bitrate = static_cast<int>(rawrcam::video::resolvedApvBitrate(spec.width, spec.height, spec.fps));
+    } else if (rawrcam::video::dolbyVisionSelected()) {
+        // Rawr 17U fork: with DV chosen (it always records an HLG profile), the Dolby Vision encoder is prepared too,
+        // always: built at the shutter, its first frame was lost.
+        spec.hdr = 2;
     }
     rawrcam::video::VideoEncoderPrewarm::instance().warm(spec);
 }
@@ -309,6 +341,16 @@ extern "C" JNIEXPORT jboolean JNICALL Java_com_rawr_camera_integration_NativePre
                                                                                                            jlong h,
                                                                                                            jint fps) {
     return rawrcam::session::setRecordingFps(handle(h), fps) ? JNI_TRUE : JNI_FALSE;
+}
+// Rawr 17U fork: RAW video's monitor surface (the app's SurfaceView, sized to a camera output size); null removes it.
+extern "C" JNIEXPORT void JNICALL Java_com_rawr_camera_integration_NativePreviewEngine_setRawVideoMonitor(
+    JNIEnv* env, jobject, jlong h, jobject surface) {
+    ANativeWindow* window = surface ? ANativeWindow_fromSurface(env, surface) : nullptr;
+    rawrcam::session::setRawVideoMonitor(handle(h), window);
+}
+extern "C" JNIEXPORT jboolean JNICALL Java_com_rawr_camera_integration_NativePreviewEngine_setRawVideoMonitorActive(
+    JNIEnv*, jobject, jlong h, jboolean on) {
+    return rawrcam::session::setRawVideoMonitorActive(handle(h), on == JNI_TRUE) ? JNI_TRUE : JNI_FALSE;
 }
 extern "C" JNIEXPORT void JNICALL Java_com_rawr_camera_integration_NativePreviewEngine_setScopeDeviceRotationDegrees(
     JNIEnv*, jobject, jlong h, jint rotation) {
@@ -377,6 +419,12 @@ extern "C" JNIEXPORT void JNICALL Java_com_rawr_camera_integration_NativePreview
     jlong shutterMaxNs, jfloat balanceEv, jfloat maxDigitalGainEv, jint speed, jint metering) {
     rawrcam::session::setRawrAutoExposure(handle(h), enabled == JNI_TRUE, nightLook, isoMin, isoMax, shutterStartNs,
                                           shutterMaxNs, balanceEv, maxDigitalGainEv, speed, metering);
+}
+// Rawr 17U fork: lens switch while recording.
+extern "C" JNIEXPORT jboolean JNICALL Java_com_rawr_camera_integration_NativePreviewEngine_videoLensFits(JNIEnv* env,
+                                                                                                         jobject, jlong h,
+                                                                                                         jstring v) {
+    return rawrcam::session::videoLensFits(handle(h), jString(env, v)) ? JNI_TRUE : JNI_FALSE;
 }
 extern "C" JNIEXPORT void JNICALL Java_com_rawr_camera_integration_NativePreviewEngine_selectLens(JNIEnv* env, jobject,
                                                                                                   jlong h, jstring v) {
@@ -472,9 +520,18 @@ Java_com_rawr_camera_integration_NativePreviewEngine_setPersistZslRingEnabled(JN
     rawrcam::session::setPersistZslRingEnabled(handle(h), v == JNI_TRUE);
 }
 extern "C" JNIEXPORT jint JNICALL Java_com_rawr_camera_integration_NativePreviewEngine_prepareExperimentalMultiframe(
-    JNIEnv*, jobject, jlong h, jint maxFrames, jint longFrames) {
+    JNIEnv*, jobject, jlong h, jint maxFrames, jint longFrames, jboolean rextureLongFrame) {
     return static_cast<jint>(rawrcam::session::prepareExperimentalMultiframe(
-        handle(h), static_cast<uint32_t>(std::clamp(maxFrames, 2, 30)), static_cast<uint32_t>(std::clamp(longFrames, 0, 28))));
+        handle(h), static_cast<uint32_t>(std::clamp(maxFrames, 2, 30)), static_cast<uint32_t>(std::clamp(longFrames, 0, 28)),
+        rextureLongFrame == JNI_TRUE));
+}
+extern "C" JNIEXPORT void JNICALL
+Java_com_rawr_camera_integration_NativePreviewEngine_setFlashMode(JNIEnv*, jobject, jlong h, jint mode) {
+    rawrcam::session::setFlashMode(handle(h), mode);
+}
+extern "C" JNIEXPORT jboolean JNICALL
+Java_com_rawr_camera_integration_NativePreviewEngine_stopLongExposureBurst(JNIEnv*, jobject, jlong h) {
+    return rawrcam::session::stopLongExposureBurst(handle(h)) ? JNI_TRUE : JNI_FALSE;
 }
 extern "C" JNIEXPORT void JNICALL
 Java_com_rawr_camera_integration_NativePreviewEngine_cancelPreparedMultiframeCapture(JNIEnv*, jobject, jlong h) {
@@ -860,7 +917,7 @@ extern "C" JNIEXPORT jlong JNICALL Java_com_rawr_camera_integration_NativePrevie
     jfloat defringeStrength, jfloat defringeEdgeThreshold, jfloat defringeLumaFloor, jintArray denoiseModes,
     jfloatArray denoiseStrengths, jstring captureRecipe, jfloatArray captureTone, jfloatArray captureFilmValues,
     jintArray captureFilmEnums, jboolean captureFilmEnabled, jboolean ultraHdrEnabled, jint ultraHdrGainmapQuality,
-    jint dngCompression, jobject gps, jfloatArray level, jfloatArray ambient) {
+    jint dngCompression, jobject gps, jfloatArray level, jfloatArray ambient, jlong pressedAtNs) {
     const std::string deviceMake = jString(env, make);
     const std::string deviceModel = jString(env, model);
     const DenoiseIntent denoise = parseDenoiseSpec(env, denoiseModes, denoiseStrengths);
@@ -896,6 +953,7 @@ extern "C" JNIEXPORT jlong JNICALL Java_com_rawr_camera_integration_NativePrevie
     jpeg.output.level = base.level;
     jpeg.output.ambient = base.ambient;
     jpeg.output.processingRecipe = base.processingRecipe;  // Rawr 17U fork: the recipe in the JPEG too.
+    jpeg.output.pressedAtBoottimeNs = static_cast<int64_t>(pressedAtNs);
     auto baseMode = rawrcam::capture::multiframe::MultiframeBaseFrameMode::Sharpest;
     if (baseFrameMode == 0) baseMode = rawrcam::capture::multiframe::MultiframeBaseFrameMode::Middle;
     return static_cast<jlong>(rawrcam::session::startPreparedMultiframeCapture(

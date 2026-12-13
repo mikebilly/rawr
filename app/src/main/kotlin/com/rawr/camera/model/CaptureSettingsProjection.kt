@@ -24,7 +24,7 @@ internal fun SettingsValues.toRenderProfileQuickState(): RenderProfileQuickState
     )
 }
 
-// Compact viewfinder film strip: preset switching + numeric scrubs apply
+// Look page film edits: preset switching + numeric scrubs apply
 // immediately to the preview (mirroring selectRenderProfileFromCapture).
 // Origin-preset semantics match Settings: edits keep selectedFilmPresetId
 // so the preset reads Modified instead of silently deselecting.

@@ -27,6 +27,8 @@ class CameraSessionDriver {
     virtual RequestStatus setRepeating(CameraRequest& request, int* sequenceId) = 0;
     virtual RequestStatus capture(const std::vector<CameraRequest*>& requests, int* sequenceId) = 0;
     virtual RequestStatus stopRepeating() = 0;
+    // From apos-fandango's rawr-xiaomi14u (Night): drops the captures in flight and queued (the repeating request too; resubmit it).
+    virtual RequestStatus abortCaptures() { return -1; }  // unsupported
     // Starts closing; CameraEventSink::cameraSessionClosed follows with identity().
     virtual void close() = 0;
     // What CameraEventSink::cameraSessionClosed reports for this session.

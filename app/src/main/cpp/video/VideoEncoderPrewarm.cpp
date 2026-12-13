@@ -32,7 +32,10 @@ int64_t bootNs() noexcept {
 bool buildEncoder(const HevcVideoEncoderSpec& spec, AMediaCodec** codec, ANativeWindow** window,
                   std::string* codecName) noexcept {
     try {
-        const HevcEncoderOpening opening = spec.apv ? prepareApvEncoder(spec, spec.bitrate) : prepareHevcEncoder(spec);
+        // Rawr 17U fork: APV and Dolby Vision (spec.hdr 2) build their own encoders.
+        const HevcEncoderOpening opening = spec.apv        ? prepareApvEncoder(spec, spec.bitrate)
+                                           : spec.hdr == 2 ? prepareDolbyVisionEncoder(spec)
+                                                           : prepareHevcEncoder(spec);
         if (!opening.codec) {
             __android_log_print(ANDROID_LOG_WARN, kTag, "VIDEO_ENCODER_PREWARM failed reason=unavailable spec=%s",
                                 hevcSpecText(spec).c_str());
@@ -102,7 +105,7 @@ void VideoEncoderPrewarm::freeEntry(Entry& entry) noexcept {
 }
 
 bool VideoEncoderPrewarm::warm(const HevcVideoEncoderSpec& spec) noexcept {
-    if (!enabled() && !spec.apv) return false;
+    if (!enabled() && !spec.apv && spec.hdr != 2) return false;
     Entry displaced;
     {
         std::lock_guard<std::mutex> lock(mutex_);
@@ -155,7 +158,7 @@ bool VideoEncoderPrewarm::warm(const HevcVideoEncoderSpec& spec) noexcept {
 
 AMediaCodec* VideoEncoderPrewarm::take(const HevcVideoEncoderSpec& spec, ANativeWindow** window,
                                       std::string* codecName) noexcept {
-    if (!enabled() && !spec.apv) {
+    if (!enabled() && !spec.apv && spec.hdr != 2) {
         release();
         return nullptr;
     }

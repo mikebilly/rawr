@@ -1,7 +1,7 @@
 package com.rawr.camera.integration
 
-import com.rawr.camera.ui.LevelReading
-import com.rawr.camera.ui.LevelTracker
+import com.rawr.camera.ui.viewfinder.LevelReading
+import com.rawr.camera.ui.viewfinder.LevelTracker
 import kotlin.math.PI
 import kotlin.math.cos
 import kotlin.math.sin

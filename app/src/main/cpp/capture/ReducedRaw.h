@@ -32,11 +32,16 @@ class ReducedRaw final {
     // then submitUploaded with an upper bound of its codes (1023 for RAW10). Throws while the slot is busy.
     uint16_t* uploadBuffer(uint32_t slot);
     void submitUploaded(uint32_t slot, const metadata::FrameMetadataSnapshot&, uint16_t sourceMaximum);
-    // Zero copy: imports the camera buffer (packed RAW10, rowStrideBytes apart, no pending fence) as a storage
-    // buffer and reduces it in place. The caller keeps the camera frame leased until collect(slot). False, with
-    // the reason in error and nothing left behind, when the buffer cannot be imported: use the CPU paths.
+    // Zero copy: imports the camera buffer (packed RAW10, or RAW16 when readsRaw16InPlace(); rowStrideBytes apart,
+    // no pending fence) as a storage buffer and reduces it in place. The caller keeps the camera frame leased until
+    // collect(slot). False, with the reason in error and nothing left behind, when the buffer cannot be imported:
+    // use the CPU paths.
     bool submitImported(uint32_t slot, AHardwareBuffer* ahb, uint32_t rowStrideBytes,
-                        const metadata::FrameMetadataSnapshot&, std::string* error);
+                        const metadata::FrameMetadataSnapshot&, std::string* error, bool raw10 = true);
+    // RAW16 frames can be reduced in place: the Bayer bin reads RAW16 rows at any even stride.
+    bool readsRaw16InPlace() const noexcept { return bool(binner_); }
+    // RAW10 frames can: the 4x4 remosaic reduction unpacks them itself.
+    bool readsRaw10InPlace() const noexcept { return bool(remosaic_) && !binner_; }
     void collect(uint32_t slot, std::vector<uint8_t>&);
 
    private:

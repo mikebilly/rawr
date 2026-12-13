@@ -16,6 +16,7 @@ class NdkSessionDriver final : public CameraSessionDriver {
     RequestStatus setRepeating(CameraRequest& request, int* sequenceId) override;
     RequestStatus capture(const std::vector<CameraRequest*>& requests, int* sequenceId) override;
     RequestStatus stopRepeating() override { return ACameraCaptureSession_stopRepeating(session_); }
+    RequestStatus abortCaptures() override { return ACameraCaptureSession_abortCaptures(session_); }
     void close() override;
     const void* identity() const override { return session_; }
 

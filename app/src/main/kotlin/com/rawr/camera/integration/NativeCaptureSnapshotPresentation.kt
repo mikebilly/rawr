@@ -63,7 +63,8 @@ internal class NativeCaptureSnapshotPresentation {
         val videoFps: Int?,
         val angles: List<NativeShutterAngleChoice>,
         // Lens settings can change the list without restarting the camera.
-        val lenses: List<Pair<String, String>>,
+        val lenses: List<LensCapability>,
+        val cameraProfileId: String,
         val dngOnly: Boolean
     ) {
         companion object {
@@ -73,7 +74,7 @@ internal class NativeCaptureSnapshotPresentation {
                 s.manualExposureSupported, s.shutterPrioritySupported, s.isoPrioritySupported,
                 s.tapAfSupported, s.manualFocusSupported, s.focusDistanceReadoutTrustworthy,
                 s.minimumFocusDistance, s.hyperfocalDistance, s.manualWhiteBalanceSupported, s.supportedAwbModes,
-                fps, if (fps != null) s.shutterAngleChoices else emptyList(), s.profileLenses, s.dngOnly
+                fps, if (fps != null) s.shutterAngleChoices else emptyList(), s.profileLenses, s.cameraProfileId, s.dngOnly
             )
         }
     }
@@ -108,6 +109,6 @@ internal class PreparedCaptureSnapshot(
 // lens left the profile (renamed/removed/disabled); then its lens is adopted.
 private fun matchesCaptureMode(current: CaptureUiState, snapshot: NativeCameraUiSnapshot): Boolean =
     (snapshot.lensId == current.selectedLensId || current.selectedLensId.isEmpty() ||
-        (snapshot.profileLenses.isNotEmpty() && snapshot.profileLenses.none { it.first == current.selectedLensId })) &&
+        (snapshot.profileLenses.isNotEmpty() && snapshot.profileLenses.none { it.id == current.selectedLensId })) &&
         snapshot.videoMode == (current.captureMode == CaptureMode.Video) &&
         (current.captureMode != CaptureMode.Video || snapshot.videoPreviewFps == current.videoFps)

@@ -27,11 +27,16 @@ inline void keepBinnedCorner(imaging::RawSnapshot& frame) {
     // base context was recorded (separate photo stream) its CFA is restored, including for
     // block-CFA photo streams. Without one, the frame's own CFA is kept.
     auto cropped = std::make_shared<metadata::CameraContextMetadata>(*context);
-    if (base) cropped->cfaBlock = base->cfaBlock;
-    cropped->photoReduced = false;
+    // Rawr 17U fork: a corner-photo lens (photoKeepsCorner) asked for that corner; it keeps the photo stream's CFA
+    // (Bayer for the 15U 95mm 50MP HR, the 2x2 quad for its HR Q, remosaiced next by StillCfaRemosaic).
+    if (base && !context->photoKeepsCorner) cropped->cfaBlock = base->cfaBlock;
     cropped->photoReduced25 = false;
-    cropped->photoHalf = false;
-    cropped->photoPhaseFit = false;
+    // Rawr 17U fork: a corner of 25 MP or more is the photo the lens asks for (15U 95mm 50MP HR), already Bayer:
+    // a 50>25 lens still halves it.
+    const bool deliberate = uint64_t(width) * height >= 25'000'000ull;
+    cropped->photoHalf = deliberate && context->photoHalf;
+    cropped->photoReduced = cropped->photoHalf;  // the reducer runs on photoReduced (ReducedRawMetadata.h)
+    if (!context->photoKeepsCorner) cropped->photoPhaseFit = false;
     cropped->geometry.rawBufferWidth = width;
     cropped->geometry.rawBufferHeight = height;
     __android_log_print(ANDROID_LOG_WARN, "RawrCamNative",
@@ -43,6 +48,10 @@ inline void keepBinnedCorner(imaging::RawSnapshot& frame) {
     frame.height = height;
     frame.packedRowStrideBytes = width * 2;
     frame.metadata.cameraContext = std::move(cropped);
-    fullSizeFallbacks().binnedStills.fetch_add(1, std::memory_order_relaxed);
+    // Rawr 17U fork: a corner of 25 MP or more is the photo the lens asks for, not a fallback (the 15U's
+    // 95mm 50MP HR: the HAL returns its remosaiced 8160x6144 frame in the 16320x12288 buffer). Only a smaller
+    // corner counts, so the capture screen does not say "saved at 12 MP" over a 50 MP photo.
+    if (uint64_t(width) * height < 25'000'000ull)
+        fullSizeFallbacks().binnedStills.fetch_add(1, std::memory_order_relaxed);
 }
 }  // namespace rawrcam::capture

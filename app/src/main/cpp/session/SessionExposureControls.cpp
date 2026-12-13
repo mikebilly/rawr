@@ -1,4 +1,5 @@
 // Exposure/focus/spot-AE controls (Camera2-owned).
+#include <algorithm>
 #include <iomanip>
 #include <sstream>
 
@@ -29,6 +30,9 @@ void SessionEngine::setExposureMode(int mode) {
             tracedState.requestedSensitivity, static_cast<std::uint32_t>(mode),
             static_cast<std::int64_t>(tracedState.exposureMode), std::atoi(tracedState.capabilities.cameraId.c_str()));
     }
+}
+void SessionEngine::setFlashMode(int mode) {
+    if (auto* controller = cameraControls_.controller()) controller->setFlashMode(mode);
 }
 void SessionEngine::setManualExposureTimeNs(int64_t value) {
     if (!cameraControls_.controller()) return;
@@ -65,8 +69,13 @@ void SessionEngine::setFocusMode(int mode, float x, float y, uint64_t requestId)
         m = rawrcam::camera::FocusControlMode::LockedAuto;
     else if (mode == 2)
         m = rawrcam::camera::FocusControlMode::Manual;
-    if (cameraControls_.controller()->setFocusMode(m, requestId) && m == rawrcam::camera::FocusControlMode::LockedAuto)
-        focusAtDisplay(x, y, requestId);
+    if (cameraControls_.controller()->setFocusMode(m, requestId) && m == rawrcam::camera::FocusControlMode::LockedAuto) {
+        // X14U: no point (Pro's A button) locks where the lens is now, with no scan.
+        if (x < 0.0f || y < 0.0f)
+            cameraControls_.controller()->holdFocusHere();
+        else
+            focusAtDisplay(x, y, requestId);
+    }
 }
 void SessionEngine::setManualFocusNormalized(float value, uint64_t requestId) {
     if (cameraControls_.controller()) cameraControls_.controller()->setManualFocusNormalized(value, requestId);
@@ -87,6 +96,7 @@ std::optional<rawrcam::geometry::NormalizedPoint> throughLensWarp(
 void SessionEngine::focusAtDisplay(float x, float y, uint64_t requestId) {
     if (!cameraControls_.controller()) return;
     std::optional<rawrcam::geometry::NormalizedPoint> point;
+    rawrcam::geometry::NormalizedPoint shift{0.0f, 0.0f};
     {
         std::lock_guard<std::mutex> lock(mu_);
         const int presentationRotation =
@@ -94,9 +104,15 @@ void SessionEngine::focusAtDisplay(float x, float y, uint64_t requestId) {
         point = rawrcam::geometry::displayToSource(
             x, y, realtime_.previewWidth(), realtime_.previewHeight(), swapchainRenderer_.extent().width,
             swapchainRenderer_.extent().height, presentationRotation, previewVideoCropRectLocked());
+        shift = frameFromActiveShiftLocked();
     }
     if (point) point = throughLensWarp(*point, swapchainRenderer_.presentedLensMirror(),
                             swapchainRenderer_.presentedLensWarp());
+    // Frame -> active array (the AF region's coordinates): 60 fps modes hold the sensor centre in part of the frame.
+    if (point) {
+        point->x = std::clamp(point->x - shift.x, 0.0f, 1.0f);
+        point->y = std::clamp(point->y - shift.y, 0.0f, 1.0f);
+    }
     if (point)
         cameraControls_.controller()->focusAtSensorNormalized(point->x, point->y, requestId);
     else
@@ -126,9 +142,13 @@ std::string SessionEngine::faceDetectionsDisplaySnapshot() {
     const auto crop = previewVideoCropRectLocked();
     const auto warp = swapchainRenderer_.presentedLensWarp();
     const uint32_t mirror = swapchainRenderer_.presentedLensMirror();
+    // Active array -> frame: in a 60 fps mode the sensor centre fills only part of the frame (faces sat ~256 rows off).
+    const auto shift = frameFromActiveShiftLocked();
     for (const auto& f : faces) {
         // Sensor corners -> the undistorted, mirrored viewfinder.
         auto corner = [&](float sx, float sy) {
+            sx = std::clamp(sx + shift.x, 0.0f, 1.0f);
+            sy = std::clamp(sy + shift.y, 0.0f, 1.0f);
             if (warp) {
                 const auto c = rawrcam::geometry::correctedUv(*warp, sx, sy);
                 sx = float(c[0]);

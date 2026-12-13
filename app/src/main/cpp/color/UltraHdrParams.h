@@ -1,6 +1,12 @@
 #pragma once
 #include <gainmap/GainmapCompute.h>
 namespace rawrcam::color {
+// Range of an already-fitted map. Display headroom follows the fitted ceiling;
+// the encoded channel range can extend beyond it to recover highlight colour.
+struct GainMapFitResult {
+    float ceiling, encodedMin, encodedMax;
+    bool captureColor;
+};
 struct UltraHdrParams {
     bool enabled = false;
     // Map JPEG quality. Fixed at 92 (was 95): full-res RGB maps at q92

@@ -200,7 +200,8 @@ set(EMBED_FLAGS_raw_preview_highlight_apply -DRAWR_HL_SCALE=1)
 set(RAW_LSC_SHADER ${RAWR_SHADER_COMMON_DIR}/lens_shading.glsl)
 set(RAW_CFA_COMMON ${RAWR_SHADER_COMMON_DIR}/cfa_common.glsl)
 set(TONEMAP_SHADER ${TONEMAP_SHADER_DIR}/tonemap.comp)
-set(TONEMAP_CST_SHADER ${RAWR_SHADER_COMMON_DIR}/adaptive_tone.glsl ${TONEMAP_SHADER_DIR}/color/cst.glsl ${TONEMAP_SHADER_DIR}/color/gamut_matrices.inc)
+set(TONEMAP_CST_SHADER ${RAWR_SHADER_COMMON_DIR}/adaptive_tone.glsl ${TONEMAP_SHADER_DIR}/color/cst.glsl ${TONEMAP_SHADER_DIR}/color/gamut_matrices.inc
+    ${TONEMAP_SHADER_DIR}/color/opendrt.glsl)
 set(TONEMAP_LUT_SHADER ${TONEMAP_SHADER_DIR}/lut/lut3d.glsl ${TONEMAP_SHADER_DIR}/agx.glsl)
 embed_shader(raw_preview ${RAW_SHADER} raw_preview_spv ${RAW_POST_RGB_HIGHLIGHT} ${RAW_LSC_SHADER} ${RAW_CFA_COMMON})
 embed_shader(raw_zsl_codec_analyze ${CMAKE_CURRENT_SOURCE_DIR}/../../../../native/zsl_codec/raw_zsl_codec_analyze.comp raw_zsl_codec_analyze_spv)
@@ -217,7 +218,10 @@ embed_shader(raw_preview_highlight_apply ${RAW_HL_APPLY_SHADER} raw_preview_high
 set(EMBED_FLAGS_raw_preview_coloropp -DRAWR_COLOROPP_POST_WB=1)
 embed_shader(raw_preview_coloropp ${RAW_HIGHLIGHT_SHADER_DIR}/coloropp.comp raw_preview_coloropp_spv ${RAW_LSC_SHADER} ${RAW_CFA_COMMON})
 embed_shader(raw_preview_coloropp_tone ${RAW_HIGHLIGHT_SHADER_DIR}/coloropp_tone.comp raw_preview_coloropp_tone_spv)
+# Still and preview engines bind a pipeline per render path (specializeRenderPath).
+set(EMBED_FLAGS_tonemap -DRAWR_TONEMAP_RENDER_PATH=1)
 embed_shader(tonemap ${TONEMAP_SHADER} tonemap_spv ${TONEMAP_CST_SHADER} ${TONEMAP_LUT_SHADER})
+embed_shader(gainmap_fit ${CMAKE_CURRENT_SOURCE_DIR}/develop/render/shaders/gainmap_fit.comp gainmap_fit_spv)
 embed_shader(dcp ${CMAKE_CURRENT_SOURCE_DIR}/develop/render/shaders/dcp.comp dcp_spv)
 set(EMBED_FLAGS_tonemap_video_linear -DRAWR_TONEMAP_OUTPUT_RGBA16F=1 -DRAWR_TONEMAP_VIDEO_MONITOR=1 -DLOCAL_X=8 -DLOCAL_Y=8)
 embed_shader(tonemap_video_linear ${TONEMAP_SHADER} tonemap_video_linear_spv ${TONEMAP_CST_SHADER} ${TONEMAP_LUT_SHADER})
@@ -241,9 +245,23 @@ foreach(VIDEO_FORMAT linear rgba8 rgb10a2)
 endforeach()
 # Encoder input in YUV: the GPU writes P010 (10-bit) or NV12 (8-bit) itself.
 set(EMBED_FLAGS_video_yuv_pack_p010 -DYUV_10BIT=1)
+# Rawr 17U fork: RAW video lossless JPEG on the GPU (video/RawVideoGpu.cpp).
+set(RAW_VIDEO_LJ92_COMMON ${CMAKE_CURRENT_SOURCE_DIR}/video/shaders/raw_video_lj92_common.glsl)
+embed_shader(raw_video_lj92_count ${CMAKE_CURRENT_SOURCE_DIR}/video/shaders/raw_video_lj92_count.comp raw_video_lj92_count_spv ${RAW_VIDEO_LJ92_COMMON})
+embed_shader(raw_video_lj92_scan ${CMAKE_CURRENT_SOURCE_DIR}/video/shaders/raw_video_lj92_scan.comp raw_video_lj92_scan_spv ${RAW_VIDEO_LJ92_COMMON})
+embed_shader(raw_video_lj92_emit ${CMAKE_CURRENT_SOURCE_DIR}/video/shaders/raw_video_lj92_emit.comp raw_video_lj92_emit_spv ${RAW_VIDEO_LJ92_COMMON})
 embed_shader(video_yuv_pack_p010 ${CMAKE_CURRENT_SOURCE_DIR}/video/shaders/video_yuv_pack.comp video_yuv_pack_p010_spv)
 set(EMBED_FLAGS_video_yuv_pack_nv12 -DYUV_10BIT=0)
 embed_shader(video_yuv_pack_nv12 ${CMAKE_CURRENT_SOURCE_DIR}/video/shaders/video_yuv_pack.comp video_yuv_pack_nv12_spv)
+# Rawr 17U fork: the front camera box drawn into the encoder buffer (VideoPip).
+set(EMBED_FLAGS_video_pip_p010 -DYUV_10BIT=1)
+embed_shader(video_pip_p010 ${CMAKE_CURRENT_SOURCE_DIR}/video/shaders/video_pip.comp video_pip_p010_spv
+  ${TONEMAP_SHADER_DIR}/color/cst.glsl)
+set(EMBED_FLAGS_video_pip_nv12 -DYUV_10BIT=0)
+embed_shader(video_pip_nv12 ${CMAKE_CURRENT_SOURCE_DIR}/video/shaders/video_pip.comp video_pip_nv12_spv
+  ${TONEMAP_SHADER_DIR}/color/cst.glsl)
+# DUAL: the main picture centred in its half (word copy, P010 and NV12 alike).
+embed_shader(video_pip_shift ${CMAKE_CURRENT_SOURCE_DIR}/video/shaders/video_pip_shift.comp video_pip_shift_spv)
 # 17U fast path: quad demosaic + WB + baked render LUT + P010 in one dispatch.
 foreach(FAST_YUV p010 nv12)
   if(FAST_YUV STREQUAL "p010")
@@ -255,13 +273,22 @@ foreach(FAST_YUV p010 nv12)
     video_fast_yuv_${FAST_YUV}_spv
     ${CMAKE_CURRENT_SOURCE_DIR}/../../../../native/video_pipeline/shaders/video_quad_core.glsl ${RAW_LSC_SHADER}
     ${RAW_CFA_COMMON})
-  # Horizon levelling: turned + zoomed, sub-pixel sampling. Plain stabilisation moves the regular pass's crop.
+  # Sub-pixel 3D homography + rolling-shutter stabilisation (Standard/Strong): compact 2-cell RGB ring.
+  set(EMBED_FLAGS_video_fast_warp_${FAST_YUV} ${EMBED_FLAGS_video_fast_yuv_${FAST_YUV}} -DVIDEO_FAST_WARP=1)
+  embed_shader(video_fast_warp_${FAST_YUV} ${CMAKE_CURRENT_SOURCE_DIR}/video/shaders/video_fast_yuv.comp
+    video_fast_warp_${FAST_YUV}_spv
+    ${CMAKE_CURRENT_SOURCE_DIR}/../../../../native/video_pipeline/shaders/video_quad_core.glsl ${RAW_LSC_SHADER}
+    ${RAW_CFA_COMMON})
+  # Horizon levelling: wider 3-cell RGB ring for ~10 deg roll + zoom.
   set(EMBED_FLAGS_video_fast_turn_${FAST_YUV} ${EMBED_FLAGS_video_fast_yuv_${FAST_YUV}} -DVIDEO_FAST_WARP=1 -DVIDEO_FAST_WARP_TURN=1)
   embed_shader(video_fast_turn_${FAST_YUV} ${CMAKE_CURRENT_SOURCE_DIR}/video/shaders/video_fast_yuv.comp
     video_fast_turn_${FAST_YUV}_spv
     ${CMAKE_CURRENT_SOURCE_DIR}/../../../../native/video_pipeline/shaders/video_quad_core.glsl ${RAW_LSC_SHADER}
     ${RAW_CFA_COMMON})
 endforeach()
+# Stabiliser look-ahead: copies a RAW frame into the app-owned ring (video/VideoLookahead.cpp).
+embed_shader(video_lookahead_copy ${CMAKE_CURRENT_SOURCE_DIR}/video/shaders/video_lookahead_copy.comp video_lookahead_copy_spv)
+embed_shader(video_lookahead_thumb ${CMAKE_CURRENT_SOURCE_DIR}/video/shaders/video_lookahead_thumb.comp video_lookahead_thumb_spv)
 embed_shader(sensor_clip_pack ${CMAKE_CURRENT_SOURCE_DIR}/../../../../native/raw_demosaic/common/shaders/sensor_clip_pack.comp sensor_clip_pack_spv ${RAW_LSC_SHADER} ${RAW_CFA_COMMON})
 embed_shader(replay_tagged_decode ${CMAKE_CURRENT_SOURCE_DIR}/diagnostics/replay/shaders/replay_tagged_decode.comp replay_tagged_decode_spv)
 embed_shader(monitor_raw_state ${CMAKE_CURRENT_SOURCE_DIR}/../../../../native/monitoring_overlays/shaders/raw_state_overlay.comp monitor_raw_state_spv)
@@ -315,6 +342,8 @@ add_subdirectory(../../../../native/gainmap ${CMAKE_CURRENT_BINARY_DIR}/gainmap)
 set(GAINMAP_SHADER_DIR ${CMAKE_CURRENT_SOURCE_DIR}/../../../../native/gainmap/shaders)
 set(EMBED_FLAGS_gainmap --target-env=vulkan1.1 -O)
 embed_shader(gainmap ${GAINMAP_SHADER_DIR}/gainmap.comp gainmap_spv ${RAWR_SHADER_COMMON_DIR}/adaptive_tone.glsl ${TONEMAP_SHADER_DIR}/agx.glsl)
+set(EMBED_FLAGS_gainmap_plain --target-env=vulkan1.1 -O -DGAINMAP_PLAIN=1)
+embed_shader(gainmap_plain ${GAINMAP_SHADER_DIR}/gainmap.comp gainmap_plain_spv ${RAWR_SHADER_COMMON_DIR}/adaptive_tone.glsl ${TONEMAP_SHADER_DIR}/agx.glsl)
 set(EMBED_FLAGS_gainmap_blur --target-env=vulkan1.1 -O)
 embed_shader(gainmap_blur ${GAINMAP_SHADER_DIR}/gainmap_blur.comp gainmap_blur_spv)
 
@@ -405,8 +434,8 @@ target_compile_options(rawrcam_dng_convert PRIVATE -Wall -Wextra -Wpedantic -Wer
 
 add_library(rawrcam_backend_options INTERFACE)
 target_include_directories(rawrcam_backend_options INTERFACE ${GEN} ${CMAKE_CURRENT_SOURCE_DIR} ../../../../native/libjpeg-turbo/src ../../../../native/raw_preview/include ../../../../native/tonemap_engine/include ../../../../native/gainmap/include ../../../../native/spektrafilm/include ../../../../native/raw_denoise/include ../../../../native/image_scopes/include ../../../../native/monitoring_overlays/include ../../../../native/false_color_correction/include ../../../../native/zsl_codec/include ../../../../native/zsl_ring/include ../../../../native/zsl_container/include)
-target_link_libraries(rawrcam_backend_options INTERFACE raw_demosaic::embedded_shaders rawr::post_demosaic rawr::local_tone rawr::capture_sharpening rawr::video_pipeline rawr::raw_ingress rawr::vk_common rawr::shader_common raw_highlight::raw_highlight rawr_tinydng adrenotools raw_preview::raw_preview amaze::amaze rcd::rcd vng4::vng4 dual::dual_demosaic quadfix::quadfix fcc::false_color_correction TonemapEngine::Vulkan Gainmap::Compute spektrafilm::spektrafilm raw_sharpness::raw_sharpness raw_denoise::raw_denoise image_scopes::image_scopes monitoring_overlays::vulkan rawr::zsl_codec rawr::zsl_ring rawr::zsl_container raw_gpu_pipeline raw_multiframe_output  rawrcam_turbojpeg ${VULKAN_LIB} ${ANDROID_LIB} ${LOG_LIB} ${MEDIA_LIB} ${AAUDIO_LIB} ${CAMERA2NDK_LIB} ${EGL_LIB} ${GLES3_LIB} ${CMAKE_DL_LIBS})
-add_custom_target(rawrcam_shader_headers DEPENDS ${dcp_HDR} ${raw_preview_HDR} ${raw_preview_cfa_state_HDR} ${raw_preview_highlight_guide_seed_HDR} ${raw_preview_highlight_guide_control_HDR} ${raw_preview_highlight_guide_propagate_HDR} ${raw_preview_highlight_guide_smooth_HDR} ${raw_preview_highlight_apply_HDR} ${raw_preview_coloropp_HDR} ${raw_preview_coloropp_tone_HDR} ${raw_zsl_codec_analyze_HDR} ${raw_zsl_codec_pack_HDR} ${raw_zsl_codec_verify_HDR} ${raw_zsl_codec_decode_HDR} ${monitor_raw_state_HDR} ${monitor_focus_HDR} ${monitor_false_color_HDR} ${monitor_tonemap_shadow_HDR} ${monitor_combined_HDR} ${tonemap_HDR} ${tonemap_video_linear_HDR} ${tonemap_video_rgba8_HDR} ${tonemap_video_rgb10a2_HDR} ${tonemap_video_linear_texture_HDR} ${tonemap_video_rgba8_texture_HDR} ${tonemap_video_rgb10a2_texture_HDR} ${video_yuv_pack_p010_HDR} ${video_yuv_pack_nv12_HDR} ${video_fast_yuv_p010_HDR} ${video_fast_yuv_nv12_HDR} ${video_fast_turn_p010_HDR} ${video_fast_turn_nv12_HDR} ${tonemap_video_linear_usertex_HDR} ${tonemap_video_linear_userlinear_HDR} ${tonemap_video_rgba8_usertex_HDR} ${tonemap_video_rgba8_userlinear_HDR} ${tonemap_video_rgb10a2_usertex_HDR} ${tonemap_video_rgb10a2_userlinear_HDR} ${video_demosaic_HDR} ${film_input_HDR} ${film_exposure_HDR} ${film_develop_HDR} ${film_grain_HDR} ${film_dir_HDR} ${film_halation_HDR} ${film_diffusion_HDR} ${film_scanner_HDR} ${film_printscan_HDR} ${film_output_HDR} ${film_output_half_HDR} ${film_boost_milestone_HDR} ${film_glow_ratio_HDR} ${sensor_clip_pack_HDR} ${replay_tagged_decode_HDR} ${present_vert_HDR} ${present_frag_HDR} ${encoder_ab_pattern_HDR} ${raw_integrity_probe_HDR} ${raw_zero_copy_full_compare_HDR} ${raw_zero_copy_paths_HDR} ${raw_zero_copy_external_compare_HDR} ${raw_zero_copy_buffer_preview_HDR} ${raw_zero_copy_buffer_import_HDR} ${diagnostic_linear_pattern_HDR} ${diagnostic_tone_pattern_HDR} ${diagnostic_raw_copy_HDR} ${diagnostic_raw_storage_viz_HDR} ${diagnostic_raw_sampled_viz_HDR} ${gainmap_HDR} ${gainmap_blur_HDR})
+target_link_libraries(rawrcam_backend_options INTERFACE raw_demosaic::embedded_shaders rawr::post_demosaic rawr::local_tone rawr::capture_sharpening rawr::video_pipeline rawr::raw_ingress rawr::vk_common rawr::shader_common raw_highlight::raw_highlight rawr_tinydng adrenotools raw_preview::raw_preview amaze::amaze rcd::rcd vng4::vng4 dual::dual_demosaic quadfix::quadfix fcc::false_color_correction TonemapEngine::Vulkan Gainmap::Compute spektrafilm::spektrafilm raw_sharpness::raw_sharpness raw_denoise::raw_denoise image_scopes::image_scopes monitoring_overlays::vulkan rawr::zsl_codec rawr::zsl_ring rawr::zsl_container raw_gpu_pipeline raw_multiframe_output raw_align_cpu rawrcam_turbojpeg ${VULKAN_LIB} ${ANDROID_LIB} ${LOG_LIB} ${MEDIA_LIB} ${AAUDIO_LIB} ${CAMERA2NDK_LIB} ${EGL_LIB} ${GLES3_LIB} ${CMAKE_DL_LIBS})
+add_custom_target(rawrcam_shader_headers DEPENDS ${gainmap_fit_HDR} ${raw_video_lj92_count_HDR} ${raw_video_lj92_scan_HDR} ${raw_video_lj92_emit_HDR} ${dcp_HDR} ${raw_preview_HDR} ${raw_preview_cfa_state_HDR} ${raw_preview_highlight_guide_seed_HDR} ${raw_preview_highlight_guide_control_HDR} ${raw_preview_highlight_guide_propagate_HDR} ${raw_preview_highlight_guide_smooth_HDR} ${raw_preview_highlight_apply_HDR} ${raw_preview_coloropp_HDR} ${raw_preview_coloropp_tone_HDR} ${raw_zsl_codec_analyze_HDR} ${raw_zsl_codec_pack_HDR} ${raw_zsl_codec_verify_HDR} ${raw_zsl_codec_decode_HDR} ${monitor_raw_state_HDR} ${monitor_focus_HDR} ${monitor_false_color_HDR} ${monitor_tonemap_shadow_HDR} ${monitor_combined_HDR} ${tonemap_HDR} ${tonemap_video_linear_HDR} ${tonemap_video_rgba8_HDR} ${tonemap_video_rgb10a2_HDR} ${tonemap_video_linear_texture_HDR} ${tonemap_video_rgba8_texture_HDR} ${tonemap_video_rgb10a2_texture_HDR} ${video_yuv_pack_p010_HDR} ${video_yuv_pack_nv12_HDR} ${video_pip_p010_HDR} ${video_pip_nv12_HDR} ${video_pip_shift_HDR} ${video_fast_yuv_p010_HDR} ${video_fast_yuv_nv12_HDR} ${video_fast_turn_p010_HDR} ${video_fast_turn_nv12_HDR} ${video_fast_warp_p010_HDR} ${video_fast_warp_nv12_HDR} ${video_lookahead_copy_HDR} ${video_lookahead_thumb_HDR} ${tonemap_video_linear_usertex_HDR} ${tonemap_video_linear_userlinear_HDR} ${tonemap_video_rgba8_usertex_HDR} ${tonemap_video_rgba8_userlinear_HDR} ${tonemap_video_rgb10a2_usertex_HDR} ${tonemap_video_rgb10a2_userlinear_HDR} ${video_demosaic_HDR} ${film_input_HDR} ${film_exposure_HDR} ${film_develop_HDR} ${film_grain_HDR} ${film_dir_HDR} ${film_halation_HDR} ${film_diffusion_HDR} ${film_scanner_HDR} ${film_printscan_HDR} ${film_output_HDR} ${film_output_half_HDR} ${film_boost_milestone_HDR} ${film_glow_ratio_HDR} ${sensor_clip_pack_HDR} ${replay_tagged_decode_HDR} ${present_vert_HDR} ${present_frag_HDR} ${encoder_ab_pattern_HDR} ${raw_integrity_probe_HDR} ${raw_zero_copy_full_compare_HDR} ${raw_zero_copy_paths_HDR} ${raw_zero_copy_external_compare_HDR} ${raw_zero_copy_buffer_preview_HDR} ${raw_zero_copy_buffer_import_HDR} ${diagnostic_linear_pattern_HDR} ${diagnostic_tone_pattern_HDR} ${diagnostic_raw_copy_HDR} ${diagnostic_raw_storage_viz_HDR} ${diagnostic_raw_sampled_viz_HDR} ${gainmap_HDR} ${gainmap_plain_HDR} ${gainmap_blur_HDR})
 
 function(rawrcam_module name)
   cmake_parse_arguments(MODULE "" "DIRECTORY" "DEPENDS;SOURCES" ${ARGN})
@@ -448,8 +477,19 @@ add_library(rawrcam_native SHARED
   jni/VideoDownscaleProbeJni.cpp
   jni/AudioInputJni.cpp
   jni/NativeAvRecorderJni.cpp
+  jni/FrontPipJni.cpp
   jni/JavaBackendSpikeJni.cpp
+  jni/RawVideoJni.cpp
+  video/RawVideoWriter.cpp
+  video/RawVideoConvert.cpp
+  video/RawVideoGpu.cpp
 )
+# Rawr 17U fork: RAW video uses tinydng (the first frame verified by decoding it; the CinemaDNG converter).
+target_include_directories(rawrcam_native PRIVATE ../../../../native/tinydng)
+target_link_libraries(rawrcam_native PRIVATE rawr_tinydng)
+set_source_files_properties(video/RawVideoWriter.cpp video/RawVideoConvert.cpp video/RawVideoGpu.cpp PROPERTIES COMPILE_OPTIONS "-O3")
+# Rawr 17U fork: RAW video DNGs carry the lens distortion as WarpRectilinear (geometry/LensDistortion.cpp).
+target_link_libraries(rawrcam_native PRIVATE rawrcam_geometry)
 target_link_libraries(rawrcam_native PRIVATE rawrcam_backend_options rawrcam_dng_convert rawrcam_camera rawrcam_capture rawrcam_color rawrcam_develop rawrcam_diagnostics_logging rawrcam_encoding rawrcam_monitoring rawrcam_renderer rawrcam_session rawrcam_tonemap rawrcam_video rawrcam_vulkan)
 add_dependencies(rawrcam_native rawrcam_shader_headers)
 # libadrenotools owns its runtime hook targets. Do not name those private
@@ -459,7 +499,7 @@ add_dependencies(rawrcam_native rawrcam_shader_headers)
 
 # CPU image loops must remain optimized in debug builds used for device validation.
 set_source_files_properties(renderer/LinearResample.cpp renderer/DngSource.cpp renderer/SceneKeyMeter.cpp renderer/RendererEngine.cpp
-  jni/RendererJni.cpp PROPERTIES COMPILE_OPTIONS "-O3")
+  jni/RendererJni.cpp jni/LoficJni.cpp PROPERTIES COMPILE_OPTIONS "-O3")
 
 # The UltraHDR writer runs the adaptive map fit over 12.5M full-res texels
 # (histogram + shoulder + knee) on the save path. At -O0 that is ~2.6s on

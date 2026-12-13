@@ -70,6 +70,15 @@ struct RawrAeConfig {
     int metering = 0;  // rawr_ae::Metering id
 };
 
+struct CameraProfileLens {
+    std::string id;
+    std::string label;
+    std::string cameraId;
+    std::string physicalCameraId;
+    // Rawr 17U fork: optical group (lenses on the same physical optics).
+    std::string group;
+};
+
 struct CameraControlCapabilities {
     uint64_t generation = 0;
     std::string cameraId;
@@ -83,11 +92,12 @@ struct CameraControlCapabilities {
     // Same above 30 fps (image.cropEdgesHighFps, max with cropEdges): Open Gate at 60 fps.
     int32_t keptWidthHighFps = 0;
     int32_t keptHeightHighFps = 0;
-    // Active camera profile and its UI lenses as (lensId, label).
+    // Rawr 17U fork: the row past the last image row (the HAL pads the bottom; above 30 fps more), for RAW video.
+    int32_t keptRowsEnd = 0;
+    int32_t keptRowsEndHighFps = 0;
+    // Active camera profile and the route used by each of its lenses (Rawr 17U fork: with its optical group).
     std::string cameraProfileId;
-    std::vector<std::pair<std::string, std::string>> profileLenses;
-    // Optical group per profileLenses entry (same order): lenses on the same physical optics.
-    std::vector<std::string> profileLensGroups;
+    std::vector<CameraProfileLens> profileLenses;
 
     int32_t sensitivityMin = 0;
     int32_t sensitivityMax = 0;
@@ -153,6 +163,9 @@ struct CameraControlCapabilities {
     // the uncalibrated gains inverse.
     metadata::StaticColorCalibration wbDisplayCalibration{};
     bool tapAfSupported = false;
+    // The lens advertises CONTINUOUS_VIDEO: video mode uses it instead of
+    // CONTINUOUS_PICTURE, whose fast sweeps show as hunting in a recording.
+    bool continuousVideoAfSupported = false;
     // A tap's focus holds until the next tap instead of returning to continuous
     // AF after a dwell: on vivo-gated routes the AUTO -> continuous switch in a
     // dim scene crashes the X300 Ultra camera provider (vivo's camera never
@@ -168,6 +181,9 @@ struct CameraControlCapabilities {
     // Stills save DNG only: a JPEG develop of a 200 MP full-size still
     // doesn't fit in memory.
     bool dngOnly = false;
+    // Rawr 17U fork: the lens streams a wide RAW (16:9, e.g. the 17U's Front DAG at 4096x2304), so its Full photo is
+    // wide too and the capture screen frames it like a 16:9 photo (full width) instead of inside the 3:4 box.
+    bool wideRaw = false;
     // The lens's session never delivered a frame and recovery gave up; the
     // camera is stopped until a lens or profile switch.
     bool lensUnavailable = false;
@@ -190,8 +206,17 @@ struct CameraControlCapabilities {
 struct CameraControlState {
     CameraControlCapabilities capabilities;
     ExposureControlMode exposureMode = ExposureControlMode::Auto;
+    // Flash (from apos-fandango's rawr-xiaomi14u) (Dec 5): 0 off, 1 auto, 2 on (stills: the camera's AE runs its flash modes and meters with a
+    // pre-flash; M fires FLASH_MODE_SINGLE on the still), 3 torch (video).
+    uint8_t flashMode = 0;
+    // Auto / On run the camera's flash AE only from the press to the still (Dec 5 test: with it on the repeating
+    // request the 0.5x and 3x viewfinders hunted).
+    int32_t flashTorchLevel = 0;
+    bool flashSequence = false;
     FocusControlMode focusMode = FocusControlMode::Continuous;
     bool tapAfActive = false;
+    // A continuous-AF tap past its dwell whose area AF still follows (faces do not take it over).
+    bool tapKept = false;
     uint64_t focusRequestId = 0;
     bool spotAeActive = false;
     // Snapshot projection of native cadence/angle intent, copied under the
@@ -314,6 +339,10 @@ struct CameraControlState {
     // viewfinder holds the lens at the pre-still distance (diopters) for a few frames: a remosaic still
     // switches the sensor mode and the HAL resets the lens, so continuous AF hunted from infinity.
     std::optional<float> viewfinderFocusHold;
+    // X14U (Nov 29): AF-L held by distance (diopters). On the combined camera 0 (1x DCG / other apertures, 0.5x) the
+    // Xiaomi driver lets go of AF_MODE_AUTO after ~3-4 s and refocuses; once the lock has focused, the lens is held
+    // with AF off at the distance it reported. Cleared by a new tap or a focus mode change (invalidateFocus).
+    std::optional<float> afLockHoldDiopters;
     // Camera2 CONTROL_POST_RAW_SENSITIVITY_BOOST result (100 == 1x).
     // Copied per repeating CaptureResult alongside appliedSensitivity so the
     // monitor can show the boost multiplier; null before the first result.

@@ -245,19 +245,26 @@ vec4 sampleSource(int x, int y) {
   return loadSourcePixel(sy * params.width + sx);
 }
 
+// Grain layer buffers are component-planar (plane = working width x height):
+// a warp's neighbouring pixels then hit consecutive floats, instead of a
+// 9-float (36-byte) stride per pixel. Values are unchanged.
+uint layerIndex(uint pixel, uint component) {
+  return component * (params.width * params.height) + pixel;
+}
+
 float sampleLayerA(int x, int y, uint component) {
   const uint sx = clampX(x);
   const uint sy = clampY(y);
-  return grainLayerA[(sy * params.width + sx) * 9u + component];
+  return grainLayerA[layerIndex(sy * params.width + sx, component)];
 }
 
 float sampleLayerB(int x, int y, uint component) {
   const uint sx = clampX(x);
   const uint sy = clampY(y);
   if (gSliceMode != 0u) {
-    return grainLayerB[(sy * params.width + sx) * 3u + (component - gSliceBase)];
+    return grainLayerB[layerIndex(sy * params.width + sx, component - gSliceBase)];
   }
-  return grainLayerB[(sy * params.width + sx) * 9u + component];
+  return grainLayerB[layerIndex(sy * params.width + sx, component)];
 }
 
 vec4 sampleMicroA(int x, int y) {
@@ -744,15 +751,15 @@ vec3 resolveGrainSynthesisDensity(uint index) {
   vec3 density = vec3(0.0);
   if (u(kFrameIntGrainSynthesisLayered) == 0u) {
     density = vec3(
-      max(grainLayerA[index * 9u], 0.0),
-      max(grainLayerA[index * 9u + 1u], 0.0),
-      max(grainLayerA[index * 9u + 2u], 0.0)
+      max(grainLayerA[layerIndex(index, 0u)], 0.0),
+      max(grainLayerA[layerIndex(index, 1u)], 0.0),
+      max(grainLayerA[layerIndex(index, 2u)], 0.0)
     );
   } else {
     for (uint layer = 0u; layer < 3u; ++layer) {
-      density.r += max(grainLayerA[index * 9u + layer * 3u], 0.0);
-      density.g += max(grainLayerA[index * 9u + layer * 3u + 1u], 0.0);
-      density.b += max(grainLayerA[index * 9u + layer * 3u + 2u], 0.0);
+      density.r += max(grainLayerA[layerIndex(index, layer * 3u)], 0.0);
+      density.g += max(grainLayerA[layerIndex(index, layer * 3u + 1u)], 0.0);
+      density.b += max(grainLayerA[layerIndex(index, layer * 3u + 2u)], 0.0);
     }
   }
   density *= max(loadMicroAPixel(index).rgb, vec3(0.0));
@@ -1074,7 +1081,7 @@ void main() {
     const uint component = gid3.z;
     const uint layer = component / 3u;
     const uint channel = component - layer * 3u;
-    grainLayerA[index * 9u + component] = productionLayerParticleDensity(
+    grainLayerA[layerIndex(index, component)] = productionLayerParticleDensity(
       loadSourcePixel(index).rgb,
       layer,
       channel,
@@ -1088,7 +1095,7 @@ void main() {
     if (gid3.z >= 9u) {
       return;
     }
-    grainLayerA[index * 9u + gid3.z] = grainSynthesisLayerFromDensity(gid3, baseSeed);
+    grainLayerA[layerIndex(index, gid3.z)] = grainSynthesisLayerFromDensity(gid3, baseSeed);
     return;
   }
 
@@ -1096,7 +1103,7 @@ void main() {
     if (gid3.z >= 9u) {
       return;
     }
-    grainLayerB[index * 9u + gid3.z] = layerBlurX(gid3, true);
+    grainLayerB[layerIndex(index, gid3.z)] = layerBlurX(gid3, true);
     return;
   }
 
@@ -1104,7 +1111,7 @@ void main() {
     if (gid3.z >= 9u) {
       return;
     }
-    grainLayerA[index * 9u + gid3.z] = layerBlurY(gid3, false);
+    grainLayerA[layerIndex(index, gid3.z)] = layerBlurY(gid3, false);
     return;
   }
 
@@ -1118,7 +1125,7 @@ void main() {
     }
     uvec3 g = gid3;
     g.z = componentX;
-    grainLayerB[index * 3u + gid3.z] = layerBlurX(g, true);
+    grainLayerB[layerIndex(index, gid3.z)] = layerBlurX(g, true);
     return;
   }
 
@@ -1132,7 +1139,7 @@ void main() {
     }
     uvec3 g = gid3;
     g.z = componentY;
-    grainLayerA[index * 9u + componentY] = layerBlurY(g, false);
+    grainLayerA[layerIndex(index, componentY)] = layerBlurY(g, false);
     return;
   }
 
@@ -1173,9 +1180,9 @@ void main() {
     const vec4 source = loadSourcePixel(index);
     if (u(kFrameIntGrainSublayersEnabled) == 0u) {
       storeDestinationPixel(index, vec4(
-        max(grainLayerA[index * 9u], 0.0),
-        max(grainLayerA[index * 9u + 1u], 0.0),
-        max(grainLayerA[index * 9u + 2u], 0.0),
+        max(grainLayerA[layerIndex(index, 0u)], 0.0),
+        max(grainLayerA[layerIndex(index, 1u)], 0.0),
+        max(grainLayerA[layerIndex(index, 2u)], 0.0),
         source.a
       ));
       return;
@@ -1183,9 +1190,9 @@ void main() {
     const vec3 densityMin = vec3(channelDensityMin(0u), channelDensityMin(1u), channelDensityMin(2u));
     vec3 density = vec3(0.0);
     for (uint layer = 0u; layer < 3u; ++layer) {
-      density.r += grainLayerA[index * 9u + layer * 3u];
-      density.g += grainLayerA[index * 9u + layer * 3u + 1u];
-      density.b += grainLayerA[index * 9u + layer * 3u + 2u];
+      density.r += grainLayerA[layerIndex(index, layer * 3u)];
+      density.g += grainLayerA[layerIndex(index, layer * 3u + 1u)];
+      density.b += grainLayerA[layerIndex(index, layer * 3u + 2u)];
     }
     density *= loadMicroAPixel(index).rgb;
     storeDestinationPixel(index, vec4(max(density - densityMin, vec3(0.0)), source.a));

@@ -13,7 +13,8 @@ namespace rawrcam::video {
 // reserved u8; a frame PBU (type 1-2, 25-27) starts with frame_info (12 bytes), reserved u8, then the bits
 // color_description_present_flag u1, color_primaries u8, transfer_characteristics u8, matrix_coefficients u8,
 // full_range_flag u1. Returns the number of frame headers rewritten.
-inline int apvLogAccessUnitInPlace(uint8_t* data, size_t size) noexcept {
+inline int apvLogAccessUnitInPlace(uint8_t* data, size_t size, uint8_t primaries = 2, uint8_t transfer = 2,
+                                   uint8_t matrix = 1) noexcept {
     const auto be32 = [](const uint8_t* p) {
         return (uint32_t(p[0]) << 24) | (uint32_t(p[1]) << 16) | (uint32_t(p[2]) << 8) | uint32_t(p[3]);
     };
@@ -39,8 +40,9 @@ inline int apvLogAccessUnitInPlace(uint8_t* data, size_t size) noexcept {
         const bool frame = (type >= 1 && type <= 2) || (type >= 25 && type <= 27);
         const size_t flags = pbu + 4 + 12 + 1;  // after pbu_header, frame_info and reserved_zero_8bits
         if (frame && flags + 4 <= pbu + pbuSize && (data[flags] & 0x80u)) {
-            putBits(flags, 1, 2, 8);  // color_primaries: unspecified
-            putBits(flags, 9, 2, 8);  // transfer_characteristics: unspecified
+            putBits(flags, 1, primaries, 8);  // color_primaries: unspecified (LOG) or BT.2020 (HLG)
+            putBits(flags, 9, transfer, 8);   // transfer_characteristics: unspecified (LOG) or HLG
+            putBits(flags, 17, matrix, 8);    // matrix_coefficients: BT.709 (LOG) or BT.2020 (HLG/PQ, Rawr 17U fork)
             ++rewritten;
         }
         pos = pbu + pbuSize;
@@ -54,7 +56,8 @@ inline int apvLogAccessUnitInPlace(uint8_t* data, size_t size) noexcept {
 // level_idc u8, band_idc u8, frame_width u32, frame_height u32, chroma_format_idc and bit_depth_minus8 (u8),
 // capture_time_distance u8, color_primaries u8, transfer_characteristics u8, matrix_coefficients u8,
 // full_range_flag u8 (layout read from the 17 Ultra encoder's record). Returns the number of entries rewritten.
-inline int apvLogConfigInPlace(uint8_t* data, size_t size) noexcept {
+inline int apvLogConfigInPlace(uint8_t* data, size_t size, uint8_t primaries = 2, uint8_t transfer = 2,
+                               uint8_t matrix = 1) noexcept {
     if (size < 2 || data[0] != 1) return 0;
     size_t pos = 2;
     int rewritten = 0;
@@ -67,8 +70,9 @@ inline int apvLogConfigInPlace(uint8_t* data, size_t size) noexcept {
             pos += 14;  // flags .. capture_time_distance
             if (color) {
                 if (pos + 4 > size) return rewritten;
-                data[pos] = 2;      // color_primaries: unspecified
-                data[pos + 1] = 2;  // transfer_characteristics: unspecified
+                data[pos] = primaries;     // color_primaries: unspecified (LOG) or BT.2020 (HLG)
+                data[pos + 1] = transfer;  // transfer_characteristics: unspecified (LOG) or HLG
+                data[pos + 2] = matrix;    // matrix_coefficients: BT.709 (LOG) or BT.2020 (HLG/PQ)
                 pos += 4;
                 ++rewritten;
             }

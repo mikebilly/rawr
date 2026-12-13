@@ -615,7 +615,7 @@ struct Args {
     std::string spv, out, inputFile, rawOutput, referenceShader;
     std::array<float, 9> cameraMatrix{{CAM[0], CAM[1], CAM[2], CAM[3], CAM[4], CAM[5], CAM[6], CAM[7], CAM[8]}};
     uint32_t outputBits = 8, renderTransform = 0, outputGamut = 0, outputTransfer = 1;
-    bool neutralTexture = false, userTexture = false, videoMonitor = false;
+    bool neutralTexture = false, userTexture = false, videoMonitor = false, specialize = false;
     float highlightCompression = 0, highlightGain = 1, exposureEV = 0;
     // Blacks, Shadows, Contrast, Midtones, Highlights, Whites, Saturation, Vibrance (UI -100..+100).
     std::array<float, 8> tone{};
@@ -680,6 +680,7 @@ Args args(int ac, char** av) {
         else if (k == "--output-bits") a.outputBits = std::stoul(val());
         else if (k == "--user-texture") { a.userTexture = true; a.neutralTexture = true; }
         else if (k == "--neutral-texture") a.neutralTexture = true;
+        else if (k == "--specialize") a.specialize = true;
         else if (k == "--video-monitor") a.videoMonitor = true;
         else if (k == "--highlight-compression") a.highlightCompression = std::stof(val());
         else if (k == "--highlight-gain") a.highlightGain = std::stof(val());
@@ -835,6 +836,7 @@ int main(int argc, char** argv) {
         ci.maxFramesInFlight = 1;
         ci.outputFormat = outputFormat;
         ci.neutralLutTexture = a.neutralTexture;
+        ci.specializeRenderPath = a.specialize;
         ci.userLutTexture = a.userTexture;
         ci.lutUploadQueue = c.q;
         ci.lutUploadQueueFamily = c.qf;
@@ -850,6 +852,7 @@ int main(int argc, char** argv) {
             referenceInfo.shaderSpirvBytes = referenceWords.size() * sizeof(uint32_t);
             referenceInfo.neutralLutTexture = false;
             referenceInfo.userLutTexture = false;
+            referenceInfo.specializeRenderPath = false;
             referenceEngine = std::make_unique<TonemapEngine>(referenceInfo);
         }
         TonemapParams p = tonemap::TonemapPresets::NeutralBaseline().params;

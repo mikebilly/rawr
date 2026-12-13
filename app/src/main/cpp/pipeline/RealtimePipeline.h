@@ -35,7 +35,9 @@ class RealtimePipeline final : public RealtimeResources {
     bool configureCamera(uint64_t generation, const metadata::CameraContextMetadata& metadata);
     bool setColorRenderProfile(tonemap_integration::ColorRenderProfile profile, std::string importedProfileId);
     void setScopeDeviceRotationDegrees(int rotation);
-    void ensureMultiframeBridge();
+    // Allocates the multiframe bridge images. frameNeedsIt: a frame without an import buffer asked for them;
+    // otherwise (multiframe switched on) they are skipped while the ring fills from import buffers.
+    void ensureMultiframeBridge(bool frameNeedsIt = false);
     // Camera retired, GPU idle and slots fenced by the caller. Keep capture
     // workers independent while dropping viewfinder-only allocations.
     void releaseIdlePreviewResources() noexcept;
@@ -61,6 +63,7 @@ class RealtimePipeline final : public RealtimeResources {
     }
 
    private:
+    bool ringSkipsBridge() const;
     bool configureGeometry(uint64_t generation, uint32_t width, uint32_t height, uint32_t cfa, uint32_t cfaBlock,
                            uint32_t cfaQuality,
                            const std::array<float, 4>& black, float white, int sensorOrientationDegrees);

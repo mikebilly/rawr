@@ -40,5 +40,7 @@ void applyPreviewRequestDefaults(CameraRequest* request, const metadata::CameraC
 CameraSessionCadenceApplyResult applyCameraSessionCadence(CameraRequest* request, const CameraControlState& state);
 CameraControlApplyResult applyCameraControlState(CameraRequest* request, const CameraControlState& state,
                                                  const CameraMeteringRequest& metering);
+// The continuous AF mode: CONTINUOUS_VIDEO in video mode when the lens offers it, else CONTINUOUS_PICTURE.
+uint8_t continuousAfMode(const CameraControlState& state);
 
 }  // namespace rawrcam::camera

@@ -1,6 +1,10 @@
 package com.rawr.camera.settings.ui
 
 import androidx.compose.runtime.Composable
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.mutableStateOf
+import com.rawr.camera.storage.launchPicker
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
@@ -47,18 +51,36 @@ internal fun VideoEncoderSettings(state: SettingsUiState, dispatch: SettingsDisp
             val apvSupported = remember { com.rawr.camera.video.VideoCodecSettings.hasHardwareApvEncoder() }
             val codecs = VideoCodecSettings
             val apvOn = apvSupported && codecs.codec == VideoCodecSettings.Codec.Apv
-            if (apvSupported) {
+            val rawOn = codecs.codec == VideoCodecSettings.Codec.Raw
+            run {
                 SettingDivider()
                 SettingsRow(
                     "Codec",
                     value = codecs.codec.label,
-                    supportingText = "APV (Advanced Professional Video): 4:2:2 10-bit, every frame a key frame, on this " +
-                        "phone's hardware encoder - for grading and editing. " +
-                        "Files are large (4K60 about 14 GB a minute) and open in DaVinci Resolve, FFmpeg and Klipp."
+                    supportingText = (if (apvSupported) "APV (Advanced Professional Video): 4:2:2 10-bit, every frame " +
+                        "a key frame, on this phone's hardware encoder - for grading and editing. Files are large " +
+                        "(4K60 about 14 GB a minute) and open in DaVinci Resolve, FFmpeg and Klipp.\n" else "") +
+                        (if (codecs.hasHardwareDolbyVisionEncoder()) "DV (testing): Dolby Vision 8.4 - HEVC with an HLG " +
+                            "picture plus the phone encoder's Dolby Vision data; players without Dolby Vision show the " +
+                            "HLG. Picking DV turns LOG on with HLG ODRT (or HDR HLG if in use); turning LOG off or " +
+                            "picking another profile goes back to HEVC.\n" else "") +
+                        "RAW (testing): the sensor's frames as the lens reads them (Open Gate on a 4:3 lens), " +
+                        "losslessly compressed, with the sound, to one .rraw file in Documents/Rawr RAW - about " +
+                        "11 GB a minute at 4096x3072 30 fps. At 60 fps it records 3408x2560 (the 4:3 Open Gate area of the " +
+                        "60 fps sensor mode), about 17 GB a minute: the phone's storage keeps up for about 2 minutes in a row, " +
+                        "then needs a few minutes' pause (BUFFER next to REC warns before frames are lost). 30 fps keeps up: " +
+                        "a 20-minute take (205 GB) lost no frame. " +
+                        "Convert a clip to CinemaDNG (a folder of DNGs and a WAV) below."
                 )
-                CompactChoiceRow(VideoCodecSettings.Codec.entries, codecs.codec, { it.label }) { codecs.setCodec(context, it) }
+                CompactChoiceRow(VideoCodecSettings.available(), codecs.codec, { it.label }) { codecs.setCodec(context, it) }
             }
-            if (apvOn) {
+            if (rawOn) {
+                SettingDivider()
+                SettingsRow("RAW video", value = "Lossless JPEG (LJ92), no bitrate to set",
+                    supportingText = "The bit depth, bitrate, LOG and look settings below are for HEVC and APV; " +
+                        "RAW keeps the sensor data as it is.")
+                RawVideoConvertRows()
+            } else if (apvOn) {
                 SettingDivider()
                 SettingsRow(
                     "APV bitrate",
@@ -132,7 +154,10 @@ internal fun VideoEncoderSettings(state: SettingsUiState, dispatch: SettingsDisp
             }
         }
         RecordingDndGroup()
+        FrontCameraGroup()
+        ShutterReadoutGroup()
         StabilisationGroup()
+        if (com.rawr.camera.BuildConfig.DEBUG) StabilisationLabGroup()
         SettingsGroup(
             title = "Motion data",
             description = "For stabilising in Gyroflow afterwards. With OIS on, the lens moves on its own and the result " +
@@ -143,7 +168,7 @@ internal fun VideoEncoderSettings(state: SettingsUiState, dispatch: SettingsDisp
                 checked = encoder.gyroflowLog,
                 supportingText = "Records the gyroscope and accelerometer (about 200 Hz) into a .gcsv file named like the " +
                     "video. Videos in DCIM get it in Download/RAWR/Gyroflow; in a folder you picked it sits beside " +
-                    "the video, where Gyroflow loads it by itself.",
+                    "the video, where Gyroflow loads it by itself. RAW video: beside the .rraw, and in its CinemaDNG folder.",
                 testTag = SettingsTestTags.row("VideoEncoder", "gyroflow_log")
             ) { set(encoder.copy(gyroflowLog = it)) }
         }
@@ -204,6 +229,44 @@ internal fun VideoEncoderSettings(state: SettingsUiState, dispatch: SettingsDisp
     }
 }
 
+/** Rawr 17U fork: the video shutter read as a speed (default) or as an angle (itzdfplayer's request). */
+@Composable
+private fun ShutterReadoutGroup() {
+    val context = androidx.compose.ui.platform.LocalContext.current
+    androidx.compose.runtime.remember { com.rawr.camera.settings.model.VideoShutterDisplaySettings.load(context) }
+    SettingsGroup(title = "Shutter") {
+        SettingsSwitchRow(
+            title = "Shutter as an angle",
+            checked = com.rawr.camera.settings.model.VideoShutterDisplaySettings.showAngle,
+            supportingText = "In video the shutter reads as an angle (180° is half the frame time) instead of a " +
+                "speed (1/48 at 24 fps). The choices are the same.",
+            testTag = SettingsTestTags.row("VideoEncoder", "shutter_angle")
+        ) { com.rawr.camera.settings.model.VideoShutterDisplaySettings.update(it) }
+    }
+}
+
+/** Rawr 17U fork: the FRONT button beside the record button (FrontPip): the front camera in the video. */
+@Composable
+private fun FrontCameraGroup() {
+    val context = androidx.compose.ui.platform.LocalContext.current
+    androidx.compose.runtime.remember { com.rawr.camera.video.FrontPip.load(context) }
+    SettingsGroup(
+        title = "Front camera",
+        description = "The front camera recorded inside the video at the same time, as the stock camera's dual video: " +
+            "PIP, a box in the top right corner, or DUAL, half the picture. HEVC and APV, not RAW video. The scopes " +
+            "are hidden while it is on."
+    ) {
+        SettingsSwitchRow(
+            title = "FRONT button",
+            checked = com.rawr.camera.video.FrontPip.buttonEnabled,
+            supportingText = "Shows a FRONT button beside the record button: a tap changes OFF, PIP and DUAL.",
+            testTag = SettingsTestTags.row("VideoEncoder", "front_camera_button")
+        ) {
+            com.rawr.camera.video.FrontPip.setButtonEnabled(context, it)
+        }
+    }
+}
+
 /** 17U: Do Not Disturb for the length of a recording. */
 @Composable
 private fun RecordingDndGroup() {
@@ -240,6 +303,128 @@ private fun RecordingDndGroup() {
     }
 }
 
+/** Debug builds: the experimental stabiliser parts, switchable without adb (geometry/StabilizerTuning.h). */
+@Composable
+private fun StabilisationLabGroup() {
+    val context = androidx.compose.ui.platform.LocalContext.current
+    var lab by androidx.compose.runtime.remember {
+        androidx.compose.runtime.mutableStateOf(com.rawr.camera.video.StabilizerSensor.lab(context))
+    }
+    var effective by androidx.compose.runtime.remember {
+        androidx.compose.runtime.mutableStateOf<com.rawr.camera.video.StabilizerSensor.Companion.Lab?>(null)
+    }
+    androidx.lifecycle.compose.LifecycleResumeEffect(Unit) {
+        com.rawr.camera.video.StabilizerSensor.pushLab(context)
+        effective = com.rawr.camera.video.StabilizerSensor.effectiveLab(context)
+        onPauseOrDispose { }
+    }
+    fun update(next: com.rawr.camera.video.StabilizerSensor.Companion.Lab) {
+        lab = next
+        com.rawr.camera.video.StabilizerSensor.setLab(context, next)
+        effective = com.rawr.camera.video.StabilizerSensor.effectiveLab(context)
+    }
+    val used = effective
+    SettingsGroup(
+        title = "Stabilisation lab",
+        description = "Test build only. Experimental parts of the gyro stabilisation and video exposure, for " +
+            "comparing clips. " +
+            "Stabiliser values are fixed for each recording when it starts." +
+            if (used != null && used != lab) " Some values are overridden by adb (debug.rawr.stab_* or " +
+                "video_ae_fast properties): " +
+                "the stabiliser uses ${labSummary(used)}." else ""
+    ) {
+        SettingsSwitchRow(
+            title = "Wide roll correction",
+            checked = lab.wideRoll,
+            supportingText = "Without Level horizon, lets the frame counter-rotate up to about 4.6 degrees " +
+                "instead of about 1.1, so walking sway is removed. Off is the previous behaviour.",
+            testTag = SettingsTestTags.row("VideoEncoder", "stab_lab_wide_roll")
+        ) { update(lab.copy(wideRoll = it)) }
+        SettingDivider()
+        SettingsRow(
+            "Look-ahead",
+            value = if (lab.lookaheadFrames == 0) "Off" else "${lab.lookaheadFrames} frames",
+            supportingText = "Smooths each frame with the motion of the next 0.15 s, like stock cameras do: pans " +
+                "start and stop more gently. While recording, the picture (viewfinder too) runs that many frames " +
+                "behind; when you stop, the frames still held are finished, so the clip keeps its end. Each held " +
+                "frame takes about 25 MB at 4K. 10 covers the window at 60 fps; 20 is for 120 fps."
+        )
+        CompactChoiceRow(
+            com.rawr.camera.video.StabilizerSensor.LOOKAHEAD_CHOICES,
+            lab.lookaheadFrames,
+            { if (it == 0) "Off" else "$it" }
+        ) { update(lab.copy(lookaheadFrames = it)) }
+        SettingDivider()
+        SettingsRow(
+            "Look-ahead window",
+            value = "${lab.lookaheadCapMs} ms",
+            supportingText = "How far ahead each frame is smoothed (at most the frames held: 10 frames at 60 fps " +
+                "is 167 ms, 20 is 333 ms). Longer starts pans earlier and evens out more shake."
+        )
+        CompactChoiceRow(
+            com.rawr.camera.video.StabilizerSensor.LOOKAHEAD_CAP_CHOICES,
+            lab.lookaheadCapMs,
+            { "$it" }
+        ) { update(lab.copy(lookaheadCapMs = it)) }
+        SettingDivider()
+        SettingsRow(
+            "Stabilisation crop",
+            value = if (lab.cropZoom == 0f) "Mode default" else "%.2fx".format(lab.cropZoom),
+            supportingText = "Extra zoom that leaves room to move the frame in. More room means less sliding at " +
+                "the edges and fewer moments where the shake gets through; stock cameras crop about 1.2x. " +
+                "Default is Standard 1.20x, Strong 1.25x."
+        )
+        CompactChoiceRow(
+            com.rawr.camera.video.StabilizerSensor.CROP_CHOICES,
+            lab.cropZoom,
+            { if (it == 0f) "Mode" else "%.2f".format(it) }
+        ) { update(lab.copy(cropZoom = it)) }
+        SettingDivider()
+        SettingsRow(
+            "Gyro timing offset",
+            value = "${lab.gyroOffsetUs / 1000} ms",
+            supportingText = "Shifts which gyro reading goes with each frame (+ uses later readings). Leave at 0 " +
+                "until it is measured from a diagnostic log; adb: debug.rawr.stab_gyro_offset_us."
+        )
+        CompactChoiceRow(
+            com.rawr.camera.video.StabilizerSensor.GYRO_OFFSET_CHOICES,
+            lab.gyroOffsetUs,
+            { "${it / 1000}" }
+        ) { update(lab.copy(gyroOffsetUs = it)) }
+        SettingDivider()
+        SettingsSwitchRow(
+            title = "Stabilisation diagnostic log",
+            checked = lab.diagLog,
+            supportingText = "Saves <video>.stab.csv in Download/RAWR/Gyroflow with every gyro reading, every " +
+                "frame's timing and the correction applied to it, for measuring the stabiliser offline. About " +
+                "5 MB per minute.",
+            testTag = SettingsTestTags.row("VideoEncoder", "stab_lab_diag_log")
+        ) { update(lab.copy(diagLog = it)) }
+        SettingDivider()
+        SettingsSwitchRow(
+            title = "OIS diagnostic log",
+            checked = lab.oisDiagnostics,
+            supportingText = "Writes the camera's OIS vendor data to logcat (tag RawrOisDiag), once a second.",
+            testTag = SettingsTestTags.row("VideoEncoder", "stab_lab_ois_diag")
+        ) { update(lab.copy(oisDiagnostics = it)) }
+        SettingDivider()
+        SettingsSwitchRow(
+            title = "Responsive video exposure",
+            checked = lab.videoAeResponsive,
+            supportingText = "Rawr AE in video: follows your AE speed instead of always Slow, darkens the sensor at " +
+                "once when the scene brightens (the picture still fades smoothly, but highlights no longer blow " +
+                "out during the fade) and settles the tone curve with the exposure. Off is the previous behaviour.",
+            testTag = SettingsTestTags.row("VideoEncoder", "stab_lab_video_ae")
+        ) { update(lab.copy(videoAeResponsive = it)) }
+    }
+}
+
+private fun labSummary(lab: com.rawr.camera.video.StabilizerSensor.Companion.Lab): String =
+    "wide roll ${if (lab.wideRoll) "on" else "off"}, look-ahead " +
+        "${if (lab.lookaheadFrames == 0) "off" else "${lab.lookaheadFrames}"}, window ${lab.lookaheadCapMs} ms, " +
+        "gyro offset ${lab.gyroOffsetUs / 1000} ms, OIS log ${if (lab.oisDiagnostics) "on" else "off"}, " +
+        "responsive exposure ${if (lab.videoAeResponsive) "on" else "off"}"
+
 /** Gyro stabilisation: gyro integrator and shake track from apos-fandango's Rawr X14U; the rest is this fork's. */
 @Composable
 private fun StabilisationGroup() {
@@ -250,17 +435,32 @@ private fun StabilisationGroup() {
     var levelHorizon by androidx.compose.runtime.remember {
         androidx.compose.runtime.mutableStateOf(com.rawr.camera.video.StabilizerSensor.levelHorizon(context))
     }
+    var imageStab by androidx.compose.runtime.remember {
+        androidx.compose.runtime.mutableStateOf(com.rawr.camera.video.StabilizerSensor.imageStab(context))
+    }
     SettingsGroup(
         title = "Stabilisation",
-        description = "Gyro stabilisation (gyro tracking from apos-fandango's Rawr X14U). Takes out hand shake (up/down, " +
-            "left/right) by moving the frame inside the sensor's spare area, so it needs a " +
-            "recording smaller than the sensor (4K or 1080p, not Open Gate) and works on the fast recording path " +
-            "only. The lens OIS is turned off while it runs. Don't stabilise the video again in Gyroflow."
+        description = "3D gyro stabilisation with sub-pixel perspective warp and rolling-shutter compensation. " +
+            "Stabilises pitch, yaw and roll inside the sensor's spare area (4K and 1080p; Open Gate keeps lens OIS " +
+            "on instead). Don't stabilise again in Gyroflow."
     ) {
         SettingsRow("Stabilisation", value = listOf("Off", "Standard", "Strong")[mode])
         CompactChoiceRow(listOf(0, 1, 2), mode, { listOf("Off", "Standard", "Strong")[it] }) {
             mode = it
             com.rawr.camera.video.StabilizerSensor.setMode(context, it)
+        }
+        SettingDivider()
+        SettingsSwitchRow(
+            title = "Optical + image stabilisation",
+            checked = imageStab,
+            enabled = mode > 0,
+            supportingText = "Keeps lens OIS on, so frames stay sharp (2-3x sharper at 3.2x than with OIS off), and " +
+                "measures the picture's own motion to steady it, looking 20 frames ahead. Off: gyro only, with OIS " +
+                "off while it runs. Fast whip pans fall back on the gyro.",
+            testTag = SettingsTestTags.row("VideoEncoder", "image_stab")
+        ) {
+            imageStab = it
+            com.rawr.camera.video.StabilizerSensor.setImageStab(context, it)
         }
         SettingDivider()
         SettingsSwitchRow(
@@ -278,4 +478,52 @@ private fun StabilisationGroup() {
             com.rawr.camera.video.StabilizerSensor.setLevelHorizon(context, it)
         }
     }
+}
+
+/** Rawr 17U fork: RAW video clips to CinemaDNG (RawVideoConversion). */
+@Composable
+private fun RawVideoConvertRows() {
+    val context = androidx.compose.ui.platform.LocalContext.current
+    val conversion = com.rawr.camera.video.RawVideoConversion
+    val state by conversion.state.collectAsState()
+    var lj92 by remember { mutableStateOf(conversion.compressed(context)) }
+    // The list is read off the main thread: the MediaStore query can take seconds when the media provider is busy
+    // (after large recordings or deletions), and on the main thread it froze the page until Android offered to
+    // close the app.
+    val clips by androidx.compose.runtime.produceState(
+        initialValue = emptyList<com.rawr.camera.video.RawVideoConversion.Clip>(), state.running
+    ) {
+        value = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) { conversion.clips(context).take(12) }
+    }
+    val picker = rememberLauncherForActivityResult(com.rawr.camera.storage.PickFile()) { uri ->
+        if (uri != null) conversion.start(context, conversion.clipFromUri(context, uri))
+    }
+    SettingDivider()
+    SettingsRow("CinemaDNG", value = if (lj92) "Lossless JPEG (as recorded)" else "Uncompressed",
+        supportingText = "Each frame becomes a DNG with its own levels, white balance, ISO and shutter, in " +
+            "Documents/Rawr RAW/<clip>_CinemaDNG, with the sound as a WAV of the same length. Lossless JPEG keeps the " +
+            "recording's size and opens in DaVinci Resolve and Adobe apps; uncompressed (about 2.5x larger) is for " +
+            "apps that do not read compressed DNG.")
+    CompactChoiceRow(listOf(true, false), lj92, { if (it) "Lossless JPEG" else "Uncompressed" }) {
+        lj92 = it
+        conversion.setCompressed(context, it)
+    }
+    if (state.running) {
+        SettingDivider()
+        SettingsRow("Converting ${state.clip}",
+            value = if (state.total > 0) "${state.done} of ${state.total} frames - tap to cancel" else state.message,
+            onClick = { conversion.cancel() })
+    } else if (state.message.isNotEmpty()) {
+        SettingDivider()
+        SettingsRow(state.clip, value = state.message)
+    }
+    clips.forEach { clip ->
+        SettingDivider()
+        SettingsRow(clip.name, value = "%.1f GB - tap to convert".format(clip.bytes / 1e9), enabled = !state.running,
+            onClick = { conversion.start(context, clip) })
+    }
+    SettingDivider()
+    SettingsRow("Convert another .rraw", value = if (clips.isEmpty()) "No clips of this install found" else "Pick a file",
+        enabled = !state.running,
+        onClick = { picker.launchPicker(context, arrayOf("application/octet-stream", "*/*")) })
 }

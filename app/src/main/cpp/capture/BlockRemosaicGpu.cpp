@@ -2,11 +2,15 @@
 
 static_assert(rawr::raw_ingress::RawRemosaicker::kGainFieldFloats == rawrcam::imaging::QuadGainField::kFloats);
 
+#include <vulkan/vulkan_android.h>
+
 #include <algorithm>
 #include <cstring>
 #include <mutex>
 #include <stdexcept>
 #include <string>
+
+#include "vulkan/RawImportEvidence.h"
 
 namespace rawrcam::capture {
 namespace {
@@ -29,32 +33,11 @@ BlockRemosaicGpu::BlockRemosaicGpu(const vulkan::VulkanContext& vk, uint32_t w, 
         if (bytes_ > props.limits.maxStorageBufferRange || w > props.limits.maxImageDimension2D ||
             windowHeight_ > props.limits.maxImageDimension2D)
             throw std::runtime_error("block_remosaic_device_limit");
-        VkPhysicalDeviceMemoryProperties mem{};
-        vkGetPhysicalDeviceMemoryProperties(vk_.physicalDevice(), &mem);
         for (uint32_t s = 0; s < kSlots; ++s) {
-            VkBufferCreateInfo bi{};
-            bi.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
-            bi.size = bytes_;
-            bi.usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT |
-                       VK_BUFFER_USAGE_TRANSFER_DST_BIT;
-            check(vkCreateBuffer(vk_.device(), &bi, nullptr, &buffer_[s]));
-            VkMemoryRequirements req{};
-            vkGetBufferMemoryRequirements(vk_.device(), buffer_[s], &req);
-            VkMemoryAllocateInfo ai{};
-            ai.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
-            ai.allocationSize = req.size;
-            ai.memoryTypeIndex = UINT32_MAX;
-            // The host reads the result back: cached memory reads at memcpy speed, uncached does not.
-            constexpr VkMemoryPropertyFlags coherent =
-                VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
-            for (const VkMemoryPropertyFlags flags : {coherent | VK_MEMORY_PROPERTY_HOST_CACHED_BIT, coherent})
-                for (uint32_t i = 0; i < mem.memoryTypeCount && ai.memoryTypeIndex == UINT32_MAX; ++i)
-                    if ((req.memoryTypeBits & (1u << i)) && (mem.memoryTypes[i].propertyFlags & flags) == flags)
-                        ai.memoryTypeIndex = i;
-            if (ai.memoryTypeIndex == UINT32_MAX) throw std::runtime_error("block_remosaic_memory_type");
-            check(vkAllocateMemory(vk_.device(), &ai, nullptr, &memory_[s]));
-            check(vkBindBufferMemory(vk_.device(), buffer_[s], memory_[s], 0));
-            check(vkMapMemory(vk_.device(), memory_[s], 0, bytes_, 0, &mapped_[s]));
+            allocateHostBuffer(bytes_,
+                               VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT |
+                                   VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+                               buffer_[s], memory_[s], mapped_[s]);
             output_[s] = rawr::vk::createOwnedImage(vk_.physicalDevice(), vk_.device(), w, windowHeight_,
                                                     VK_FORMAT_R16_UINT,
                                                     VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT);
@@ -82,27 +65,59 @@ BlockRemosaicGpu::BlockRemosaicGpu(const vulkan::VulkanContext& vk, uint32_t w, 
     }
 }
 BlockRemosaicGpu::~BlockRemosaicGpu() { destroy(); }
+void BlockRemosaicGpu::allocateHostBuffer(VkDeviceSize bytes, VkBufferUsageFlags usage, VkBuffer& buffer,
+                                          VkDeviceMemory& memory, void*& mapped) {
+    VkBufferCreateInfo bi{};
+    bi.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
+    bi.size = bytes;
+    bi.usage = usage;
+    check(vkCreateBuffer(vk_.device(), &bi, nullptr, &buffer));
+    VkMemoryRequirements req{};
+    vkGetBufferMemoryRequirements(vk_.device(), buffer, &req);
+    VkPhysicalDeviceMemoryProperties mem{};
+    vkGetPhysicalDeviceMemoryProperties(vk_.physicalDevice(), &mem);
+    VkMemoryAllocateInfo ai{};
+    ai.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
+    ai.allocationSize = req.size;
+    ai.memoryTypeIndex = UINT32_MAX;
+    // The host reads the result back: cached memory reads at memcpy speed, uncached does not.
+    constexpr VkMemoryPropertyFlags coherent = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+    for (const VkMemoryPropertyFlags flags : {coherent | VK_MEMORY_PROPERTY_HOST_CACHED_BIT, coherent})
+        for (uint32_t i = 0; i < mem.memoryTypeCount && ai.memoryTypeIndex == UINT32_MAX; ++i)
+            if ((req.memoryTypeBits & (1u << i)) && (mem.memoryTypes[i].propertyFlags & flags) == flags)
+                ai.memoryTypeIndex = i;
+    if (ai.memoryTypeIndex == UINT32_MAX) throw std::runtime_error("block_remosaic_memory_type");
+    check(vkAllocateMemory(vk_.device(), &ai, nullptr, &memory));
+    check(vkBindBufferMemory(vk_.device(), buffer, memory, 0));
+    check(vkMapMemory(vk_.device(), memory, 0, bytes, 0, &mapped));
+}
 bool BlockRemosaicGpu::supports(uint32_t block, imaging::CfaRemosaicQuality quality) {
     using Q = imaging::CfaRemosaicQuality;
     if (block == 2u) return true;
     return block == 4u && (quality == Q::Fast || quality == Q::Standard);
 }
-void BlockRemosaicGpu::run(std::vector<uint8_t>& pixels, uint32_t block, uint32_t order,
-                           imaging::CfaRemosaicQuality quality, float black, const imaging::QuadGainField* fit,
-                           bool disparity, bool convert) {
-    if (pixels.size() != frameBytes_ || !supports(block, quality)) throw std::runtime_error("block_remosaic_invalid");
-    const imaging::QuadGainField* field = fit && fit->active && block == 2 ? fit : nullptr;
+bool BlockRemosaicGpu::prepareRun(uint32_t block, imaging::CfaRemosaicQuality quality, const imaging::QuadGainField* fit,
+                                  bool& disparity, bool convert, const imaging::QuadGainField*& field) {
+    field = fit && fit->active && block == 2 ? fit : nullptr;
     if (block != 2) disparity = false;
     // The thin-feature stage: quad Detail, 4-aligned frame (a window starts on a multiple of 8 rows, or is the frame).
     convert = convert && block == 2 && quality == imaging::CfaRemosaicQuality::Detail && width_ % 4 == 0 &&
               height_ % 4 == 0 && width_ >= 32 && height_ >= 32;
     layout_ = convert ? layoutConvert_ : layoutPlain_;
     windowRows_ = layout_.window;
-    const float noiseSlope = fit ? fit->noiseSlope : 0.0f, noiseFloor = fit ? fit->noiseFloor : 0.0f;
     if (field) {
         fieldUpload_.assign(field->coef.begin(), field->coef.end());
         fieldUpload_.insert(fieldUpload_.end(), field->grid.begin(), field->grid.end());
     }
+    return convert;
+}
+void BlockRemosaicGpu::run(std::vector<uint8_t>& pixels, uint32_t block, uint32_t order,
+                           imaging::CfaRemosaicQuality quality, float black, const imaging::QuadGainField* fit,
+                           bool disparity, bool convert) {
+    if (pixels.size() != frameBytes_ || !supports(block, quality)) throw std::runtime_error("block_remosaic_invalid");
+    const imaging::QuadGainField* field = nullptr;
+    convert = prepareRun(block, quality, fit, disparity, convert, field);
+    const float noiseSlope = fit ? fit->noiseSlope : 0.0f, noiseFloor = fit ? fit->noiseFloor : 0.0f;
     // Strips are written back only after their wait: until the first wait succeeds, `pixels` is untouched.
     bool written = false;
     uint8_t* const windows[kSlots] = {static_cast<uint8_t*>(mapped_[0]), static_cast<uint8_t*>(mapped_[1])};
@@ -110,7 +125,10 @@ void BlockRemosaicGpu::run(std::vector<uint8_t>& pixels, uint32_t block, uint32_
         remosaicInStripsOverlapped(
             pixels, width_, height_, layout_, windows,
             [&](uint8_t*, uint32_t slot, uint32_t, uint32_t firstRow) {
-                submitWindow(slot, block, order, quality, black, field, disparity, convert, noiseSlope, noiseFloor, firstRow);
+                // The window is staged in the slot's buffer; the whole window image goes back into it.
+                const WindowIo io{buffer_[slot], 0, VK_WHOLE_SIZE, width_ * 2, buffer_[slot], 0, 0, windowRows_};
+                submitWindow(slot, block, order, quality, black, field, disparity, convert, noiseSlope, noiseFloor,
+                             firstRow, io);
             },
             [&](uint32_t slot) {
                 waitSlot(slot);
@@ -122,9 +140,95 @@ void BlockRemosaicGpu::run(std::vector<uint8_t>& pixels, uint32_t block, uint32_
         throw PartialFailure("block_remosaic_strip_failed");
     }
 }
+void BlockRemosaicGpu::runImported(AHardwareBuffer* ahb, uint32_t rowStrideBytes, uint32_t resultSlot, uint32_t block,
+                                   uint32_t order, imaging::CfaRemosaicQuality quality, float black,
+                                   const imaging::QuadGainField* fit, bool disparity, bool convert) {
+    if (!ahb || rowStrideBytes < width_ * 2 || rowStrideBytes % 4 || !supports(block, quality))
+        throw std::runtime_error("block_remosaic_import_invalid");
+    const auto getProperties = vk_.getAhbProperties();
+    if (!getProperties) throw std::runtime_error("block_remosaic_import_unsupported");
+    resultSlot %= kSlots;
+    if (!result_[resultSlot])
+        allocateHostBuffer(frameBytes_, VK_BUFFER_USAGE_TRANSFER_DST_BIT, result_[resultSlot],
+                           resultMemory_[resultSlot], resultMapped_[resultSlot]);
+    VkAndroidHardwareBufferFormatPropertiesANDROID fp{};
+    fp.sType = VK_STRUCTURE_TYPE_ANDROID_HARDWARE_BUFFER_FORMAT_PROPERTIES_ANDROID;
+    VkAndroidHardwareBufferPropertiesANDROID hp{};
+    hp.sType = VK_STRUCTURE_TYPE_ANDROID_HARDWARE_BUFFER_PROPERTIES_ANDROID;
+    hp.pNext = &fp;
+    check(getProperties(vk_.device(), ahb, &hp));
+    if (hp.memoryTypeBits == 0 || hp.allocationSize < VkDeviceSize(rowStrideBytes) * height_)
+        throw std::runtime_error("block_remosaic_import_size");
+    // Each strip reads its window at an offset into the camera buffer.
+    VkPhysicalDeviceProperties props{};
+    vkGetPhysicalDeviceProperties(vk_.physicalDevice(), &props);
+    const VkDeviceSize alignment = std::max<VkDeviceSize>(4, props.limits.minStorageBufferOffsetAlignment);
+    VkBuffer imported = VK_NULL_HANDLE;
+    VkDeviceMemory importedMemory = VK_NULL_HANDLE;
+    const auto release = [&]() noexcept {
+        waitAll();  // nothing may still read the camera buffer
+        if (imported) vkDestroyBuffer(vk_.device(), imported, nullptr);
+        if (importedMemory) vkFreeMemory(vk_.device(), importedMemory, nullptr);
+    };
+    try {
+        // As ReducedRaw::submitImported (RawAhbImporter::ensureBufferImport, proven on the Adreno 840): a plain buffer
+        // bound to the AHB's memory reads the camera data; one created with VkExternalMemoryBufferCreateInfo reads black.
+        VkBufferCreateInfo bi{};
+        bi.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
+        bi.size = hp.allocationSize;
+        bi.usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT;
+        bi.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+        check(vkCreateBuffer(vk_.device(), &bi, nullptr, &imported));
+        VkMemoryRequirements req{};
+        vkGetBufferMemoryRequirements(vk_.device(), imported, &req);
+        if (req.size > hp.allocationSize) throw std::runtime_error("block_remosaic_import_requirements");
+        VkImportAndroidHardwareBufferInfoANDROID import{};
+        import.sType = VK_STRUCTURE_TYPE_IMPORT_ANDROID_HARDWARE_BUFFER_INFO_ANDROID;
+        import.buffer = ahb;
+        VkMemoryDedicatedAllocateInfo dedicated{};
+        dedicated.sType = VK_STRUCTURE_TYPE_MEMORY_DEDICATED_ALLOCATE_INFO;
+        dedicated.pNext = &import;
+        dedicated.buffer = imported;
+        VkMemoryAllocateInfo ma{};
+        ma.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
+        ma.pNext = &dedicated;
+        ma.allocationSize = hp.allocationSize;
+        ma.memoryTypeIndex = vulkan::findImportMemoryType(vk_.physicalDevice(), hp.memoryTypeBits, 0);
+        check(vkAllocateMemory(vk_.device(), &ma, nullptr, &importedMemory));
+        check(vkBindBufferMemory(vk_.device(), imported, importedMemory, 0));
+
+        const imaging::QuadGainField* field = nullptr;
+        convert = prepareRun(block, quality, fit, disparity, convert, field);
+        const float noiseSlope = fit ? fit->noiseSlope : 0.0f, noiseFloor = fit ? fit->noiseFloor : 0.0f;
+        const uint32_t strips = layout_.count(height_);
+        const VkDeviceSize rowBytes = VkDeviceSize(width_) * 2;
+        for (uint32_t i = 0; i < strips; ++i) {
+            const uint32_t slot = i % kSlots;
+            waitSlot(slot);  // the slot's image, command buffer and descriptors are free again
+            const uint32_t start = layout_.windowStart(i, height_);
+            const uint32_t coreStart = layout_.coreStart(i), coreEnd = layout_.coreEnd(i, height_);
+            const VkDeviceSize sourceOffset = VkDeviceSize(start) * rowStrideBytes;
+            if (sourceOffset % alignment) throw std::runtime_error("block_remosaic_import_alignment");
+            // The window's rows only: a whole 50 MP buffer can exceed the device's storage buffer range.
+            const VkDeviceSize sourceRange = VkDeviceSize(windowRows_) * rowStrideBytes;
+            if (sourceRange > props.limits.maxStorageBufferRange)
+                throw std::runtime_error("block_remosaic_import_range");
+            const WindowIo io{imported,           sourceOffset,          sourceRange, rowStrideBytes,
+                              result_[resultSlot], coreStart * rowBytes, coreStart - start, coreEnd - coreStart};
+            submitWindow(slot, block, order, quality, black, field, disparity, convert, noiseSlope, noiseFloor, start,
+                         io);
+        }
+        for (uint32_t s = 0; s < kSlots; ++s) waitSlot(s);
+    } catch (...) {
+        release();
+        throw;
+    }
+    release();
+}
 void BlockRemosaicGpu::submitWindow(uint32_t slot, uint32_t block, uint32_t order, imaging::CfaRemosaicQuality quality,
                                     float black, const imaging::QuadGainField* field, bool disparity,
-                                    bool convert, float noiseSlope, float noiseFloor, uint32_t firstRow) {
+                                    bool convert, float noiseSlope, float noiseFloor, uint32_t firstRow,
+                                    const WindowIo& io) {
     using Q = imaging::CfaRemosaicQuality;
     VkCommandBuffer command = command_[slot];
     check(vkResetCommandBuffer(command, 0));
@@ -143,11 +247,13 @@ void BlockRemosaicGpu::submitWindow(uint32_t slot, uint32_t block, uint32_t orde
     vkCmdPipelineBarrier(command, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 0,
                          nullptr, 0, nullptr, 1, &b);
     rawr::raw_ingress::RawRemosaicker::Frame f;
-    f.source = buffer_[slot];
+    f.source = io.source;
+    f.sourceOffset = io.sourceOffset;
+    f.sourceRange = io.sourceRange;
     f.destination = output_[slot].view;
     f.width = width_;
     f.height = windowRows_;
-    f.rowStrideBytes = width_ * 2;
+    f.rowStrideBytes = io.rowStrideBytes;
     f.block = block;
     f.order = order;
     f.quality = quality == Q::Detail     ? rawr::raw_ingress::RawRemosaicker::Quality::Detail
@@ -168,16 +274,18 @@ void BlockRemosaicGpu::submitWindow(uint32_t slot, uint32_t block, uint32_t orde
     // The remosaicker's scratch is shared by both slots; its recorded barriers order them on the queue.
     remosaic_->record(command, slot, f);
     // The shader reads the source buffer only in its first (copy) pass, so the
-    // Bayer result goes back into the same buffer.
+    // Bayer result can go back into the same buffer.
     b.oldLayout = b.newLayout = VK_IMAGE_LAYOUT_GENERAL;
     b.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
     b.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
     vkCmdPipelineBarrier(command, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr,
                          0, nullptr, 1, &b);
     VkBufferImageCopy region{};
+    region.bufferOffset = io.copyOffset;
     region.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
-    region.imageExtent = {width_, windowRows_, 1};
-    vkCmdCopyImageToBuffer(command, output_[slot].image, VK_IMAGE_LAYOUT_GENERAL, buffer_[slot], 1, &region);
+    region.imageOffset = {0, static_cast<int32_t>(io.copyFirstRow), 0};
+    region.imageExtent = {width_, io.copyRows, 1};
+    vkCmdCopyImageToBuffer(command, output_[slot].image, VK_IMAGE_LAYOUT_GENERAL, io.copyTo, 1, &region);
     VkMemoryBarrier host{};
     host.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER;
     host.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
@@ -218,10 +326,16 @@ void BlockRemosaicGpu::destroy() noexcept {
         if (mapped_[s]) vkUnmapMemory(vk_.device(), memory_[s]);
         if (buffer_[s]) vkDestroyBuffer(vk_.device(), buffer_[s], nullptr);
         if (memory_[s]) vkFreeMemory(vk_.device(), memory_[s], nullptr);
+        if (resultMapped_[s]) vkUnmapMemory(vk_.device(), resultMemory_[s]);
+        if (result_[s]) vkDestroyBuffer(vk_.device(), result_[s], nullptr);
+        if (resultMemory_[s]) vkFreeMemory(vk_.device(), resultMemory_[s], nullptr);
         fence_[s] = {};
         mapped_[s] = nullptr;
         buffer_[s] = {};
         memory_[s] = {};
+        resultMapped_[s] = nullptr;
+        result_[s] = {};
+        resultMemory_[s] = {};
     }
     if (pool_) vkDestroyCommandPool(vk_.device(), pool_, nullptr);
     pool_ = {};

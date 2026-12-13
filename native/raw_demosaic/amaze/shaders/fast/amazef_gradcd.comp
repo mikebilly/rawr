@@ -1,0 +1,234 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// AMaZE demosaicing pass "gradcd" of the fast (large-tile, parallel) AMaZE path.
+// Derived from PhotonCamera by Eszdman (https://github.com/eszdman/PhotonCamera, branch vulkan, commit
+// 3e68e362eda3484d8269251e8ef51c7678249020; app/src/main/cpp/shaders/shared/shaders/amaze), Copyright (C) 2020-2022
+// Eszdman, GPL-3.0-or-later. (Not bjzhou's PhotonCamera.) AMaZE itself: Copyright (c) 2008-2010 Emil Martinec,
+// (c) Ingo Weyrich, GPL-3.0-or-later. Flattened to the packed-buffer storage variant and changed for Rawr:
+// runtime CFA layout and white balance in the push constants, the input read straight from the packed CFA image
+// or the normalized float buffer, and the final pass writing the RGBA16F output image.
+#version 450
+
+layout(local_size_x = 16, local_size_y = 8) in;
+
+uint halfBits(float value, uint hardware) {
+    if (abs(value) >= 0.00006103515625 || isnan(value)) return hardware;
+    return( (floatBitsToUint(value) >> 16) & 0x8000u) | uint(roundEven(abs(value) * 16777216.0));
+}
+uint storeHalfPair(vec2 value) {
+    uint hw = packHalf2x16(value);
+    return halfBits(value.x, hw & 65535u) | (halfBits(value.y, hw >> 16) << 16);
+}
+float halfValue(uint bits, float hardware) {
+    if ( (bits & 0x7c00u) != 0u) return hardware;
+    float magnitude = float(bits & 1023u) / 16777216.0;
+    return(bits & 32768u) == 0u ? magnitude : - magnitude;
+}
+vec2 loadHalfPair(uint bits) {
+    vec2 hw = unpackHalf2x16(bits);
+    return vec2(halfValue(bits & 65535u, hw.x), halfValue(bits >> 16, hw.y));
+}
+
+layout(push_constant) uniform Tile {
+    ivec2 windowSize;
+    ivec2 imageSize;
+    ivec2 tileOrigin;
+    ivec2 tileSize;
+    ivec2 interior;
+    ivec4 fc;         // CFA colour (0=R, 1=G, 2=B) at index (y & 1) * 2 + (x & 1)
+    ivec4 comp;       // packed {R,G1,G2,B} component at the same index (packed CFA input)
+    vec4 wb;          // xyz: white balance gains (divided out again on export), w: input scale of the float buffer
+    vec4 outParams;   // x: output scale, y: output alpha
+} tile;
+
+#ifdef AMAZE_PACKED_INPUT
+layout(binding = 0) uniform sampler2D packedInput;   // half-resolution RGBA16F quads {R,G1,G2,B}
+#else
+layout(std430, binding = 0) readonly buffer B0 { float data[]; } u_cfa;   // full-resolution normalized CFA (0..255)
+#endif
+
+layout(std430, binding = 1) writeonly buffer B1 { uvec2 data[]; } img_grad;
+void halfWrite1(int idx, vec4 v) { img_grad.data[idx] = uvec2(storeHalfPair(v.rg), storeHalfPair(v.ba)); }
+
+void write_img_grad(ivec2 p, vec4 v) { halfWrite1(p.y * tile.windowSize.x + p.x, v); }
+
+layout(std430, binding = 2) writeonly buffer B2 { uvec2 data[]; } img_a;
+void halfWrite2(int idx, vec4 v) { img_a.data[idx] = uvec2(storeHalfPair(v.rg), storeHalfPair(v.ba)); }
+
+void write_img_a(ivec2 p, vec4 v) { halfWrite2(p.y * tile.windowSize.x + p.x, v); }
+
+layout(std430, binding = 3) writeonly buffer B3 { uint data[]; } img_b;
+void halfWrite3(int idx, vec4 v) { img_b.data[idx] = storeHalfPair(v.rg); }
+
+void write_img_b(ivec2 p, vec4 v) { halfWrite3(p.y * tile.windowSize.x + p.x, v); }
+
+const float EPS = 1e-5;
+const float EPSSQ = 1e-10;
+const float ARTHRESH = 0.75;
+const float CLIP8_MULT = 0.8;
+
+const float GAUSSODD[4] = float[4] (0.14659727707323927, 0.103592713382435, 0.0732036125103057, 0.0365543548389495);
+
+const float GAUSSGRAD[6] = float[6] (0.03692205946710551, 0.03103755984085744, 0.0260909097373903,
+                                    0.01843709643366797, 0.01549866102028923, 0.009206597080729441);
+const float GAUSSEVEN[2] = float[2] (0.13719494435797422, 0.05640252782101291);
+const float GQUINC[4] = float[4] (0.169917, 0.108947, 0.069855, 0.0287182);
+
+int FC(int y, int x) {
+    return(y & 1) == 0 ? ( (x & 1) == 0 ? tile.fc.x : tile.fc.y)
+                        : ( (x & 1) == 0 ? tile.fc.z : tile.fc.w);
+}
+bool isG(int y, int x) { return(FC(y, x) & 1) == 1; }
+
+int lin(ivec2 p) { return p.y * tile.windowSize.x + p.x; }
+
+ivec2 hpos(int l) {
+    int h = l >> 1;
+    int tsh = tile.windowSize.x >> 1;
+    return ivec2( (h % tsh) * 2, h / tsh);
+}
+
+ivec2 hh(int h) {
+    int tsh = tile.windowSize.x >> 1;
+    return ivec2( (h % tsh) * 2, h / tsh);
+}
+
+float median3(float a, float b, float c) { return max(min(a, b), min(max(a, b), c)); }
+float sq(float x) { return x * x; }
+
+int site_x(ivec2 p) { return isG(p.y, p.x) ? p.x + 1 : p.x; }
+bool inside(ivec2 p, int m) {
+    return p.x >= m && p.y >= m && p.x < tile.windowSize.x - m && p.y < tile.windowSize.y - m;
+}
+
+const int LW = int(gl_WorkGroupSize.x);
+const int LH = int(gl_WorkGroupSize.y);
+
+int srcRow(int r, int n) {
+    if (r < 16) return 32 - r;
+    if (r < n + 16) return r - 16;
+    return 2 * n + 14 - r;
+}
+
+int srcCol(int c, int n) {
+    if (c < 16) return 16 - c;
+    if (c < n + 16) return c - 16;
+    return 2 * n + 14 - c;
+}
+
+ivec2 mirroredCfa(ivec2 p, ivec2 offset, ivec2 size) {
+    ivec2 fp = clamp(p + offset + ivec2(16), ivec2(0), size + ivec2(31));
+    ivec2 s = ivec2(srcCol(fp.x, size.x), srcRow(fp.y, size.y));
+    return clamp(s, ivec2(0), size - 1);
+}
+
+const int HALO = 4;
+const int TW = LW + 2 * HALO;
+const int TH = LH + 2 * HALO;
+const int TN = TW * TH;
+
+ivec2 T0() { return ivec2(gl_WorkGroupID.xy * uvec2(LW, LH)) - HALO; }
+
+int SIDX(ivec2 q) { ivec2 l = q - T0(); return l.y * TW + l.x; }
+
+int SIDX_H(ivec2 q) { ivec2 l = ivec2(q.x & ~ 1, q.y) - T0(); return l.y * TW + l.x; }
+
+shared float s_cfa[TN];
+shared vec4 s_grad[TN];
+float Cf(ivec2 q) { return s_cfa[SIDX(q)]; }
+float dw0(ivec2 p) { return s_grad[SIDX(p)].r; }
+float dw1(ivec2 p) { return s_grad[SIDX(p)].g; }
+
+float cfaSample(ivec2 q) {
+#ifdef AMAZE_PACKED_INPUT
+    float v = texelFetch(packedInput, q >> 1, 0)[tile.comp[((q.y & 1) << 1) | (q.x & 1)]];
+#else
+    float v = u_cfa.data[q.y * tile.imageSize.x + q.x] * tile.wb.w;
+#endif
+    return max(v, 0.0) * tile.wb[FC(q.y, q.x)];
+}
+
+void load_tile() {
+    ivec2 t0 = T0();
+    for (int i = int(gl_LocalInvocationIndex); i < TN; i += LW * LH) {
+        ivec2 q = clamp(t0 + ivec2(i % TW, i / TW), ivec2(0), tile.windowSize - 1);
+
+        q = mirroredCfa(q, (tile.tileOrigin - tile.interior), tile.imageSize);
+
+        s_cfa[i] = cfaSample(q);
+    }
+    memoryBarrierShared();
+    barrier();
+}
+
+vec4 grad_val(ivec2 q) {
+    if (! inside(q, 2)) return vec4(0.0);
+    float delh = abs(Cf(q + ivec2(1, 0)) - Cf(q + ivec2(- 1, 0)));
+    float delv = abs(Cf(q + ivec2(0, 1)) - Cf(q + ivec2(0, - 1)));
+    float d0 = EPS + abs(Cf(q + ivec2(0, 2)) - Cf(q)) + abs(Cf(q) - Cf(q + ivec2(0, - 2))) + delv;
+    float d1 = EPS + abs(Cf(q + ivec2(2, 0)) - Cf(q)) + abs(Cf(q) - Cf(q + ivec2(- 2, 0))) + delh;
+    return vec4(d0, d1, delh * delh + delv * delv, 0.0);
+}
+
+void main() {
+    load_tile();
+    ivec2 t0 = T0();
+    ivec2 b0 = ivec2(gl_WorkGroupID.xy * uvec2(LW, LH));
+    for (int i = int(gl_LocalInvocationIndex); i < TN; i += LW * LH) {
+        ivec2 q = t0 + ivec2(i % TW, i / TW);
+        vec4 g = vec4(0.0);
+        if (q.x >= b0.x - 2 && q.x <= b0.x + LW + 1 && q.y >= b0.y - 2 && q.y <= b0.y + LH + 1) {
+            g = grad_val(q);
+        }
+        s_grad[i] = g;
+    }
+    memoryBarrierShared();
+    barrier();
+    ivec2 p = ivec2(gl_GlobalInvocationID.xy);
+    if (p.x >= tile.windowSize.x || p.y >= tile.windowSize.y) return;
+
+                                                            write_img_grad(p, vec4(s_grad[SIDX(p)].rgb, Cf(p)));
+    if (! inside(p, 4)) {
+                                      write_img_a(p, vec4(0.0));
+                                      write_img_b(p, vec4(0.0));
+        return;
+    }
+    float c = Cf(p);
+    float clip8 = CLIP8_MULT * 1.0;
+
+    float cru = Cf(p + ivec2(0, - 1)) * (dw0(p + ivec2(0, - 2)) + dw0(p)) /
+                (dw0(p + ivec2(0, - 2)) * (EPS + c) + dw0(p) * (EPS + Cf(p + ivec2(0, - 2))));
+    float crd = Cf(p + ivec2(0, 1)) * (dw0(p + ivec2(0, 2)) + dw0(p)) /
+                (dw0(p + ivec2(0, 2)) * (EPS + c) + dw0(p) * (EPS + Cf(p + ivec2(0, 2))));
+    float crl = Cf(p + ivec2(- 1, 0)) * (dw1(p + ivec2(- 2, 0)) + dw1(p)) /
+                (dw1(p + ivec2(- 2, 0)) * (EPS + c) + dw1(p) * (EPS + Cf(p + ivec2(- 2, 0))));
+    float crr = Cf(p + ivec2(1, 0)) * (dw1(p + ivec2(2, 0)) + dw1(p)) /
+                (dw1(p + ivec2(2, 0)) * (EPS + c) + dw1(p) * (EPS + Cf(p + ivec2(2, 0))));
+
+    float guha = Cf(p + ivec2(0, - 1)) + 0.5 * (c - Cf(p + ivec2(0, - 2)));
+    float gdha = Cf(p + ivec2(0, 1)) + 0.5 * (c - Cf(p + ivec2(0, 2)));
+    float glha = Cf(p + ivec2(- 1, 0)) + 0.5 * (c - Cf(p + ivec2(- 2, 0)));
+    float grha = Cf(p + ivec2(1, 0)) + 0.5 * (c - Cf(p + ivec2(2, 0)));
+
+    float guar = abs(1.0 - cru) < ARTHRESH ? c * cru : guha;
+    float gdar = abs(1.0 - crd) < ARTHRESH ? c * crd : gdha;
+    float glar = abs(1.0 - crl) < ARTHRESH ? c * crl : glha;
+    float grar = abs(1.0 - crr) < ARTHRESH ? c * crr : grha;
+    float hwt = dw1(p + ivec2(- 1, 0)) / (dw1(p + ivec2(- 1, 0)) + dw1(p + ivec2(1, 0)));
+    float vwt = dw0(p + ivec2(0, - 1)) / (dw0(p + ivec2(0, 1)) + dw0(p + ivec2(0, - 1)));
+    float gintvha = vwt * gdha + (1.0 - vwt) * guha;
+    float ginthha = hwt * grha + (1.0 - hwt) * glha;
+    float sgn = isG(p.y, p.x) ? - 1.0 : 1.0;
+    float vcdalt = sgn * (gintvha - c);
+    float hcdalt = sgn * (ginthha - c);
+    float vcd = sgn * (vwt * gdar + (1.0 - vwt) * guar - c);
+    float hcd = sgn * (hwt * grar + (1.0 - hwt) * glar - c);
+    if (c > clip8 || gintvha > clip8 || ginthha > clip8) {
+        vcd = vcdalt;
+        hcd = hcdalt;
+    }
+
+    float dgi1 = sq(guha - gdha), dgi2 = sq(guar - gdar);
+    float dgh1 = sq(glha - grha), dgh2 = sq(glar - grar);
+                                                       write_img_a(p, vec4(vcd, hcd, vcdalt, hcdalt));
+                                                                         write_img_b(p, vec4(min(dgi1, dgi2), min(dgh1, dgh2), 0.0, 0.0));
+}

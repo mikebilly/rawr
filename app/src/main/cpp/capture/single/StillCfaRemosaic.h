@@ -21,16 +21,26 @@
 #include "capture/single/StillBinning.h"
 
 namespace rawrcam::capture {
-// The photo remosaic quality a lens asked for. Detail is quad only.
+// The photo remosaic quality a lens asked for (cfaPhotoQuality: 3 Detail, 4 Detail+ = Detail and the thin-feature
+// stage; 1 Standard and 2 High only from internal callers). Detail is quad only: 4x4 lenses run High.
 inline imaging::CfaRemosaicQuality photoRemosaicQuality(const metadata::CameraContextMetadata& context) {
     using Q = imaging::CfaRemosaicQuality;
-    const Q quality = context.cfaPhotoQuality == 3u ? Q::Detail : context.cfaPhotoQuality == 2u ? Q::High : Q::Standard;
+    const Q quality = context.cfaPhotoQuality >= 3u ? Q::Detail : context.cfaPhotoQuality == 2u ? Q::High : Q::Standard;
     return quality == Q::Detail && context.cfaBlock != 2u ? Q::High : quality;
+}
+// Detail+: Detail followed by the thin-feature stage (imaging/QuadConvert.h): each pixel's own sample
+// colour-converted where the colour is smooth, the colour dots of aliased thin lines pulled back. Less colour noise
+// and no thin-line false colour at Detail's detail; quad only.
+inline bool photoThinStage(const metadata::CameraContextMetadata& context) {
+    return context.cfaPhotoQuality == 4u && photoRemosaicQuality(context) == imaging::CfaRemosaicQuality::Detail;
 }
 inline const char* remosaicQualityName(imaging::CfaRemosaicQuality quality) {
     return quality == imaging::CfaRemosaicQuality::Detail ? "detail"
            : quality == imaging::CfaRemosaicQuality::High ? "high"
                                                           : "standard";
+}
+inline const char* photoRemosaicName(const metadata::CameraContextMetadata& context) {
+    return photoThinStage(context) ? "detail+" : remosaicQualityName(photoRemosaicQuality(context));
 }
 // A quad lens with "Correct per-position response" (photoPhaseFit): the
 // sensor's per-position gain field, fitted from this frame (QuadGainField.h)
@@ -76,9 +86,7 @@ inline bool remosaicBlockCfaBuffer(std::vector<uint8_t>& raw16, uint32_t width, 
     const auto field = quadGainFieldFor(raw16, width, height, context, blackMean, white, fieldCache);
     const imaging::QuadGainField* activeField = field && field->active ? &*field : nullptr;
     const bool disparity = quadDisparityFor(context);
-    // The same on-chip-lens sensors need the thin-feature stage after Detail (imaging/QuadConvert.h).
-    const bool thinStage = disparity && quality == imaging::CfaRemosaicQuality::Detail && width % 4 == 0 && height % 4 == 0 &&
-                           width >= 32 && height >= 32;
+    const bool thinStage = photoThinStage(context) && width % 4 == 0 && height % 4 == 0 && width >= 32 && height >= 32;
     if (gpu && BlockRemosaicGpu::supports(context.cfaBlock, quality)) {
         try {
             gpu->run(raw16, context.cfaBlock, context.rawPreviewCfa, quality, blackMean, field ? &*field : nullptr,
@@ -176,7 +184,7 @@ inline void remosaicBlockCfaStill(imaging::RawSnapshot& frame, BlockRemosaicGpu*
     __android_log_print(ANDROID_LOG_INFO, "RawrCamNative",
                         "STILL_CFA_REMOSAIC requestId=%llu raw=%ux%u block=%u quality=%s disparity=%d gpu=%d ms=%lld jpegBayerMs=%lld",
                         static_cast<unsigned long long>(frame.requestId), frame.width, frame.height, context->cfaBlock,
-                        fast ? "fast" : remosaicQualityName(quality), quadDisparityFor(*context) ? 1 : 0, onGpu ? 1 : 0, ms,
+                        fast ? "fast" : photoRemosaicName(*context), quadDisparityFor(*context) ? 1 : 0, onGpu ? 1 : 0, ms,
                         jpegMs);
 }
 }  // namespace rawrcam::capture

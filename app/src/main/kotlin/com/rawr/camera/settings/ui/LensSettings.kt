@@ -149,11 +149,11 @@ internal fun LensSettings(state: SettingsUiState, dispatch: SettingsDispatch) {
         val lastEnabled = target.enabled && lenses.count { it.enabled } <= 1
         AlertDialog(
             onDismissRequest = { deleteTarget = null },
-            title = { Text("Delete lens ${target.name}?") },
+            title = { Text(tr("Delete lens ${target.name}?")) },
             text = {
                 Text(
-                    if (lastEnabled) "This is the only enabled lens. Enable another lens first."
-                    else "The lens and its vendor keys are removed."
+                    tr(if (lastEnabled) "This is the only enabled lens. Enable another lens first."
+                    else "The lens and its vendor keys are removed.")
                 )
             },
             confirmButton = {
@@ -194,9 +194,9 @@ internal fun LensSettings(state: SettingsUiState, dispatch: SettingsDispatch) {
     profileTarget?.let { profile ->
         AlertDialog(
             onDismissRequest = { profileTarget = null },
-            title = { Text("Load ${profile.name}?") },
-            text = { Text(listOf(profile.description, "This replaces your current lens list and its custom settings.")
-                .filter { it.isNotBlank() }.joinToString("\n\n")) },
+            title = { Text(tr("Load ${profile.name}?")) },
+            text = { Text(tr(listOf(profile.description, "This replaces your current lens list and its custom settings.")
+                .filter { it.isNotBlank() }.joinToString("\n\n"))) },
             confirmButton = {
                 TextButton(onClick = {
                     dispatch.invoke(SetLensProfiles(if (profile.isDefault) null else profile.lenses))
@@ -263,14 +263,14 @@ private fun LensRow(
             verticalArrangement = Arrangement.spacedBy(2.dp)
         ) {
             Text(
-                lens.name,
+                tr(lens.name),
                 style = MaterialTheme.typography.bodyLarge,
                 color =
                     if (lens.enabled) MaterialTheme.colorScheme.onSurface
                     else MaterialTheme.colorScheme.onSurface.copy(alpha = .5f)
             )
             Text(
-                lensSummary(lens),
+                tr(lensSummary(lens)),
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                 maxLines = 2,
@@ -298,7 +298,7 @@ private fun CopyLensDialog(
     val problem = validateLensProfile(duplicate, lenses).firstOrNull()
     AlertDialog(
         onDismissRequest = onDismiss,
-        title = { Text("Copy lens ${target.name}") },
+        title = { Text(tr("Copy lens ${target.name}")) },
         text = {
             OutlinedTextField(
                 value = name,
@@ -307,8 +307,8 @@ private fun CopyLensDialog(
                 singleLine = true,
                 isError = name.isNotEmpty() && problem != null,
                 supportingText = {
-                    Text(if (name.isNotEmpty() && problem != null) problem
-                        else "Choose a unique name, up to $LENS_NAME_MAX_LENGTH characters.")
+                    Text(tr(if (name.isNotEmpty() && problem != null) problem
+                        else "Choose a unique name, up to $LENS_NAME_MAX_LENGTH characters."))
                 },
                 modifier = Modifier.fillMaxWidth().testTag(SettingsTestTags.row("Lens", "copy_name"))
             )
@@ -328,7 +328,7 @@ internal fun lensSummary(lens: LensProfile): String = buildList {
     val photoOutput = lens.image.sensorLayout.photoOutput
     if (lens.streams.photo != null && (lens.image.sensorLayout.photoBlock > 1 || photoOutput != "full"))
         add("Photo " + sensorLayoutBlockLabel(lens.image.sensorLayout.photoBlock) +
-            if (photoOutput != "full") " → " + photoOutputLabel(photoOutput, lens.image.sensorLayout.photoBlock).removePrefix("Reduced ").trim('(', ')') else "")
+            if (photoOutput != "full") " → " + photoOutputShortLabel(photoOutput, lens.image.sensorLayout.photoBlock) else "")
     lens.image.sensorLayout.colourOrder?.let { add(it) }
     val keys = lens.vendorKeys.count { it.enabled }
     if (keys > 0) add(if (keys == 1) "1 key" else "$keys keys")

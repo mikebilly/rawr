@@ -60,12 +60,13 @@ void main() {
         // Here tileSize = tile rows per band, tileSkip = entries per variant
         // (bands, then the full grid last).
         const int sizes[5] = int[5](3, 5, 7, 9, 13);
+        const bool banded = (pc.flags & CS_FLAG_RL) != 0u && n <= 5;  // cs_rl.comp runs instead
         uint bandRows = max(pc.tileSize, 1u), stride = pc.tileSkip;
         for (int v = 0; v < 5; ++v) {
             for (uint e = 0u; e < stride; ++e) {
                 uint first = e * bandRows;
                 uint rows = e + 1u == stride ? gy : (first < gy ? min(bandRows, gy - first) : 0u);
-                deconvDispatch[uint(v) * stride + e] = (sizes[v] == n && rows > 0u) ? uvec4(gx, rows, 1u, 0u)
+                deconvDispatch[uint(v) * stride + e] = (sizes[v] == n && !banded && rows > 0u) ? uvec4(gx, rows, 1u, 0u)
                                                                                      : uvec4(0u, 1u, 1u, 0u);
             }
         }

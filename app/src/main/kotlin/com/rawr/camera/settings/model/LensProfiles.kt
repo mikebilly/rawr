@@ -80,7 +80,9 @@ data class LensExposure(
     val shutterMaxNs: Long = 0L
 )
 
-const val EXTENDED_SHUTTER_MAX_NS = 25_000_000_000L
+// Rawr 17U fork: 120 s (Ed's 25 s). The 17U honours 30, 60 and 120 s exposures in full (29 Nov: 120 s took 120.8 s from the
+// request, the photo at 122.3 s); CameraRouting.h matches.
+const val EXTENDED_SHUTTER_MAX_NS = 120_000_000_000L
 const val EXTENDED_ISO_MAX = 409_600
 
 /**
@@ -371,8 +373,8 @@ data class LensSensorLayout(
     val colourOrder: String? = null,
     /** Remosaic for the viewfinder, video and merge frames: "fast" or "standard" (GPU). */
     val liveRemosaic: String = "standard",
-    /** Remosaic for single photos: "standard" or "high" (CPU). */
-    val photoRemosaic: String = "high",
+    /** Remosaic for single photos and merged frames: "detail" or "detail+" (4×4 lenses run High for both). */
+    val photoRemosaic: String = "detail",
     /** Same-colour block side for the separate photo stream; Bayer by default. */
     val photoBlock: Int = 1,
     /**
@@ -420,7 +422,9 @@ enum class LensMirror(val wireName: String, val label: String) {
 val SENSOR_LAYOUT_BLOCKS = listOf(1, 2, 4)
 val COLOUR_ORDERS = listOf("RGGB", "GRBG", "GBRG", "BGGR")
 val LIVE_REMOSAIC_QUALITIES = listOf("fast", "standard", "detail")
-val PHOTO_REMOSAIC_QUALITIES = listOf("standard", "high", "detail")
+// Ed's #191: photos are Detail or Detail+. Rawr 17U fork: "standard" stays for 4x4 lenses (the 200 MP tele), where it
+// takes the fast 4x4 path (StillCfaRemosaic.h) instead of High's ~16 s.
+val PHOTO_REMOSAIC_QUALITIES = listOf("standard", "detail", "detail+")
 val PHOTO_OUTPUTS = listOf("full", "reduced", "reduced25", "half")
 
 /** Problems with one lens, in display order; empty when the lens is valid. */

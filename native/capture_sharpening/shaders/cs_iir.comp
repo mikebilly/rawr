@@ -7,7 +7,11 @@
 // mode 1: columns: reads the row-blurred mask from blendImage, keeps the
 //         forward pass in scratch (row-major, now free), writes the result
 //         back to blendImage.
+#extension GL_EXT_control_flow_attributes : require
 layout(local_size_x = 64) in;
+#ifndef IIR_U
+#define IIR_U 4
+#endif
 #include "cs_common.glsl"
 
 float srcAt(uint line, int k) {
@@ -39,7 +43,22 @@ void main() {
     scratch[tmpIndex(line, 2)] = t2;
     float last = s2;
     float tm3 = t0, tm2 = t1, tm1 = t2;
-    for (int j = 3; j < n; ++j) {
+    // The recursion is a dependent chain over few lines, so it is latency bound:
+    // four source samples are loaded ahead of each group (same arithmetic).
+    int j = 3;
+    for (; j + (IIR_U - 1) < n; j += IIR_U) {
+        float sv[IIR_U];
+        [[unroll]] for (int u = 0; u < IIR_U; ++u) sv[u] = srcAt(line, j + u);
+        [[unroll]] for (int u = 0; u < IIR_U; ++u) {
+            float t = B * sv[u] + b1 * tm1 + b2 * tm2 + b3 * tm3;
+            scratch[tmpIndex(line, j + u)] = t;
+            tm3 = tm2;
+            tm2 = tm1;
+            tm1 = t;
+        }
+        last = sv[IIR_U - 1];
+    }
+    for (; j < n; ++j) {
         float s = srcAt(line, j);
         float t = B * s + b1 * tm1 + b2 * tm2 + b3 * tm3;
         scratch[tmpIndex(line, j)] = t;
@@ -62,7 +81,19 @@ void main() {
         scratch[tmpIndex(line, n - 1)] = r1;
         scratch[tmpIndex(line, n - 2)] = r2;
         scratch[tmpIndex(line, n - 3)] = r3;
-        for (int j = n - 4; j >= 0; --j) {
+        int j = n - 4;
+        for (; j >= IIR_U - 1; j -= IIR_U) {
+            float tv[IIR_U];
+            [[unroll]] for (int u = 0; u < IIR_U; ++u) tv[u] = scratch[tmpIndex(line, j - u)];
+            [[unroll]] for (int u = 0; u < IIR_U; ++u) {
+                float r = B * tv[u] + b1 * a1 + b2 * a2 + b3 * a3;
+                scratch[tmpIndex(line, j - u)] = r;
+                a3 = a2;
+                a2 = a1;
+                a1 = r;
+            }
+        }
+        for (; j >= 0; --j) {
             float r = B * scratch[tmpIndex(line, j)] + b1 * a1 + b2 * a2 + b3 * a3;
             scratch[tmpIndex(line, j)] = r;
             a3 = a2;
@@ -73,7 +104,19 @@ void main() {
         imageStore(blendImage, ivec2(int(line), n - 1), vec4(r1));
         imageStore(blendImage, ivec2(int(line), n - 2), vec4(r2));
         imageStore(blendImage, ivec2(int(line), n - 3), vec4(r3));
-        for (int j = n - 4; j >= 0; --j) {
+        int j = n - 4;
+        for (; j >= IIR_U - 1; j -= IIR_U) {
+            float tv[IIR_U];
+            [[unroll]] for (int u = 0; u < IIR_U; ++u) tv[u] = scratch[tmpIndex(line, j - u)];
+            [[unroll]] for (int u = 0; u < IIR_U; ++u) {
+                float r = B * tv[u] + b1 * a1 + b2 * a2 + b3 * a3;
+                imageStore(blendImage, ivec2(int(line), j - u), vec4(r));
+                a3 = a2;
+                a2 = a1;
+                a1 = r;
+            }
+        }
+        for (; j >= 0; --j) {
             float r = B * scratch[tmpIndex(line, j)] + b1 * a1 + b2 * a2 + b3 * a3;
             imageStore(blendImage, ivec2(int(line), j), vec4(r));
             a3 = a2;

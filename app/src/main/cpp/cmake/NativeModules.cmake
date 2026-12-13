@@ -98,6 +98,7 @@ rawrcam_module(develop
   SOURCES
     develop/SharedHighlightRuntime.cpp
     develop/HotPixelConceal.cpp
+    develop/HotPixelMemory.cpp
     develop/DevelopContextBuilder.cpp
     develop/demosaic/AmazeStillProcessor.cpp
     develop/demosaic/RcdStillProcessor.cpp
@@ -105,6 +106,7 @@ rawrcam_module(develop
     develop/demosaic/DualStillProcessor.cpp
     develop/render/StillImageRenderer.cpp
     develop/render/RenderResources.cpp
+    develop/render/GainMapFitStage.cpp
     develop/render/DcpRenderStage.cpp
     develop/render/RenderCommandSession.cpp
     develop/render/StillRenderSequence.cpp
@@ -181,7 +183,10 @@ rawrcam_module(video
   DEPENDS color develop diagnostics_logging diagnostics_timing imaging vulkan
   SOURCES
     video/VideoOutput.cpp
+    video/VideoPip.cpp
     video/VideoFastPath.cpp
+    video/VideoLookahead.cpp
+    video/ImageMotion.cpp
     video/VideoProcessingResources.cpp
     video/VideoRecorder.cpp
     video/VideoSession.cpp
@@ -193,6 +198,9 @@ rawrcam_module(video
     video/Mp4MetadataPatcher.cpp
     video/HevcLogMetadata.cpp
 )
+# The image-motion tracker's CPU loops (corners, Lucas-Kanade) must stay optimized in device Debug builds: at -O0
+# it took ~185 ms a frame on the 17U against 7 ms optimized on a PC.
+set_source_files_properties(video/ImageMotion.cpp PROPERTIES COMPILE_OPTIONS "-O3")
 
 rawrcam_module(renderer
   DIRECTORY renderer
@@ -225,6 +233,8 @@ rawrcam_module(capture
     capture/multiframe/mfsr/MfsrCaptureService.cpp
     capture/multiframe/mfsr/MfsrCaptureJob.cpp
     capture/multiframe/mfsr/MergeProcessor.cpp
+    capture/multiframe/CpuFlowAligner.cpp
+    capture/multiframe/CpuAlignPolicy.cpp
     capture/multiframe/RzslCaptureWriter.cpp
     capture/multiframe/MultiframeFrameRing.cpp
     capture/multiframe/MultiframeCaptureCoordinator.cpp
@@ -255,6 +265,7 @@ rawrcam_module(session
   DEPENDS encoding camera capture color diagnostics_logging diagnostics_probes diagnostics_replay diagnostics_timing geometry imaging metadata monitoring pipeline presentation video vulkan
   SOURCES
     session/SessionEngine.cpp
+    session/SessionCornerBurst.cpp
     session/SessionExposureControls.cpp
     session/SessionWhiteBalanceControls.cpp
     session/SessionToneControls.cpp

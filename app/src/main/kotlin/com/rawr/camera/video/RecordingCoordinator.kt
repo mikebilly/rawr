@@ -143,13 +143,23 @@ class RecordingCoordinator(
                 val startedAt = clockNs()
                 mutableState.value = RecordingState(RecordingPhase.Recording, "REC 00:00")
                 statsJob = scope.launch {
+                    // Rawr 17U fork: RAW video warns while it falls behind (its frame or write queue a quarter full
+                    // since the last second: slow storage or encoder), before frames drop; 3 s past the last one.
+                    var behindUntilNs = 0L
+                    var behindPct = 0
                     while (active.isRecording) {
                         delay(1_000)
                         val stats = withContext(ioDispatcher) { active.journalSnapshot(); active.stats() }
                         val seconds = ((clockNs() - startedAt) / 1_000_000_000L).coerceAtLeast(0)
+                        val pct = stats.optInt("bufferPct", 0)
+                        if (pct >= 25) {
+                            behindUntilNs = clockNs() + 3_000_000_000L
+                            behindPct = pct
+                        }
+                        val behind = clockNs() < behindUntilNs
                         mutableState.value = RecordingState(
                             RecordingPhase.Recording,
-                            "REC %02d:%02d".format(seconds / 60, seconds % 60),
+                            "REC %02d:%02d".format(seconds / 60, seconds % 60) + if (behind) " · BUFFER $behindPct%" else "",
                             VideoTimingState(
                                 actualFps = stats.optDouble("currentFps"),
                                 dropped = stats.optLong("dropped"),

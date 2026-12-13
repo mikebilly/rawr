@@ -69,6 +69,10 @@ struct MultiframeStageTimings {
     // Wall time of the merge run against its GPU-timestamped stages: the stage times below are GPU intervals, the merge
     // also waits on the queue and the GPU idles between its submissions. 0 = not measured.
     double mergeWallMs = 0.0, mergeGpuMs = 0.0, mergeWaitMs = 0.0;
+    // The merge blocked on frames loading from the journal (journal-backed bursts only). 0 = none.
+    double frameLoadWaitMs = 0.0;
+    // CPU alignment (trial): -1 = not used for this shot, else the companions aligned on the CPU and on the GPU.
+    int cpuAlignedFrames = -1, gpuAlignedFrames = 0;
     std::string initNote = "cold";
     [[nodiscard]] double alignmentTotalMs() const noexcept { return refPrepareMs + companionPrepareMs + alignMs; }
     [[nodiscard]] double mergeTotalMs() const noexcept {
@@ -85,7 +89,8 @@ struct MultiframeStageTimings {
 }
 
 // "Captured with Rawr v<version>\nMultiframe GPU merge\n" header.
-std::string buildExifHeader();
+// torch: the frames were lit by the LED torch ("Multiframe GPU merge, torch on").
+std::string buildExifHeader(bool torch = false, bool flashFired = false);
 
 // Header + PARAMETERS (three subgroups) + Tonemap/Film section. Shared by
 // merged DNG and JPEG; timings are appended separately per file horizon.
@@ -96,10 +101,12 @@ std::string buildParametersBlock(const MultiframeTuningView& tuning, const Multi
 // Base Frame Selection section: the base frame and the mean sharpness
 // relative to it (per-frame raw scores stay in RZSL). Empty scores (Middle
 // mode) print the middle reference. pressSelected: the base was chosen at the
-// shutter press (Rexture), so the per-burst sharpness list does not apply.
+// shutter press (Rexture), so the per-burst sharpness list does not apply. pressWindowBase: a full-size burst
+// whose base is the sharpest of its first frames (FullSizeBaseFrame.h); `scores` are then that burst's Bayer
+// sharpness scores, and the first frame's is shown relative to the base.
 std::string buildSharpnessSection(MultiframeBaseFrameMode mode, const std::vector<float>& scores,
                                   std::uint32_t referenceIndex, std::uint32_t frameCount, bool pressSelected = false,
-                                  bool firstFrameBase = false);
+                                  bool pressWindowBase = false);
 
 // "Multiframe: T ms" + four stage lines + "Multiframe timings breakdown:"
 // eight detail lines. Shared string for DNG and (via context) JPEG.

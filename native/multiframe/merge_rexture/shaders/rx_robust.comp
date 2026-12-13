@@ -1,12 +1,14 @@
 #version 450
+#extension GL_EXT_control_flow_attributes : require
 #extension GL_GOOGLE_include_directive : enable
 // Rexture robustness of one companion frame, fused: motion prior (flow spread of the 3 x 3 neighbouring fine tiles),
 // bilinear flow field, photometric test on the half-resolution guide (noise-corrected difference of the base's and the
 // warped frame's 3 x 3 colour means; sigma^2 = max(min(base, alt local variance), expected noise); weight
 // exp(-k q), k = 0.1 * 9 / s, s = ROBUST_S1 on tiles whose flow disagrees with its neighbours, 9 elsewhere; down to ROBUST_S1_TEXTURED on flagged tiles
 // whose base frame is more textured than noise), then the 5 x 5
-// minimum filter, and the update of the half-resolution support (sum of robustness) map. One workgroup = 16 x 16 guide
-// positions; the unfiltered robustness of the 20 x 20 neighbourhood lives in shared memory. Starts from robust_flow_scale, robust_photometric, robust_erode5,
+// minimum filter, and the update of the half-resolution support (sum of robustness) map. One workgroup = 32 x 32 guide
+// positions (each invocation 2 x 2, 16 apart); the unfiltered robustness of the 36 x 36 neighbourhood lives in shared
+// memory, so the halo the minimum filter needs costs 1.27x the outputs instead of 1.56x at 16 x 16. Starts from robust_flow_scale, robust_photometric, robust_erode5,
 // support_accumulate.
 #include "rx_common.glsl"
 
@@ -24,7 +26,7 @@ layout(set = 0, binding = 8, r32f) writeonly uniform image2D dbgScaleI;   // ver
 // restore (rx_moving.comp) needs the share of companions rejected for motion; frames shifted out of the image near its border
 // are not motion
 layout(set = 0, binding = 9, rg16f) uniform image2D motI;
-layout(push_constant) uniform P { float alpha, beta; int debug; } p;
+layout(push_constant) uniform P { float alpha, beta; int debug; float gain; } p;
 
 const float MOTION_THRESHOLD = 0.65, ROBUST_S1 = 1.5, ROBUST_S2 = 9.0, ROB_K = 0.1;
 // Where the flow disagrees AND the base frame holds texture above its noise (3 x 3 guide variance over its expected noise
@@ -33,8 +35,11 @@ const float MOTION_THRESHOLD = 0.65, ROBUST_S1 = 1.5, ROBUST_S2 = 9.0, ROB_K = 0
 // the base frame; 55% here). Flat flagged areas (sky, walls: the flow there is arbitrary) keep s = 1.5. 0.3 keeps 63% (HDR+
 // Quality 68%) but a moving crowd then keeps single-frame grain: the two trade through the same frame rejection.
 const float ROBUST_S1_TEXTURED = 1.0, TEX_LO = 1.0, TEX_HI = 1.6;
-const int T = 20;
+const int OT = 32, T = OT + 4;  // outputs per workgroup side (kRobustTile on the host), with the 5 x 5 halo
+const int NT = OT / 8 + 2;      // fine tiles (8 guide positions) the T x T window and its bilinear flow touch
 shared float sPre[T * T];
+shared float sTs[NT * NT];      // motion-prior scale of those tiles
+shared vec2 sFl[NT * NT];       // fine tile flow of the same tiles (clamped to the grid)
 
 // motion prior of fine tile t: s1 where the flow of the 3 x 3 neighbouring tiles spreads, else s2
 float tileScale(ivec2 t) {
@@ -67,9 +72,9 @@ float preAt(ivec2 q, ivec2 gsz) {
     float tot = 0.0;
     for (int j = 0; j < 2; ++j)
         for (int i = 0; i < 2; ++i) {
-            ivec2 tq = clamp(ivec2(b) + ivec2(i, j), ivec2(0), tn - 1);
+            const ivec2 jj = ivec2(b) + ivec2(i, j) - (ivec2(gl_WorkGroupID.xy) * (OT / 8) - 1);   // index into the workgroup's tile flows
             float w = (i == 1 ? fr.x : 1.0 - fr.x) * (j == 1 ? fr.y : 1.0 - fr.y);
-            acc += w * imageLoad(flowI, tq).xy;
+            acc += w * sFl[jj.y * NT + jj.x];
             tot += w;
         }
     bool ok = tot > 1e-8;
@@ -79,10 +84,15 @@ float preAt(ivec2 q, ivec2 gsz) {
     ivec2 c = ivec2(roundEven(l));
     vec3 accM = vec3(0.0), accV = vec3(0.0);
     float z = 0.0;
-    for (int dy = -1; dy <= 1; ++dy)
-        for (int dx = -1; dx <= 1; ++dx) {
-            ivec2 tq = clamp(c + ivec2(dx, dy), ivec2(0), gsz - 1);
-            float w = dq(float(tq.y) - l.y) * dq(float(tq.x) - l.x);
+    // The 3x3 warp uses three weights per axis. Keep the original row-major accumulation order.
+    ivec3 x = clamp(c.x + ivec3(-1, 0, 1), ivec3(0), ivec3(gsz.x - 1));
+    ivec3 y = clamp(c.y + ivec3(-1, 0, 1), ivec3(0), ivec3(gsz.y - 1));
+    vec3 wx = vec3(dq(float(x.x) - l.x), dq(float(x.y) - l.x), dq(float(x.z) - l.x));
+    vec3 wy = vec3(dq(float(y.x) - l.y), dq(float(y.y) - l.y), dq(float(y.z) - l.y));
+    [[unroll]] for (int j = 0; j < 3; ++j)
+        [[unroll]] for (int i = 0; i < 3; ++i) {
+            ivec2 tq = ivec2(x[i], y[j]);
+            float w = wy[j] * wx[i];
             accM += w * imageLoad(altMeanI, tq).xyz;
             accV += w * imageLoad(altVarI, tq).xyz;
             z += w;
@@ -93,10 +103,16 @@ float preAt(ivec2 q, ivec2 gsz) {
     vec3 d = a - bm;
     float ds = dot(d, d);
     vec3 vn = (p.alpha * max(a, vec3(0.0)) + p.beta) * vec3(1.0, 0.5, 1.0);
-    float nl = (8.0 / 9.0) * (vn.x + vn.y + vn.z), nd = (2.0 / 9.0) * (vn.x + vn.y + vn.z);
+    float noise = vn.x + vn.y + vn.z;
+#ifdef RX_SHADOW
+    const vec3 altNoise = (p.gain * p.alpha * max(a, vec3(0.0)) + p.gain * p.gain * p.beta) * vec3(1.0, 0.5, 1.0);
+    noise = 0.5 * (noise + altNoise.x + altNoise.y + altNoise.z);
+#endif
+    float nl = (8.0 / 9.0) * noise, nd = (2.0 / 9.0) * noise;
     float shrink = ds / max(ds + nd, 1e-30);
     if (ds > 0.0) ds = ds * shrink * shrink;
-    float sc = tileScale(clamp(q / 8, ivec2(0), tn - 1));    // tile of the quad: (2 q) / 16
+    const ivec2 tq8 = clamp(q / 8, ivec2(0), tn - 1);    // tile of the quad: (2 q) / 16
+    float sc = sTs[(tq8.y - (int(gl_WorkGroupID.y) * (OT / 8) - 1)) * NT + (tq8.x - (int(gl_WorkGroupID.x) * (OT / 8) - 1))];
     if (sc < ROBUST_S2) {
         float texture = smoothstep(TEX_LO, TEX_HI, (v.x + v.y + v.z) / max(vn.x + vn.y + vn.z, 1e-30));
         sc = mix(sc, ROBUST_S1_TEXTURED, texture);
@@ -104,6 +120,10 @@ float preAt(ivec2 q, ivec2 gsz) {
     vec3 mv = min(v, bv);
     float ssg = max(mv.x + mv.y + mv.z, nl);
     float kq = ROB_K * ROBUST_S2 / max(sc, 1e-6);
+#ifdef RX_SHADOW
+    // A heavier companion needs stronger agreement because a misplaced sample has more influence.
+    kq *= sqrt(rxShadowNoiseWeight(rxShadowVarianceRatio(a.y, p.gain, p.alpha, p.beta)));
+#endif
     float r = exp(-kq * ds / ssg);
     bool good = inb && !any(isnan(bm)) && !any(isinf(bm)) && sc > 0.0;
     return good ? r : 0.0;
@@ -112,35 +132,44 @@ float preAt(ivec2 q, ivec2 gsz) {
 void main() {
     const ivec2 t2 = ivec2(gl_LocalInvocationID.xy);
     const int tid = t2.y * 16 + t2.x;
-    const ivec2 o0 = ivec2(gl_WorkGroupID.xy) * 16;
+    const ivec2 o0 = ivec2(gl_WorkGroupID.xy) * OT;
     const ivec2 gsz = imageSize(baseMeanI);
+    if (tid < NT * NT) {
+        const ivec2 tb = ivec2(gl_WorkGroupID.xy) * (OT / 8) - 1, tnn = imageSize(flowI), tc = clamp(tb + ivec2(tid % NT, tid / NT), ivec2(0), tnn - 1);
+        sTs[tid] = tileScale(tc);
+        sFl[tid] = imageLoad(flowI, tc).xy;
+    }
+    barrier();
     for (int i = tid; i < T * T; i += 256) {
         ivec2 q = clamp(o0 - 2 + ivec2(i % T, i / T), ivec2(0), gsz - 1);   // minimum filter: edge 'nearest'
         sPre[i] = preAt(q, gsz);
     }
     barrier();
-    ivec2 q = o0 + t2;
-    if (q.x >= gsz.x || q.y >= gsz.y) return;
-    float er = 1e30;
-    for (int dy = 0; dy < 5; ++dy)
-        for (int dx = 0; dx < 5; ++dx) er = min(er, sPre[(t2.y + dy) * T + t2.x + dx]);
-    imageStore(erI, q, vec4(er));
-    imageStore(supportI, q, vec4(imageLoad(supportI, q).x + max(er, 0.0)));
-    {
-        ivec2 tn = imageSize(flowI);
-        vec2 g = (vec2(2 * q) + 0.5) / 16.0 - 0.5, b = floor(g), fr = g - b;
-        vec2 acc = vec2(0.0);
-        for (int j = 0; j < 2; ++j)
-            for (int i = 0; i < 2; ++i)
-                acc += (i == 1 ? fr.x : 1.0 - fr.x) * (j == 1 ? fr.y : 1.0 - fr.y) * imageLoad(flowI, clamp(ivec2(b) + ivec2(i, j), ivec2(0), tn - 1)).xy;
-        vec2 l = vec2(q) + 0.5 * acc;
-        if (l.x >= 1.0 && l.y >= 1.0 && l.x < float(gsz.x) - 1.0 && l.y < float(gsz.y) - 1.0)
-            imageStore(motI, q, vec4(imageLoad(motI, q).xy + vec2(1.0 - clamp(er, 0.0, 1.0), 1.0), 0.0, 0.0));
-    }
-    if (p.debug != 0) {
-        imageStore(dbgPreI, q, vec4(sPre[(t2.y + 2) * T + t2.x + 2]));
-        ivec2 tn = imageSize(flowI);
-        if ((q.x & 7) == 0 && (q.y & 7) == 0 && q.x / 8 < tn.x && q.y / 8 < tn.y)
-            imageStore(dbgScaleI, q / 8, vec4(tileScale(q / 8)));
+    const ivec2 tn = imageSize(flowI);
+    // Rolled: unrolled, the four outputs' registers cost occupancy and the pass ran ~1.8x slower on Adreno 840.
+    [[dont_unroll]] for (int k = 0; k < (OT / 16) * (OT / 16); ++k) {
+        const ivec2 lq = t2 + 16 * ivec2(k % (OT / 16), k / (OT / 16));
+        const ivec2 q = o0 + lq;
+        if (q.x >= gsz.x || q.y >= gsz.y) continue;
+        float er = 1e30;
+        for (int dy = 0; dy < 5; ++dy)
+            for (int dx = 0; dx < 5; ++dx) er = min(er, sPre[(lq.y + dy) * T + lq.x + dx]);
+        imageStore(erI, q, vec4(er));
+        imageStore(supportI, q, vec4(imageLoad(supportI, q).x + max(er, 0.0)));
+        {
+            vec2 g = (vec2(2 * q) + 0.5) / 16.0 - 0.5, b = floor(g), fr = g - b;
+            vec2 acc = vec2(0.0);
+            for (int j = 0; j < 2; ++j)
+                for (int i = 0; i < 2; ++i)
+                    acc += (i == 1 ? fr.x : 1.0 - fr.x) * (j == 1 ? fr.y : 1.0 - fr.y) * imageLoad(flowI, clamp(ivec2(b) + ivec2(i, j), ivec2(0), tn - 1)).xy;
+            vec2 l = vec2(q) + 0.5 * acc;
+            if (l.x >= 1.0 && l.y >= 1.0 && l.x < float(gsz.x) - 1.0 && l.y < float(gsz.y) - 1.0)
+                imageStore(motI, q, vec4(imageLoad(motI, q).xy + vec2(1.0 - clamp(er, 0.0, 1.0), 1.0), 0.0, 0.0));
+        }
+        if (p.debug != 0) {
+            imageStore(dbgPreI, q, vec4(sPre[(lq.y + 2) * T + lq.x + 2]));
+            if ((q.x & 7) == 0 && (q.y & 7) == 0 && q.x / 8 < tn.x && q.y / 8 < tn.y)
+                imageStore(dbgScaleI, q / 8, vec4(tileScale(q / 8)));
+        }
     }
 }

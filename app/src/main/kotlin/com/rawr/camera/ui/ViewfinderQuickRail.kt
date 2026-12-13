@@ -23,6 +23,7 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.Layout
 import androidx.compose.ui.layout.onGloballyPositioned
+import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.layout.positionInParent
 import androidx.compose.ui.layout.ParentDataModifier
 import androidx.compose.ui.platform.testTag
@@ -267,6 +268,11 @@ private const val HELP_HL_MODE =
         "OPP adds THR (where clipping starts) and CMP (highlight compression)."
 
 /** Tabs of the viewfinder top sheet, in order. LENS is photo only; VF follows the "eye controls" setting. */
+/** Rawr 17U fork: the focus peaking sensitivity id, mirrored from the settings for the MONITOR tab's chip. */
+internal object PeakingLevelState {
+    var id by mutableStateOf("peaking.normal")
+}
+
 internal enum class QuickSheetTab(val label: String) {
     Exposure("EXPO"), Highlights("HIGHL"), Detail("DETAIL"), Lens("LENS"), Monitor("MONITOR"), Scopes("SCOPES"), Vf("VF")
 }
@@ -300,7 +306,7 @@ internal fun ViewfinderQuickPanel(
     val shown = if (tab in tabs) tab else tabs.first()
     androidx.compose.foundation.layout.Column(
         modifier
-            .background(Color.Black.copy(alpha = .66f), androidx.compose.foundation.shape.RoundedCornerShape(14.dp))
+            .flatSheet(androidx.compose.foundation.shape.RoundedCornerShape(14.dp), Color.Black.copy(alpha = .66f))
             .pointerInput(Unit) { detectTapGestures(onTap = {}) }  // taps inside never focus the viewfinder
             .testTag("quick_sheet")
             .padding(8.dp),
@@ -309,12 +315,15 @@ internal fun ViewfinderQuickPanel(
         // The chosen tab is scrolled into view (the eye opens on MONITOR, past the first tabs).
         val tabScroll = rememberScrollState()
         var shownTabX by remember { mutableStateOf(-1) }
+        var tabsViewport by remember { mutableStateOf(0) }
         val tabMarginPx = with(androidx.compose.ui.platform.LocalDensity.current) { 40.dp.roundToPx() }
-        androidx.compose.runtime.LaunchedEffect(shown, shownTabX) {
-            if (shownTabX >= 0) tabScroll.animateScrollTo((shownTabX - tabMarginPx).coerceAtLeast(0))
+        // Scrolled only as far as needed for the chosen tab's end to show (it scrolled the ✕ half out when the tab
+        // already fitted).
+        androidx.compose.runtime.LaunchedEffect(shown, shownTabX, tabsViewport) {
+            if (shownTabX >= 0 && tabsViewport > 0) tabScroll.animateScrollTo((shownTabX + tabMarginPx * 2 - tabsViewport).coerceAtLeast(0))
         }
         androidx.compose.foundation.layout.Row(
-            Modifier.horizontalScroll(tabScroll),
+            Modifier.onSizeChanged { tabsViewport = it.width }.horizontalScroll(tabScroll),
             horizontalArrangement = androidx.compose.foundation.layout.Arrangement.spacedBy(5.dp),
             verticalAlignment = Alignment.CenterVertically
         ) {
@@ -494,8 +503,40 @@ internal fun ViewfinderQuickPanel(
                     }
                     QuickSheetTab.Monitor -> {
                         // Same actions as Ed's MONITORING panel (MonitorPanel.kt), as chips.
+                        // Rawr 17U fork: PEAKING has three states - OFF, FOCUS (while focusing, as before), ALWAYS.
+                        run {
+                            val peaking = com.rawr.camera.model.OverlayMode.Peaking in state.armedOverlays
+                            val always = peaking && com.rawr.camera.model.OverlayMode.PeakingAlways in state.armedOverlays
+                            val value = if (always) "ALWAYS" else if (peaking) "FOCUS" else "OFF"
+                            RailChip(
+                                value = value,
+                                label = "PEAKING",
+                                active = peaking,
+                                enabled = true,
+                                description = "Peaking $value. Tap for off, while focusing, or always.",
+                                tag = CaptureTestTags.monitorArm("peaking"),
+                                width = chipWidth,
+                                help = HELP_PEAKING
+                            ) {
+                                dispatch(com.rawr.camera.architecture.ToggleOverlayArmed(
+                                    if (peaking && !always) com.rawr.camera.model.OverlayMode.PeakingAlways
+                                    else com.rawr.camera.model.OverlayMode.Peaking))
+                            }
+                            // Sensitivity, the same setting as Settings > Display (as in apos-fandango's rawr-xiaomi14u 55584558).
+                            val levels = listOf("peaking.low" to "LOW", "peaking.normal" to "NORMAL", "peaking.high" to "HIGH")
+                            val level = levels.indexOfFirst { it.first == PeakingLevelState.id }.coerceAtLeast(0)
+                            RailChip(
+                                value = levels[level].second,
+                                label = "PEAK LVL",
+                                active = peaking,
+                                enabled = true,
+                                description = "Peaking sensitivity ${levels[level].second}. Tap to cycle.",
+                                tag = CaptureTestTags.monitorArm("peaking_level"),
+                                width = chipWidth,
+                                help = HELP_PEAK_LEVEL
+                            ) { onEvent(CaptureQuickEvent.SetPeakingSensitivity(levels[(level + 1) % levels.size].first)) }
+                        }
                         listOf(
-                            Triple("PEAKING", com.rawr.camera.model.OverlayMode.Peaking, HELP_PEAKING),
                             Triple("RAW HIGHL", com.rawr.camera.model.OverlayMode.RawHighlights, HELP_RAW_HL),
                             Triple("TONEMAP S", com.rawr.camera.model.OverlayMode.TonemapShadows, HELP_TONEMAP_S)
                         ).forEach { (label, overlay, help) ->
@@ -751,7 +792,9 @@ private fun FrameStepper(
 }
 
 private const val HELP_PEAKING =
-    "Peaking: outlines what is in focus. Shown while you focus (overlays arm and show on their own)."
+    "Peaking: outlines what is in focus. FOCUS shows it while you focus; ALWAYS keeps it on, also in auto focus, to see what the camera is focusing on."
+private const val HELP_PEAK_LEVEL =
+    "Peaking sensitivity: LOW outlines only the sharpest edges, HIGH outlines more. Same setting as Settings > Display."
 private const val HELP_RAW_HL =
     "Raw highlights: marks the areas clipped in the RAW, before any tone mapping."
 private const val HELP_TONEMAP_S =

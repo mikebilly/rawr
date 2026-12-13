@@ -34,6 +34,8 @@ class CameraDeviceSession final {
     // retry = a repeat of a start the camera service rejected as unlisted: no discovery sweep and no reject line per
     // attempt (the sweep probes up to 63 ids and logs each), it runs once for the attempt that finds the camera.
     std::optional<LensRoute> select(const LensRoute&, const Diagnostic&, bool retry = false);
+    // Rawr 17U fork: the RAW size a route would stream, negotiated as select() does, without selecting it.
+    std::optional<std::pair<uint32_t, uint32_t>> negotiatedRawSize(const LensRoute& route) const;
     // True when the last select() failed only because the camera service does not list a camera id this process
     // has opened before: the id comes back once the HAL finishes closing the device (after a forced close).
     bool lastSelectRejectedTransient() const noexcept { return selectRejectedTransient_; }
@@ -147,6 +149,13 @@ class CameraDeviceSession final {
     // the running repeating request (resubmit to send it). False when the lens has no such key.
     void setOpticalZoomCode(std::optional<double> code) { opticalZoomCode_ = code; }
     bool applyOpticalZoomCode(const Diagnostic& diag);
+    // Rawr 17U fork: RAW video's monitor - a display surface (the app's SurfaceView) the camera's ISP fills while a RAW
+    // recording runs, so the viewfinder needs no RAW development then. Configured with the next session (not owned);
+    // targeted only while recording (setMonitorTargeted, then resubmit). Not with LOFIC.
+    void setMonitorWindow(ANativeWindow* window) noexcept { monitorWindow_ = window; }
+    [[nodiscard]] ANativeWindow* monitorWindow() const noexcept { return monitorWindow_; }
+    [[nodiscard]] bool monitorConfigured() const noexcept { return monitorConfigured_; }
+    bool setMonitorTargeted(bool targeted, const Diagnostic& diag);
 
    private:
     // The lens's profile keys with the optical zoom position above applied.
@@ -188,8 +197,14 @@ class CameraDeviceSession final {
     ANativeWindow* captureWindow_ = nullptr;
     bool captureConfigured_ = false;
     std::vector<CameraKeySetting> stillKeys_;
+    // Rawr 17U fork: the still asks for its own sensor mode and hands over a quad (2x2) frame that Rawr remosaics
+    // (1x 50MP Q, Tele 50MP Q). The camera's AWB measures that frame as if it were Bayer and lands yellow, so in Auto
+    // WB the still takes the viewfinder's AWB gains and transform (the viewfinder streams plain Bayer).
+    bool stillHoldsViewfinderWb_ = false;
     std::string stillKeysCameraId_;
     std::string stillGate_;  // the recipe's vendor gate: its preset adds per-still keys and result probes
+    ANativeWindow* monitorWindow_ = nullptr;  // Rawr 17U fork: RAW video monitor (see setMonitorWindow)
+    bool monitorConfigured_ = false, monitorTargeted_ = false;
     AImageReader* companionReader_ = nullptr;
     ANativeWindow* companionWindow_ = nullptr;  // set once the companion is part of the session
     bool companionTargeted_ = false;

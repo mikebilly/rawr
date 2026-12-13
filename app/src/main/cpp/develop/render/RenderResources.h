@@ -9,6 +9,7 @@
 #include "develop/render/RenderDeviceContext.h"
 #include "develop/render/RenderedStillTypes.h"
 #include "develop/render/DcpRenderStage.h"
+#include "develop/render/GainMapFitStage.h"
 #include "capture_sharpening/CaptureSharpening.h"
 #include "local_tone/ExposureFusion.h"
 #include "post_demosaic/PostDemosaicProcessor.h"
@@ -48,9 +49,10 @@ class RenderResources final {
     VkBuffer readbackBuffer() const noexcept { return readback_; }
     VkBuffer gainmapReadbackBuffer() const noexcept { return mapReadback_; }
     uint32_t gainmapStorageHeight() const noexcept {
-        return mapWidth_ ? uint32_t(mapReadbackBytes_ / (VkDeviceSize(mapWidth_) * 4)) : 0;
+        return mapStorageHeight_;
     }
 
+    GainMapFitStage* gainMapFit() const noexcept { return fitThisCapture_ ? gainMapFit_.get() : nullptr; }
     bool ensureFilm(const RenderedStillContext& rendered);
     void destroyFilm() noexcept;
 
@@ -103,6 +105,9 @@ class RenderResources final {
     bool mapReadbackCoherent_ = true;
     uint32_t mapWidth_ = 0;
     uint32_t mapHeight_ = 0;
+    uint32_t mapStorageHeight_ = 0;
+    std::unique_ptr<GainMapFitStage> gainMapFit_;
+    bool fitThisCapture_ = false;
     std::unique_ptr<gainmap::GainmapCompute> gainmap_;
     VkDevice gainmapDevice_ = VK_NULL_HANDLE;
     std::unique_ptr<rawr::post::PostDemosaicProcessor> postDemosaic_;

@@ -1,6 +1,7 @@
 package com.rawr.camera.ui
 
 import kotlin.test.*
+import com.rawr.camera.ui.viewfinder.crosshairArms
 
 class LevelCrosshairTest {
     private fun arms(landscape: Float, flat: Float) = crosshairArms(landscape, flat, major = 34f, minor = 18f, floor = 12f)

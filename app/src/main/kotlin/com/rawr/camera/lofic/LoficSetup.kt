@@ -43,7 +43,10 @@ internal enum class LoficSetup(
         /** Highest analog ISO (Long analog gain 15.94); above it the HAL adds digital gain after the RAW. */
         const val ISO_MAX_ANALOG = 797
 
-        /** Long/Short ratio with the root module: k = 212 x Long analog gain (gain = ISO / 50). */
-        fun modelK(iso: Int): Double = 212.0 * minOf(iso / 50.0, 15.94)
+        /**
+         * Long/Short ratio with the root module: k = 207 x Long analog gain (gain = ISO / 50). Measured on flat frames,
+         * 29 Nov 2026: 207-208 at ISO 50, 1640-1665 at ISO 400 (the specification's model is 212 x gain).
+         */
+        fun modelK(iso: Int): Double = 207.0 * minOf(iso / 50.0, 15.94)
     }
 }

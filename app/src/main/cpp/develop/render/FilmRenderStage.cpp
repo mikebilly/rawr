@@ -4,12 +4,69 @@
 #include <unistd.h>
 
 #include <algorithm>
+#include <chrono>
+#include <optional>
 #include <cmath>
 #include <cstring>
 
 #include "color/FilmExposure.h"
 
 namespace rawrcam::develop::rendered {
+namespace {
+// Film tiles run dozens of passes of very different cost. Submitting (and
+// waiting) after every pass keeps the shared queue free for the viewfinder
+// but costs ~1 ms of round trip per pass, which dominated film stills. This
+// batches passes into submits of about kBudgetMs of GPU work, estimating the
+// per-pass time from the previous batch, so the viewfinder still waits at
+// most about one budget plus one pass behind film work.
+class FilmPassBatcher {
+public:
+    explicit FilmPassBatcher(RenderCommandSession& commands) : commands_(commands) { commands_.beginSpan(); }
+
+    void passDone() {
+        ++pending_;
+        if (pending_ * perPassMs_ < budgetMs_) return;
+        commands_.endSpan();
+        const auto t0 = std::chrono::steady_clock::now();
+        commands_.submitAndRestart("film pass");
+        const double wallMs = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+        // GPU time of the batch: the wall time also counts waiting behind
+        // preview frames on the shared queue, which would make every pass
+        // look expensive and collapse batching to one pass per submit.
+        const std::optional<double> gpuMs = commands_.spanMs();
+        const double ms = gpuMs.value_or(wallMs);
+        perPassMs_ = std::max(ms / pending_, 0.01);
+        pending_ = 0;
+        if (gpuMs) {
+            // Each submit waits behind the preview work queued ahead of it.
+            // A heavy preview look (tens of ms a frame) would leave film a
+            // few percent of the GPU at 4 ms a submit, so the batch grows to
+            // half the observed wait: the viewfinder keeps about two thirds
+            // of the GPU, light looks keep ~4 ms batches.
+            const double wait = std::max(wallMs - *gpuMs, 0.0);
+            waitMs_ = waitMs_ < 0.0 ? wait : 0.7 * waitMs_ + 0.3 * wait;
+            budgetMs_ = std::clamp(0.5 * waitMs_, kMinBudgetMs, kMaxBudgetMs);
+        }
+        commands_.beginSpan();
+    }
+    // The caller submitted on its own (chunk boundary): nothing is pending.
+    void flushedExternally() {
+        pending_ = 0;
+        commands_.beginSpan();
+    }
+
+private:
+    static constexpr double kMinBudgetMs = 4.0;
+    // Upper bound per submit (Adreno watchdog margin, viewfinder latency).
+    static constexpr double kMaxBudgetMs = 32.0;
+    RenderCommandSession& commands_;
+    uint32_t pending_ = 0;
+    double perPassMs_ = 1.0e9;  // no estimate yet: the first pass goes alone
+    double budgetMs_ = kMinBudgetMs;
+    double waitMs_ = -1.0;  // EMA of the wait behind other queue work
+};
+}  // namespace
+
 FilmRenderOutcome renderFilmOrTone(RenderResources& resources, RenderCommandSession& commands,
                                    const RenderedStillContext& rendered, VkImageView sourceView,
                                    [[maybe_unused]] const std::string& filesDir,
@@ -132,15 +189,13 @@ FilmRenderOutcome renderFilmOrTone(RenderResources& resources, RenderCommandSess
                 std::memcpy(fri.boostInfo, boost.values, sizeof(fri.boostInfo));
                 fri.hasBoostInfo = true;
             }
-            // A 512x256 film tile runs dozens of passes (~70 ms on Adreno 840) and
-            // the passes vary too much in cost to batch safely, so every pass is its
-            // own submission and the preview queue runs in between. This trades film
-            // throughput (it now shares the GPU with a 30 fps preview) for a smooth
-            // viewfinder.
-            std::function<void()> filmPassFlush = [&] { commands.submitAndRestart("film pass"); };
+            // A 512x256 film tile runs dozens of passes of very different cost;
+            // passes are batched into ~4 ms submits (FilmPassBatcher) so the
+            // preview queue still runs in between and the viewfinder stays smooth.
+            FilmPassBatcher filmPasses(commands);
             if (rendered.filmTiled) {
-                fri.passBoundaryUserData = &filmPassFlush;
-                fri.passBoundary = [](void* user) { (*static_cast<std::function<void()>*>(user))(); };
+                fri.passBoundaryUserData = &filmPasses;
+                fri.passBoundary = [](void* user) { static_cast<FilmPassBatcher*>(user)->passDone(); };
             }
             if (rendered.filmTiled) {
                 const uint32_t columns = (rendered.width + fri.tileWidth - 1u) / fri.tileWidth;
@@ -151,10 +206,13 @@ FilmRenderOutcome renderFilmOrTone(RenderResources& resources, RenderCommandSess
                     fri.tileFirst = first;
                     fri.tileCount = std::min(tilesPerSubmit, tileCount - first);
                     fri.tileFinalize = first + fri.tileCount == tileCount;
+                    // The first chunk staged the full input; later chunks reuse it.
+                    fri.tileReuseInput = first > 0u;
                     resources.film().record(fri);
                     if (!fri.tileFinalize) {
                         commands.submitAndRestart("film tiles " + std::to_string(first) + "-" +
                                                   std::to_string(first + fri.tileCount - 1u));
+                        filmPasses.flushedExternally();
                     }
                 }
             } else {

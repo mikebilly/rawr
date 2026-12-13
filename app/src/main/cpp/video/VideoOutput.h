@@ -16,6 +16,7 @@
 #include <vector>
 
 #include "imaging/FrameLimits.h"
+#include "video/VideoPip.h"
 #include "rawr/vk/OwnedImage.h"
 namespace rawrcam::vulkan {
 class VulkanContext;
@@ -39,7 +40,11 @@ class VideoOutput final {
     }
     // YUV mode: converts output image imageIndex into its encoder buffer. Recorded
     // after the tonemap, with the image in GENERAL layout.
-    void recordYuvPack(VkCommandBuffer command, uint32_t imageIndex);
+    // [pipGamut]/[pipTransfer]: the picture's encoding, for the front camera box drawn before the buffer goes out.
+    void recordYuvPack(VkCommandBuffer command, uint32_t imageIndex, uint32_t pipGamut = 0, uint32_t pipTransfer = 1);
+    // Rawr 17U fork: the front camera box (VideoPip) into encoder buffer [imageIndex], after its Y'CbCr is written
+    // and before it is handed to the encoder. No-op when the box is off.
+    void recordPip(VkCommandBuffer command, uint32_t imageIndex, uint32_t gamut, uint32_t transfer);
     uint64_t yuvNoBufferDrops() const noexcept { return yuvNoBuffer_.load(std::memory_order_relaxed); }
     struct YuvStats {
         uint64_t noBuffer = 0;
@@ -75,6 +80,11 @@ class VideoOutput final {
     // presentTimeNs (CLOCK_MONOTONIC) becomes the encoded frame's PTS when the
     // driver supports display timing; 0 keeps the queue-time timestamp.
     VkResult present(VkQueue queue, uint32_t frameSlot, uint32_t imageIndex, uint64_t presentTimeNs);
+    // Hands an acquired YUV output image back unencoded (stabiliser look-ahead warm-up: the frame is not due yet).
+    // Its encoder buffer returns to the front of the ready queue at once (later GPU writes to it are queued behind
+    // this frame's); the image slot itself (descriptor set, internal image) stays reserved until the frame's GPU
+    // work is done. The caller holds the queue lock. False outside YUV mode (no cancel there).
+    bool cancel(VkQueue queue, uint32_t imageIndex);
     // Whether present() stamps frames with the caller's time.
     bool stampsPresentTime() const noexcept;
     // CLOCK_MONOTONIC at start(). Frames captured earlier predate the recording.
@@ -120,6 +130,7 @@ class VideoOutput final {
     std::array<VkFence, kYuvImages> yuvFences_{};
     std::deque<ReadyImage> readyImages_;
     std::deque<uint32_t> pendingImages_;
+    std::deque<uint32_t> cancelledImages_;  // reserved until their fence signals (cancel())
     uint32_t outstandingImages_ = 0;
     uint32_t nextYuvIndex_ = 0;
     mutable std::mutex yuvMutex_;
@@ -139,6 +150,7 @@ class VideoOutput final {
     VkPipeline packPipeline_ = VK_NULL_HANDLE;
     VkDescriptorPool packPool_ = VK_NULL_HANDLE;
     std::array<VkDescriptorSet, kYuvImages> packSets_{};
+    std::unique_ptr<VideoPip> pip_;  // Rawr 17U fork: front camera box
     static constexpr uint32_t kPreferredEncoderImages = 5;
     static constexpr uint64_t kEncoderAcquireWaitNs = 3'000'000;
     rawrcam::vulkan::VulkanContext& context_;

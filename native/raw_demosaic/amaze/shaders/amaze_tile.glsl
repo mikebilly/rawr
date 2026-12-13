@@ -17,9 +17,8 @@ struct TileParams {
 layout(std430, set = 0, binding = 1) readonly buffer TileParamsBatch { TileParams tiles[]; };
 #define tile tiles[gl_WorkGroupID.z]
 #define TILE_SLOT gl_WorkGroupID.z
-// Per-tile slot sizes, shared with amaze.wgsl (SRC_PIX / OUT_PIX).
+// Per-tile slot sizes, shared with amaze.wgsl (SRC_PIX).
 const uint kSrcPix = 25600u;
-const uint kOutPix = 16384u;
 
 // Packed {R,G1,G2,B} component at raw position p for BayerPattern (rcd_common.glsl).
 int cfaComponent(ivec2 p, uint pattern) {

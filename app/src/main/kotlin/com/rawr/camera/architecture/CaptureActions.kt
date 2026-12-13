@@ -39,6 +39,7 @@ data object CycleOutputFormat : PresentationCaptureAction
 data object ToggleMonitorPanel : PresentationCaptureAction
 
 data object ToggleWhiteBalancePanel : PresentationCaptureAction
+data object ToggleAspectPanel : PresentationCaptureAction
 
 /** Arms (or disarms) the WB sampler and closes the WB panel so the viewfinder takes the tap. */
 data object ToggleWhiteBalancePick : PresentationCaptureAction
@@ -52,6 +53,9 @@ data class SetLensBarGrouping(val value: com.rawr.camera.settings.model.LensBarG
 data class SetLensBarSize(val value: com.rawr.camera.settings.model.LensBarSize) : PresentationCaptureAction
 
 data class SetCaptureLayout(val layout: CaptureControlLayout) : PresentationCaptureAction
+
+/** Ed's capture elements UI (#188): the grid element and the quick-controls drawer cycle the grid. */
+data class SetCaptureGrid(val mode: com.rawr.camera.model.GridMode) : PresentationCaptureAction
 
 data class SetCaptureMode(val mode: CaptureMode) : PresentationCaptureAction
 
@@ -105,6 +109,7 @@ data class ToggleScope(val scope: ScopeType) : PresentationCaptureAction
 data class ToggleScopeExpanded(val scope: ScopeType) : PresentationCaptureAction
 
 data object ToggleWaveformMode : PresentationCaptureAction
+data class SetWaveformMode(val mode: WaveformMode) : PresentationCaptureAction
 
 data object OpenFocusSelector : PresentationCaptureAction
 
@@ -195,3 +200,12 @@ data object FinishSpotAeMove : ApplicationCaptureAction
 data object CancelSpotAe : ApplicationCaptureAction
 
 data object TriggerCapture : ApplicationCaptureAction
+
+/** From apos-fandango's rawr-xiaomi14u (flash, Dec 5): what the camera runs: 0 off, 1 auto, 2 on, 3 torch. */
+data class SetFlashMode(val mode: Int) : ApplicationCaptureAction
+
+/** From apos-fandango's rawr-xiaomi14u (Night, Dec 4): the shutter in NIGHT: plan the shot from the viewfinder's exposure and take it. */
+data class StartNight(val plan: com.rawr.camera.night.NightPlan, val timeS: Int) : ApplicationCaptureAction
+
+/** From apos-fandango's rawr-xiaomi14u (Night): stop the run now and merge the frames already taken. */
+data object StopNight : ApplicationCaptureAction

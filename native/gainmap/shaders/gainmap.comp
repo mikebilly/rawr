@@ -12,6 +12,14 @@
 //
 // Caller guarantees GENERAL layouts. Math runs in full float precision even
 // though storage is half/byte (MoltenVK + Adreno parity requirement).
+//
+// GAINMAP_PLAIN=1 builds the variant for captures with no clip boost and no
+// film glow (the default): the flatness probe, the 7x7 clip loop and the glow
+// loads only feed terms that are then exactly zero, so they are compiled out
+// instead of being loaded from the fallback texels. Same output.
+#ifndef GAINMAP_PLAIN
+#define GAINMAP_PLAIN 0
+#endif
 
 layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
 
@@ -181,6 +189,7 @@ void main() {
     // must not count as detail. <1% spread: pinned; >8%: real detail.
     // (Calibrated on replay dumps: recovery leaves 0% of masked blocks
     // pinned, ceiling clip leaves ~21% pinned.)
+#if !GAINMAP_PLAIN
     int bx0 = ((pc.flags & 1u) != 0u) ? int(gid.x) : int(gid.x) * 2;
     int by0 = ((pc.flags & 1u) != 0u) ? int(gid.y) : int(gid.y) * 2;
     int bx1 = min(bx0 + 1, int(pc.hdrWidth) - 1);
@@ -193,6 +202,7 @@ void main() {
     vec3 bmx = max(max(fbt0, fbt1), max(fbt2, fbt3));
     vec3 brel = (bmx - bmn) / max(bmx, vec3(1e-3));
     float pinFlat = 1.0 - smoothstep(0.01, 0.08, max(brel.x, max(brel.y, brel.z)));
+#endif
 
     // Scene-exposure match: the SDR base contains the capture exposure gain
     // (tonemap renderExposureEV / film folded EV) but the HDR tap is
@@ -243,10 +253,12 @@ void main() {
     // dark rocks) bounded; strength scales the effect (0 = pure scene tap).
     // Per-channel so halo warmth survives approximately (luma would discard
     // it); the white-tap luma fallback below still guards hue-less cores.
+#if !GAINMAP_PLAIN
     vec3 glowG = max(sanitize(sampleBilinearGlow(uv)), vec3(0.0));
     float glowOn = (pc.useGlow != 0u) ? clamp(pc.glowStrength, 0.0, 1.0) : 0.0;
     vec3 glowT = min(max(glowG, vec3(1.0)), vec3(max(pc.glowMax, 1.0)));
     hdrWork *= mix(vec3(1.0), glowT, glowOn);
+#endif
 
     // HDR working (camera RGB; caller supplies the calibrated
     // camera->linear-sRGB matrix) -> linear sRGB (row-major 3x3 push const).
@@ -340,6 +352,7 @@ void main() {
     // imageLoad: Adreno rejects vkCreateComputePipelines (UNKNOWN) for the
     // branched form. When useClip is off, binding 3 holds a 1x1 all-clear
     // image and the loads are pinned to (0,0), so they stay in bounds.
+#if !GAINMAP_PLAIN
     uint clipBits = 0u;
     uint clipCenter = 0u;
     // Clip mask lives on the half-res sensor grid regardless of map density.
@@ -369,6 +382,7 @@ void main() {
     // being flattened into a hard-edged disc. The chroma term keeps the
     // boost from white-washing saturated pins (their chroma survives).
     float boostW = cover * pinFlat * (1.0 - satW);
+#endif
     // Clipped-core hue fallback: highlight recovery's full-core path emits
     // neutral white (no surviving channel), so the HDR numerator is hue-less
     // while the SDR base still carries color (tonemap curve / film warmth).
@@ -392,7 +406,9 @@ void main() {
     float useLuma = max(1.0 - mcOn, hdrWhiteW * mcOn);
     vec3 logFinal =
         mix(logGain3 * toneScale, vec3(logGainLuma * toneScale), useLuma);
+#if !GAINMAP_PLAIN
     logFinal = mix(logFinal, vec3(log2(max(pc.clipBoost, 1e-9))), boostW);
+#endif
     vec3 norm3 = clamp((logFinal - pc.minLog2) / max(pc.maxLog2 - pc.minLog2, 1e-6), 0.0, 1.0);
     vec3 recovery3 = pow(norm3, vec3(pc.gamma));
     vec3 dithered3 = recovery3 + vec3((ign(vec2(float(gid.x), float(gid.y))) - 0.5) / 255.0);

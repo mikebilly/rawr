@@ -61,7 +61,8 @@ import kotlinx.coroutines.launch
 
 private val MIN = TeleOpticalZoom.MIN_MM.toFloat()
 private val MAX = TeleOpticalZoom.MAX_MM.toFloat()
-private val Panel = Color.Black.copy(alpha = .55f)
+// Rawr 17U fork: matte look (CaptureFlat) - the same charcoal as the sheets over the picture.
+private val Panel: Color get() = if (CaptureFlat.on) CaptureFlat.sheet else Color.Black.copy(alpha = .55f)
 private val Dim = Color.White.copy(alpha = .6f)
 
 /** The chosen edge control, when the style is not the bar. */

@@ -48,6 +48,8 @@ void RenderCommandSession::create(const RenderDeviceContext& context) {
         // (12-15 spare).
         qi.queryCount = timingQueryCount;
         vkCheck(vkCreateQueryPool(context_.device, &qi, nullptr, &timingPool_), "rendered create timing query pool");
+        qi.queryCount = 2;
+        vkCheck(vkCreateQueryPool(context_.device, &qi, nullptr, &spanPool_), "rendered create span query pool");
     }
 }
 void RenderCommandSession::begin() {
@@ -116,6 +118,31 @@ std::optional<std::array<uint64_t, RenderCommandSession::timingQueryCount>> Rend
     if (queryResult != VK_SUCCESS) return std::nullopt;
     return ts;
 }
+void RenderCommandSession::beginSpan() {
+    spanOpen_ = false;
+    spanClosed_ = false;
+    if (!spanPool_ || !recording_) return;
+    vkCmdResetQueryPool(command_, spanPool_, 0, 2);
+    vkCmdWriteTimestamp(command_, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, spanPool_, 0);
+    spanOpen_ = true;
+}
+void RenderCommandSession::endSpan() {
+    if (!spanOpen_ || !recording_) return;
+    vkCmdWriteTimestamp(command_, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, spanPool_, 1);
+    spanOpen_ = false;
+    spanClosed_ = true;
+}
+std::optional<double> RenderCommandSession::spanMs() {
+    if (!spanClosed_) return std::nullopt;
+    spanClosed_ = false;
+    uint64_t ts[2]{};
+    // The submit's fence has signalled, so the results are available.
+    if (vkGetQueryPoolResults(context_.device, spanPool_, 0, 2, sizeof(ts), ts, sizeof(uint64_t),
+                              VK_QUERY_RESULT_64_BIT) != VK_SUCCESS)
+        return std::nullopt;
+    const uint64_t mask = timestampValidBits_ >= 64 ? ~uint64_t(0) : ((uint64_t(1) << timestampValidBits_) - 1u);
+    return double((ts[1] - ts[0]) & mask) * double(timestampPeriodNs_) * 1e-6;
+}
 double RenderCommandSession::milliseconds(const std::array<uint64_t, timingQueryCount>& ts, int a,
                                           int b) const noexcept {
     const uint64_t mask = timestampValidBits_ >= 64 ? ~uint64_t(0) : ((uint64_t(1) << timestampValidBits_) - 1u);
@@ -124,10 +151,14 @@ double RenderCommandSession::milliseconds(const std::array<uint64_t, timingQuery
 void RenderCommandSession::reset() noexcept {
     if (context_.device) {
         if (timingPool_) vkDestroyQueryPool(context_.device, timingPool_, nullptr);
+        if (spanPool_) vkDestroyQueryPool(context_.device, spanPool_, nullptr);
         if (fence_) vkDestroyFence(context_.device, fence_, nullptr);
         commands_.reset();
     }
     timingPool_ = VK_NULL_HANDLE;
+    spanPool_ = VK_NULL_HANDLE;
+    spanOpen_ = false;
+    spanClosed_ = false;
     fence_ = VK_NULL_HANDLE;
     command_ = VK_NULL_HANDLE;
     timestampPeriodNs_ = 0.0f;

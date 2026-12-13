@@ -52,6 +52,7 @@ layout(push_constant) uniform PC {
     float invCeilB;
     uint focus;
     uint wbSample;
+    float inputScale;  // Rawr 17U fork: the input RGB is read times this
 }
 pc;
 
@@ -98,7 +99,7 @@ void main() {
             uint x = x0 + (lane % validW);
             uint y = y0 + (lane / validW);
 
-            vec3 c = max(imageLoad(src, ivec2(x, y)).rgb, vec3(0.0));
+            vec3 c = max(imageLoad(src, ivec2(x, y)).rgb, vec3(0.0)) * pc.inputScale;
             float luma = dot(lumaRow, c);
             if (isnan(luma)) luma = 0.0;
             bool clipped = pc.clipLuma > 0.0 && luma >= pc.clipLuma;

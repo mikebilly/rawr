@@ -41,6 +41,9 @@ internal class RendererExportCoordinator(
     val completion = mutableCompletion.asStateFlow()
     private val mutableProgress = MutableStateFlow(0)
     val progress = mutableProgress.asStateFlow()
+    /** Rawr 17U fork: the message of the last Linear DNG export (saved, or why not). */
+    private val mutableLinearResult = kotlinx.coroutines.flow.MutableSharedFlow<String>(extraBufferCapacity = 1)
+    val linearResult = mutableLinearResult
     @Volatile private var cancelled = false
     private val lastExportTimestamp = AtomicLong(0)
     fun cancel() { cancelled = true; native.cancel() }
@@ -51,6 +54,65 @@ internal class RendererExportCoordinator(
     private fun sourceTaken(runRecipe: String): Long? = runCatching {
         JSONObject(runRecipe).optJSONObject("export")?.takeIf { it.has("sourceTakenMillis") }?.getLong("sourceTakenMillis")
     }.getOrNull()
+    /**
+     * Rawr 17U fork: the edited DNG as a Linear DNG (RAWR_..._LINEAR.dng in DCIM/Camera): the Rawr demosaic before
+     * white balance and tone mapping, with the source's colour metadata, for raw developers such as Lightroom. Uses
+     * the recipe's demosaic, lens shading and distortion settings; nothing else of the edit applies.
+     */
+    fun exportLinearDng(id: String) {
+        check(!mutableBusy.value)
+        val admitted = repository.current(id)
+        repository.cancelDraftWrite(id)
+        mutableProgress.value = 0
+        mutableBusy.value = true; cancelled = false
+        try { RendererService.start(context) } catch (e: Exception) { mutableBusy.value = false; throw e }
+        scope.launch {
+            var ticker: Job? = null
+            var pending: android.net.Uri? = null
+            try { lane.withLock {
+                val job = admitted; check(job.width > 0) { "Open this capture before exporting" }
+                val recipe = assets.prepareRecipe(job, job.draft)
+                assets.validate(recipe)
+                val exportMillis = lastExportTimestamp.updateAndGet { prev -> maxOf(System.currentTimeMillis(), prev + 1) }
+                val displayName = "RAWR_${SimpleDateFormat("yyyyMMdd_HHmmss_SSS", Locale.US).format(Date(exportMillis))}_LINEAR.dng"
+                val sourceTaken = runCatching { JSONObject(native.metadata(job)).let { info ->
+                    SourceCaptureTime.takenMillis(info.optString("dateTimeOriginal"),
+                        info.optString("offsetTimeOriginal"), info.optString("subsecTimeOriginal"))
+                } }.getOrNull()
+                val resolver = context.contentResolver
+                val uri = checkNotNull(resolver.insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI,
+                    android.content.ContentValues().apply {
+                        put(MediaStore.Images.Media.DISPLAY_NAME, displayName)
+                        put(MediaStore.Images.Media.MIME_TYPE, "image/x-adobe-dng")
+                        put(MediaStore.Images.Media.RELATIVE_PATH, "DCIM/Camera")
+                        if (sourceTaken != null) put(MediaStore.Images.Media.DATE_TAKEN, sourceTaken)
+                        put(MediaStore.Images.Media.IS_PENDING, 1)
+                    })) { "Cannot create $displayName" }
+                pending = uri
+                native.resetProgress()
+                ticker = launch { while (isActive) {
+                    val value = native.progress().coerceIn(0, 99)
+                    mutableProgress.update { previous -> maxOf(previous, value) }
+                    delay(250)
+                } }
+                val error = checkNotNull(resolver.openFileDescriptor(uri, "rw")) { "Cannot write $displayName" }.use { fd ->
+                    native.linearDng(job, recipe, fd.fd, exportMillis, TimeZone.getDefault().getOffset(exportMillis) / 60_000)
+                }
+                ticker?.cancel()
+                check(!cancelled && error != "cancelled") { "Cancelled" }
+                check(error.isEmpty()) { error }
+                check(resolver.update(uri, android.content.ContentValues().apply {
+                    put(MediaStore.Images.Media.IS_PENDING, 0)
+                }, null, null) > 0) { "Publishing $displayName failed" }
+                pending = null
+                mutableProgress.value = 100
+                mutableLinearResult.tryEmit("Linear DNG saved: $displayName")
+            } } catch (error: Exception) {
+                pending?.let { uri -> runCatching { context.contentResolver.delete(uri, null, null) } }
+                mutableLinearResult.tryEmit("Linear DNG failed: ${error.message ?: "unknown error"}")
+            } finally { ticker?.cancel(); mutableBusy.value = false; RendererService.stop(context) }
+        }
+    }
     fun export(id: String, original: Boolean = false, resume: Boolean = false) {
         check(!mutableBusy.value)
         val admitted = repository.current(id)
@@ -83,7 +145,11 @@ internal class RendererExportCoordinator(
                 val exportMillis = lastExportTimestamp.updateAndGet { prev -> maxOf(System.currentTimeMillis(), prev + 1) }
                 val resSuffix = if (job.megapixels == 0.0) "R" else "R" + job.megapixels.toInt()
                 val exportBase = SimpleDateFormat("yyyyMMdd_HHmmss_SSS", Locale.US).format(Date(exportMillis))
-                val displayName = "RAWR_${exportBase}_$resSuffix.jpg"
+                // Rawr 17U fork: a multi-lens DNG keeps its lens in the JPEG's name (RAWR_<stamp>_MULTI_1x_R.jpg).
+                // Rawr 17U fork (Paulo, Dec 8): a LOFIC DNG keeps _LOFIC too (RAWR_<stamp>_LOFIC_R.jpg).
+                val lens = MULTI_NAME.find(job.name)?.value.orEmpty() +
+                    (if (job.name.contains("_LOFIC", ignoreCase = true)) "_LOFIC" else "")
+                val displayName = "RAWR_${exportBase}${lens}_$resSuffix.jpg"
                 val decoded = RendererRecipe.decode(recipe, SettingsCatalog.initialState().values)
                 // DATE_TAKEN follows the source capture, as the JPEG EXIF does
                 // natively; persisted with the export so a resumed publish keeps it.

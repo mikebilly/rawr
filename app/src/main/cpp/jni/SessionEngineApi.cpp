@@ -88,8 +88,11 @@ void setSharedCameraControls(EngineHandle h, bool shared) noexcept {
     if (h) engine(h)->cameraControls().setSharedCameraControls(shared);
 }
 void selectLens(EngineHandle h, const std::string& v) noexcept {
-    if (h) engine(h)->cameraControls().selectLens(v);
+    if (!h) return;
+    engine(h)->noteLensSwitch(v);  // Rawr 17U fork: a switch while recording
+    engine(h)->cameraControls().selectLens(v);
 }
+bool videoLensFits(EngineHandle h, const std::string& v) noexcept { return !h || engine(h)->videoLensFits(v); }
 bool setCameraProfile(EngineHandle h, const std::string& json) noexcept {
     return h && engine(h)->cameraControls().setCameraProfile(json);
 }
@@ -111,15 +114,30 @@ void setPersistentDiagnosticsEnabled(EngineHandle h, bool v) noexcept {
 void setPersistZslRingEnabled(EngineHandle h, bool v) noexcept {
     if (h) engine(h)->setPersistZslRingEnabled(v);
 }
-uint32_t prepareExperimentalMultiframe(EngineHandle h, uint32_t maxFrames, uint32_t longFrames) noexcept {
+uint32_t prepareExperimentalMultiframe(EngineHandle h, uint32_t maxFrames, uint32_t longFrames, bool rextureLongFrame) noexcept {
     if (!h) return 0u;
     try {
-        return engine(h)->prepareExperimentalMultiframe(maxFrames, longFrames);
+        return engine(h)->prepareExperimentalMultiframe(maxFrames, longFrames, rextureLongFrame);
     } catch (const std::exception& e) {
         LOGE("MULTIFRAME_PREPARATION_FAILED error=%s", e.what());
         return UINT32_MAX;
     } catch (...) {
         return UINT32_MAX;  // jint -1: failed acquisition, not an unavailable ZSL ring
+    }
+}
+bool stopLongExposureBurst(EngineHandle h) noexcept {
+    if (!h) return false;
+    try {
+        return engine(h)->stopLongExposureBurst();
+    } catch (...) {
+        return false;
+    }
+}
+void setFlashMode(EngineHandle h, int mode) noexcept {
+    if (!h) return;
+    try {
+        engine(h)->setFlashMode(mode);
+    } catch (...) {
     }
 }
 uint64_t startPreparedMultiframeCapture(EngineHandle h, rawrcam::encoding::dng::DngCaptureContext baseDng,
@@ -187,6 +205,18 @@ void setAePriorityDisabled(EngineHandle h, bool disabled) noexcept {
     if (h) engine(h)->cameraControls().setAePriorityDisabled(disabled);
 }
 bool setRecordingFps(EngineHandle h, int fps) noexcept { return h && engine(h)->cameraControls().setRecordingFps(fps); }
+void setRawVideoMonitor(EngineHandle h, ANativeWindow* window) noexcept {
+    if (!h) {
+        if (window) ANativeWindow_release(window);
+        return;
+    }
+    // Present while video mode has the RAW codec: the viewfinder frames what RAW records.
+    engine(h)->setVideoRawFrame(window != nullptr);
+    engine(h)->cameraControls().setRawVideoMonitor(window);
+}
+bool setRawVideoMonitorActive(EngineHandle h, bool on) noexcept {
+    return h && engine(h)->cameraControls().setRawVideoMonitorActive(on);
+}
 void setPreviewForeground(EngineHandle h, bool foreground) noexcept {
     if (h) engine(h)->cameraControls().setForeground(foreground);
 }

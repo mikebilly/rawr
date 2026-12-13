@@ -71,6 +71,9 @@ class SessionFrameCallbacks final : public pipeline::FrameLifecyclePort,
     void recordMultiframeFrame(VkCommandBuffer command, VkImage rawCopy, uint64_t timestampNs,
                                const metadata::FrameMetadataSnapshot& metadata,
                                const color::FrameColorTransform& color) override;
+    void recordMultiframeFrameFromBuffer(VkCommandBuffer command, VkBuffer rawBuffer, uint32_t rowLengthPixels,
+                                         uint64_t timestampNs, const metadata::FrameMetadataSnapshot& metadata,
+                                         const color::FrameColorTransform& color) override;
     void commitMultiframeFrame(uint64_t timestampNs) noexcept override;
     void discardMultiframeFrame(uint64_t timestampNs) noexcept override;
     void retireMultiframeFrame(uint64_t timestampNs) noexcept override;

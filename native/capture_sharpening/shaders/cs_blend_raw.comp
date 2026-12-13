@@ -14,6 +14,11 @@ layout(local_size_x = 16, local_size_y = 16) in;
 shared float tile[16][17];
 shared float lumS[SPAN * SPAN];
 shared uint clipS[SPAN * SPAN];
+// Per apron row: the clip flags as a bit mask (bit = column), horizontally dilated by 2 (h5) and by 1
+// (h3). The 21-site diamond is rows -1..1 over 5 columns plus rows +-2 over 3 columns, so a pixel
+// needs five of these words (all threads of a row read the same one) instead of 21 flag loads.
+shared uint h5[SPAN];
+shared uint h3[SPAN];
 
 void main() {
     ivec2 l = ivec2(gl_LocalInvocationID.xy);
@@ -33,6 +38,13 @@ void main() {
             clipS[k] = inner && siteClipped(c) ? 1u : 0u;
         }
         barrier();
+        if (gl_LocalInvocationIndex < uint(SPAN)) {
+            uint bits = 0u;
+            for (int x = 0; x < SPAN; ++x) bits |= clipS[gl_LocalInvocationIndex * uint(SPAN) + uint(x)] << uint(x);
+            h5[gl_LocalInvocationIndex] = bits | (bits >> 1) | (bits >> 2) | (bits << 1) | (bits << 2);
+            h3[gl_LocalInvocationIndex] = bits | (bits >> 1) | (bits << 1);
+        }
+        barrier();
     }
     ivec2 lp = base + l;
     ivec2 p = lp + toImage;
@@ -46,10 +58,8 @@ void main() {
             float c = lumS[i + 2] - lumS[i - 2];
             float d = lumS[i + 2 * SPAN] - lumS[i - 2 * SPAN];
             float contrast = sqrt(a * a + b * b + c * c + d * d) * (0.0625 / 327.68);
-            uint clipped = 0u;
-            for (int dy = -2; dy <= 2; ++dy)
-                for (int dx = -2; dx <= 2; ++dx)
-                    if (abs(dy) != 2 || abs(dx) != 2) clipped |= clipS[i + dy * SPAN + dx];
+            const uint rows = h5[q.y - 1] | h5[q.y] | h5[q.y + 1] | h3[q.y - 2] | h3[q.y + 2];
+            const uint clipped = (rows >> uint(q.x)) & 1u;
             v = (clipped != 0u ? 0.0 : 1.0) * blendFactor(contrast, params.contrast);
         }
         tile[l.y][l.x] = v;

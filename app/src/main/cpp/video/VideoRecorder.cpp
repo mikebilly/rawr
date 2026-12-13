@@ -1,4 +1,6 @@
+#include <sys/system_properties.h>
 #include "video/VideoRecorder.h"
+#include "video/VideoPathState.h"
 
 #include <android/log.h>
 #include <android/native_window_jni.h>
@@ -8,6 +10,9 @@
 #include <array>
 #include <chrono>
 #include <cmath>
+#include <cstdio>
+#include <cstring>
+#include <ctime>
 #include <optional>
 #include <stdexcept>
 #include <string>
@@ -17,130 +22,378 @@
 #include "tonemap_video_rgb10a2.h"
 #include "tonemap_video_rgba8.h"
 #include "geometry/Stabilizer.h"
+#include "geometry/StabilizerDiag.h"
+#include "geometry/ImagePath.h"
+#include "geometry/StabilizerTuning.h"
+#include "camera/DigitalZoom.h"
 #include "video/VideoOutput.h"
 #include "vulkan/VulkanContext.h"
 namespace rawrcam::video {
-namespace {
-// Gyro stabilisation (geometry/Stabilizer.h): the warp that takes this frame's shake (and, with horizon levelling,
-// its tilt) out: a shift in RAW pixels and a rotation about the record crop's centre, kept inside the margin the crop
-// leaves in the image area minus an 8-pixel apron for the demosaic. Publishes that margin as angles so the gyro
-// integrator keeps its shake within it. nullopt when off.
-std::optional<VideoFastPath::Warp> stabilizerWarp(const VideoDemosaic& demosaic, const VideoKeptArea& keptArea,
-                                                  bool turnAvailable) {
+bool VideoRecorder::stabilizerWarpPossible() const noexcept {
+    const auto* demosaic = resources_.demosaic_.get();
+    return demosaic && !(demosaic->resampled() && !demosaic->liveAtBase()) && (demosaic->sensorScale() == 1u || demosaic->sensorScale() == 2u);
+}
+
+std::optional<VideoFastPath::Warp> VideoRecorder::computeStabilizerWarp(bool fastPathActive) {
     using namespace rawrcam::geometry;
-    const float focal = stabilizerFocalPx().load(std::memory_order_relaxed);
-    // The fractional reduction records the whole area: no margin to move the frame in.
-    if (!stabilizerEnabled().load(std::memory_order_relaxed) || !(focal > 0.0f) || demosaic.sensorScale() != 1u ||
-        demosaic.resampled()) {
-        stabilizerRoomX().store(0.0f, std::memory_order_relaxed);
-        stabilizerRoomY().store(0.0f, std::memory_order_relaxed);
-        stabilizerRoomRoll().store(0.0f, std::memory_order_relaxed);
+    auto& engine = stabilizerEngine();
+    const auto& demosaic = *resources_.demosaic_;
+    const auto timing = stabilizerLiveFrame().load();
+    // A recording that follows the zoom is built resampled but at 1x records its base area 1:1, so it is stabilised
+    // there; zoomed in it is not, and the OIS takes over again (StabilizerState.applied).
+    if (!engine.enabled() || !(timing.focalPx > 0.0f) || (demosaic.resampled() && !demosaic.liveAtBase()) ||
+        (demosaic.sensorScale() != 1u && demosaic.sensorScale() != 2u)) {
+        smoothedLambda_ = 1.0f;
+        smoothedRoomX_ = smoothedRoomY_ = smoothedRoomRoll_ = 0.0f;
+        stabEnvNs_ = 0;
+        lastValidMotion_ = {};
+        engine.setRoom(0.0f, 0.0f, 0.0f);
         return std::nullopt;
     }
+    const VideoKeptArea& keptArea = resources_.processingKey_.kept;
     const VideoKeptArea kept = keptArea.valid() ? keptArea
                                                 : VideoKeptArea{0, 0, demosaic.rawWidth(), demosaic.rawHeight()};
+
+    StabilizerGeometryInput geom{};
+    geom.rawWidth = demosaic.rawWidth();
+    geom.rawHeight = demosaic.rawHeight();
+    geom.keptX = kept.x;
+    geom.keptY = kept.y;
+    geom.keptWidth = kept.width;
+    geom.keptHeight = kept.height;
+    geom.cropX = demosaic.cropX();
+    geom.cropY = demosaic.cropY();
+    geom.sourceWidth = demosaic.sourceWidth();
+    geom.sourceHeight = demosaic.sourceHeight();
+    geom.outputWidth = demosaic.outputWidth();
+    geom.outputHeight = demosaic.outputHeight();
+    geom.sensorScale = demosaic.sensorScale();
+    geom.resampled = demosaic.resampled() && !demosaic.liveAtBase();
+    geom.warpShaderAvailable = fastPathActive && resources_.fast_ && resources_.fast_->warpAvailable();
+    geom.turnShaderAvailable = fastPathActive && resources_.fast_ && resources_.fast_->turnAvailable();
+    geom.levelHorizon = engine.levelHorizon();
+    engine.setHorizonRenderable(geom.turnShaderAvailable);
+    geom.focalPx = timing.focalPx;
+    geom.stabZoom = engine.stabZoom();
+    // Fixed per recording (a switch mid-clip resets or snaps the stabiliser).
+    const int64_t recording = output_.startedAtNs();
+    if (recording != tuningRecording_) {
+        tuningRecording_ = recording;
+        lastValidMotion_ = {};  // never carry a correction over from the previous clip
+        tuning_ = stabilizerTuning();
+        engine.setLookaheadCap(int64_t(tuning_.lookaheadCapMs) * 1'000'000);
+    }
+    geom.wideRoll = tuning_.wideRoll;
+
     constexpr int32_t kApron = 8;
-    const int32_t cx = int32_t(demosaic.cropX()), cy = int32_t(demosaic.cropY());
-    const int32_t w = int32_t(demosaic.outputWidth()), h = int32_t(demosaic.outputHeight());
-    const int32_t left = cx - int32_t(kept.x) - kApron, right = int32_t(kept.x + kept.width) - (cx + w) - kApron;
-    const int32_t top = cy - int32_t(kept.y) - kApron, bottom = int32_t(kept.y + kept.height) - (cy + h) - kApron;
-    const float marginX = float(std::max(0, std::min(left, right))), marginY = float(std::max(0, std::min(top, bottom)));
-    const float halfW = 0.5f * float(w), halfH = 0.5f * float(h);
-    // Horizon levelling zooms in (scale < 1 samples a smaller window) so the frame can turn kLevelTurn. The zoom it
-    // needs depends on the sensor mode's rows: 4K from 2560 rows turns ~10 degrees at 1.1x, but from 2304 rows
-    // 1.1x only allowed ~5.5 (measured on the 17U: a 21 degree tilt was levelled by ~5.5). So the zoom is the
-    // smallest of 1.1x and what kLevelTurn needs with this recording's margins, up to kMaxLevelZoom.
-    constexpr float kLevelTurn = 0.157f;  // 9 degrees, inside the fast pass's ~10 degree RGB tile ring
-    constexpr float kMinLevelZoom = 1.1f, kMaxLevelZoom = 1.25f;
-    // Turning needs the turned shader variant (sub-pixel resampling, about twice the GPU work of the regular pass on
-    // the 17U), so only horizon levelling turns; plain stabilisation moves the crop in even steps for free.
-    const bool levelling = stabilizerLevelHorizon().load(std::memory_order_relaxed) && turnAvailable;
-    // Chosen on a take's first frame and kept for the take, so a sensor mode change mid-take can't jump the zoom
-    // (maxTurn below still follows the current margins, so the corners stay covered).
-    static float levelScale = 1.0f / kMinLevelZoom;
-    static int64_t levelScaleNs = 0;
-    float scale = 1.0f;
-    if (levelling) {
-        const int64_t nowNs = stabilizerFrameTimeNs().load(std::memory_order_relaxed);
-        if (nowNs - levelScaleNs > 500'000'000 || nowNs < levelScaleNs) {
-            const float c = std::cos(kLevelTurn), sn = std::sin(kLevelTurn);
-            const float fit =
-                std::min((halfW + marginX) / (halfW * c + halfH * sn), (halfH + marginY) / (halfW * sn + halfH * c));
-            levelScale = std::clamp(fit, 1.0f / kMaxLevelZoom, 1.0f / kMinLevelZoom);
-        }
-        levelScaleNs = nowNs;
-        scale = levelScale;
+    const int32_t left = int32_t(geom.cropX) - int32_t(kept.x) - kApron;
+    const int32_t right = int32_t(kept.x + kept.width) - int32_t(geom.cropX + geom.sourceWidth) - kApron;
+    const int32_t top = int32_t(geom.cropY) - int32_t(kept.y) - kApron;
+    const int32_t bottom = int32_t(kept.y + kept.height) - int32_t(geom.cropY + geom.sourceHeight) - kApron;
+    const float marginX = float(std::max(0, std::min(left, right)));
+    const float marginY = float(std::max(0, std::min(top, bottom)));
+
+    auto query = timing.cropQuery(geom.cropY, geom.sourceHeight, geom.rawHeight,
+                                  geom.levelHorizon && geom.turnShaderAvailable);
+    // Gyro <-> frame time offset (Stabilisation lab / debug.rawr.stab_gyro_offset_us): + reads later gyro.
+    const int64_t gyroOffsetNs = int64_t(tuning_.gyroOffsetUs) * 1000;
+    if (gyroOffsetNs != 0 && query.midTimeNs > 0) {
+        query.midTimeNs += gyroOffsetNs;
+        query.rowStartTimeNs += gyroOffsetNs;
+        query.rowEndTimeNs += gyroOffsetNs;
     }
-    // Room for the window's corners: half the frame plus the margin, against the scaled, turned half frame.
-    const auto fits = [&](float angle, float sx, float sy) {
-        const float c = std::cos(angle), sn = std::fabs(std::sin(angle));
-        return scale * (halfW * c + halfH * sn) + std::fabs(sx) <= halfW + marginX &&
-               scale * (halfW * sn + halfH * c) + std::fabs(sy) <= halfH + marginY;
-    };
-    const auto maxTurn = [&](float sx, float sy) {
-        if (!fits(0.0f, sx, sy)) return 0.0f;
-        float lo = 0.0f, hi = 0.17f;  // the fast pass's RGB tile ring is sized for ~10 degrees with the levelling zoom
-        for (int i = 0; i < 16; ++i) {
-            const float mid = 0.5f * (lo + hi);
-            (fits(mid, sx, sy) ? lo : hi) = mid;
+    if (geom.levelHorizon && geom.turnShaderAvailable) {
+        if (query.midTimeNs - horizonScaleNs_ > 500'000'000 || query.midTimeNs < horizonScaleNs_) {
+            horizonScale_ = computeHorizonLevelScale(geom.sourceWidth, geom.sourceHeight, marginX, marginY);
         }
-        return lo;
+        horizonScaleNs_ = query.midTimeNs;
+    }
+
+    auto motion = engine.sampleFrame(query, timing.lookaheadNs);
+    // No motion for this frame (gyro gap, stalled stream): keep the last correction and fade it out (0.3 s) instead
+    // of snapping to no correction (simulated 186 px -> 41 px on a 1 s gap).
+    bool heldMotion = false;
+    if (motion.valid) {
+        lastValidMotion_ = motion;
+        lastValidMotionNs_ = query.midTimeNs;
+    } else if (lastValidMotion_.valid && query.midTimeNs >= lastValidMotionNs_ &&
+               query.midTimeNs - lastValidMotionNs_ < 300'000'000) {
+        motion = lastValidMotion_;
+        heldMotion = true;
+    }
+    if (query.midTimeNs - stabEnvNs_ > 500'000'000 || query.midTimeNs < stabEnvNs_) {
+        smoothedLambda_ = 1.0f;
+        smoothedRoomX_ = smoothedRoomY_ = smoothedRoomRoll_ = 0.0f;
+        stabEnvNs_ = query.midTimeNs;
+    }
+    const float envDt = std::clamp(float(query.midTimeNs - stabEnvNs_) * 1.0e-9f, 0.0f, 0.1f);
+    stabEnvNs_ = query.midTimeNs;
+    const float envRecover = 1.0f - std::exp(-envDt / 0.25f);
+    const float targetMaxLambda = heldMotion ? smoothedLambda_ * std::exp(-envDt / 0.3f)
+                                             : std::min(1.0f, smoothedLambda_ + (1.0f - smoothedLambda_) * envRecover);
+
+    // Rawr 17U fork: OIS + image stabilisation (debug.rawr.img_stab=1, geometry/ImagePath.h). OIS stays on; the
+    // pitch/yaw correction is the measured image path around this frame (the worker measured it on the look-ahead
+    // thumbnails) minus its smoothed version: a centred mean over +-look frames, then the slow smoothing (tauMs).
+    // Roll and the per-slice rolling-shutter differential stay the gyro's. Shift (sx, sy) px <-> rotation
+    // (y = -sx/f, x = sy/f), as the solver. A frame not measured yet keeps the gyro correction (state 3, logged).
+    float imgCorrX = 0.0f, imgCorrY = 0.0f;
+    int imgState = 0;
+    if (const auto img = imageStabSettings(); img.on && img.algo >= 2 && motion.valid && geom.focalPx > 0.0f) {
+        // Algorithm 2 (tuned offline on the Dec 13 clips, tmp/sim): the virtual camera is a critically damped
+        // follower of the centred mean of the measured path. It stiffens when the look-ahead says the path is about
+        // to need more of the crop's room than `lo` (so it follows slow sway early and keeps room for the footstep
+        // shake: no edge jerks), and is pulled gently toward the actual camera (`center`, keeps the subject
+        // centred). Roll has its own follower and room; its corner use is taken from the translation room.
+        imagePathLog().setFocal(geom.focalPx);
+        static ImageStabFollower follower;
+        float logR = 0.0f, logUseX = 0.0f, logUseY = 0.0f;
+        if (const auto win = imagePathLog().window(timing.row0MidExposureNs, img.look)) {
+            const auto c = follower.step(*win, query.midTimeNs, 0.5f * float(geom.sourceWidth),
+                                         0.5f * float(geom.sourceHeight), marginX, marginY, geom.stabZoom, img);
+            const float corrR = c.r;
+            logR = c.r;
+            logUseX = c.useX;
+            logUseY = c.useY;
+            imgCorrX = c.x * img.kx;
+            imgCorrY = c.y * img.ky;
+            imgState = win->measured ? 1 : 2;
+            const Vec3 mid = motion.sliceQuats[kStabilizerSlices / 2].logMap();
+            const float readoutFrames =
+                float(std::max<int64_t>(0, query.rowEndTimeNs - query.rowStartTimeNs)) / std::max(1.0f, win->frameNs);
+            for (std::size_t k = 0; k < kStabilizerSlices; ++k) {
+                const Vec3 rv = motion.sliceQuats[k].logMap();
+                float cx = imgCorrX, cy = imgCorrY;
+                if (img.rollingShutter == 2) {
+                    const float frac = float(k) / float(kStabilizerSlices - 1) - 0.5f;
+                    cx += win->vx * frac * readoutFrames * img.kx;
+                    cy += win->vy * frac * readoutFrames * img.ky;
+                }
+                Vec3 out{};
+                out.y = -cx / geom.focalPx;
+                out.x = cy / geom.focalPx;
+                if (img.rollingShutter == 1) {
+                    out.x += rv.x - mid.x;
+                    out.y += rv.y - mid.y;
+                }
+                out.z = img.roll == 2 ? -corrR * img.kr : (img.roll == 1 ? rv.z : 0.0f);
+                motion.sliceQuats[k] = Quat::expMap(out);
+            }
+            motion.midShake = motion.sliceQuats[kStabilizerSlices / 2].logMap();
+        } else {
+            imgState = 3;
+        }
+        auto& diag = stabilizerDiag();
+        if (diag.active()) {
+            char row[128];
+            std::snprintf(row, sizeof row, "I,%lld,%.2f,%.2f,%d,%.5f,%.3f,%.3f",
+                          static_cast<long long>(timing.row0MidExposureNs), imgCorrX, imgCorrY, imgState, logR,
+                          logUseX, logUseY);
+            diag.vendor(row);
+        }
+    } else if (img.on && motion.valid && geom.focalPx > 0.0f) {
+        static uint32_t lastRun = ~0u;
+        static float slowX = 0.0f, slowY = 0.0f, slowR = 0.0f;
+        static float fuseX = 0.0f, fuseY = 0.0f, fuseR = 0.0f;  // low-passed (gyro path - image path)
+        static int64_t lastT = 0;
+        if (const auto sample = imagePathLog().at(timing.row0MidExposureNs, img.look)) {
+            const bool restart = sample->run != lastRun || lastT == 0 || query.midTimeNs < lastT ||
+                                 query.midTimeNs - lastT > 500'000'000;
+            const float dt = restart ? 0.0f : float(query.midTimeNs - lastT) * 1.0e-9f;
+            lastRun = sample->run;
+            lastT = query.midTimeNs;
+            // Gyro/image fusion: fused = image + low-pass(gyro - image) = high-pass(image) + low-pass(gyro). The gyro
+            // path in the image's units: x = -raw.y * f, y = raw.x * f, rotation = -raw.z (measured on the Dec 13
+            // walking clip: image dx ~ -rawY*f, dy ~ rawX*f, rotation ~ -rawZ).
+            const Vec3 raw = motion.rawIntegrated;
+            const float gx = -raw.y * geom.focalPx, gy = raw.x * geom.focalPx, gr = -raw.z;
+            if (img.crossoverMs <= 0.0f) {
+                fuseX = fuseY = fuseR = 0.0f;
+            } else if (restart) {
+                fuseX = gx - sample->x;
+                fuseY = gy - sample->y;
+                fuseR = gr - sample->r;
+            } else {
+                const float c = 1.0f - std::exp(-dt * 1000.0f / img.crossoverMs);
+                fuseX += ((gx - sample->x) - fuseX) * c;
+                fuseY += ((gy - sample->y) - fuseY) * c;
+                fuseR += ((gr - sample->r) - fuseR) * c;
+            }
+            const float px = sample->x + fuseX, py = sample->y + fuseY, pr = sample->r + fuseR;
+            const float mx = sample->meanX + fuseX, my = sample->meanY + fuseY, mr = sample->meanR + fuseR;
+            if (restart) {
+                slowX = mx;
+                slowY = my;
+                slowR = mr;
+            }
+            const float a = restart ? 1.0f : 1.0f - std::exp(-dt * 1000.0f / img.tauMs);
+            slowX += (mx - slowX) * a;
+            slowY += (my - slowY) * a;
+            slowR += (mr - slowR) * a;
+            float devX = px - slowX, devY = py - slowY;
+            const float devR = pr - slowR;
+            // Soft limit within the crop's room (as the solver computes it): near the edge the smooth path follows
+            // the picture instead of the solver scaling the whole warp down (walking: 72% of frames, to 5%).
+            if (img.clamp > 0.0f) {
+                const float halfW = 0.5f * float(geom.sourceWidth), halfH = 0.5f * float(geom.sourceHeight);
+                const float scale = 1.0f / std::clamp(geom.stabZoom, 1.0f, 1.25f);
+                const float roomPxX = std::max(1.0f, halfW + marginX - scale * halfW) * img.clamp;
+                const float roomPxY = std::max(1.0f, halfH + marginY - scale * halfH) * img.clamp;
+                const float softX = roomPxX * std::tanh(devX / roomPxX), softY = roomPxY * std::tanh(devY / roomPxY);
+                slowX += devX - softX;  // the path follows by what was cut
+                slowY += devY - softY;
+                devX = softX;
+                devY = softY;
+            }
+            imgCorrX = devX * img.kx;
+            imgCorrY = devY * img.ky;
+            imgState = sample->measured ? 1 : 2;
+            const Vec3 mid = motion.sliceQuats[kStabilizerSlices / 2].logMap();
+            // Rolling shutter from the measured speed (img_rs 2): rows read later moved further by speed x their
+            // readout delay, which already includes what OIS did.
+            const float readoutFrames =
+                float(std::max<int64_t>(0, query.rowEndTimeNs - query.rowStartTimeNs)) / std::max(1.0f, sample->frameNs);
+            for (std::size_t k = 0; k < kStabilizerSlices; ++k) {
+                const Vec3 rv = motion.sliceQuats[k].logMap();
+                float cx = imgCorrX, cy = imgCorrY;
+                if (img.rollingShutter == 2) {
+                    const float frac = float(k) / float(kStabilizerSlices - 1) - 0.5f;
+                    cx += sample->vx * frac * readoutFrames * img.kx;
+                    cy += sample->vy * frac * readoutFrames * img.ky;
+                }
+                Vec3 out{};
+                out.y = -cx / geom.focalPx;
+                out.x = cy / geom.focalPx;
+                if (img.rollingShutter == 1) {
+                    out.x += rv.x - mid.x;
+                    out.y += rv.y - mid.y;
+                }
+                out.z = img.roll == 2 ? -devR * img.kr : (img.roll == 1 ? rv.z : 0.0f);  // correction = -(rotation - smooth)
+                motion.sliceQuats[k] = Quat::expMap(out);
+            }
+            motion.midShake = motion.sliceQuats[kStabilizerSlices / 2].logMap();
+        } else {
+            imgState = 3;
+        }
+        auto& diag = stabilizerDiag();
+        if (diag.active()) {
+            char row[128];
+            std::snprintf(row, sizeof row, "I,%lld,%.2f,%.2f,%d", static_cast<long long>(timing.row0MidExposureNs),
+                          imgCorrX, imgCorrY, imgState);
+            diag.vendor(row);
+        }
+    }
+
+    float roomX = 0.0f, roomY = 0.0f, roomRoll = 0.0f;
+    auto plan = solveStabilizerWarp(geom, motion, horizonScale_, roomX, roomY, roomRoll, targetMaxLambda);
+    smoothedLambda_ = plan.dampingLambda;
+
+    // Asymmetric room envelope (instant shrink, 0.25 s expand) so roll changes never pulse the soft-pull limit.
+    smoothedRoomX_ = (smoothedRoomX_ <= 0.0f || roomX < smoothedRoomX_)
+                         ? roomX
+                         : smoothedRoomX_ + (roomX - smoothedRoomX_) * envRecover;
+    smoothedRoomY_ = (smoothedRoomY_ <= 0.0f || roomY < smoothedRoomY_)
+                         ? roomY
+                         : smoothedRoomY_ + (roomY - smoothedRoomY_) * envRecover;
+    smoothedRoomRoll_ = (smoothedRoomRoll_ <= 0.0f || roomRoll < smoothedRoomRoll_)
+                            ? roomRoll
+                            : smoothedRoomRoll_ + (roomRoll - smoothedRoomRoll_) * envRecover;
+    engine.setRoom(smoothedRoomX_, smoothedRoomY_, smoothedRoomRoll_);
+    // Rawr 17U fork: stabilisation diagnostic log (geometry/StabilizerDiag.h), the plan as finally applied.
+    auto logDiag = [&](const StabilizerWarpPlan& p) {
+        auto& diag = stabilizerDiag();
+        if (!diag.active()) return;
+        StabDiagWarp w{};
+        w.row0MidBootNs = timing.row0MidExposureNs;
+        w.midNs = query.midTimeNs;
+        w.rowStartNs = query.rowStartTimeNs;
+        w.rowEndNs = query.rowEndTimeNs;
+        w.lookaheadNs = timing.lookaheadNs;
+        w.offsetNs = gyroOffsetNs;
+        w.bufferedLeadMs = motion.bufferedLeadMs;
+        w.valid = motion.valid;
+        w.held = heldMotion;
+        w.active = p.active;
+        w.subpixel = p.subpixel;
+        w.turn = p.horizonLevelling;
+        w.shakeX = motion.midShake.x;
+        w.shakeY = motion.midShake.y;
+        w.shakeZ = motion.midShake.z;
+        w.rawX = motion.rawIntegrated.x;
+        w.rawY = motion.rawIntegrated.y;
+        w.rawZ = motion.rawIntegrated.z;
+        w.lambda = p.dampingLambda;
+        w.targetLambda = targetMaxLambda;
+        w.shiftX = p.subpixel ? p.midShiftX : float(p.evenShiftX);
+        w.shiftY = p.subpixel ? p.midShiftY : float(p.evenShiftY);
+        w.rollRad = p.appliedRollRad;
+        w.marginX = marginX;
+        w.marginY = marginY;
+        w.roomX = smoothedRoomX_;
+        w.roomY = smoothedRoomY_;
+        w.roomRoll = smoothedRoomRoll_;
+        w.scale = p.scale;
+        w.focalPx = geom.focalPx;
+        w.cropX = geom.cropX;
+        w.cropY = geom.cropY;
+        w.srcW = geom.sourceWidth;
+        w.srcH = geom.sourceHeight;
+        w.outW = geom.outputWidth;
+        w.outH = geom.outputHeight;
+        w.sensorScale = geom.sensorScale;
+        diag.warp(w);
     };
-    const float roomX = halfW + marginX - scale * halfW, roomY = halfH + marginY - scale * halfH;
-    stabilizerRoomX().store(roomX / focal, std::memory_order_relaxed);
-    stabilizerRoomY().store(roomY / focal, std::memory_order_relaxed);
-    stabilizerRoomRoll().store(levelling ? maxTurn(0.0f, 0.0f) : 0.0f, std::memory_order_relaxed);
-    const int64_t frameNs = stabilizerFrameTimeNs().load(std::memory_order_relaxed);
-    StabilizerSample shake;
-    VideoFastPath::Warp warp{};
-    warp.cosAngle = scale;
-    warp.turn = levelling;
-    if (!stabilizerTrack().at(frameNs, shake)) return warp;
-    // A camera turn about y moves the scene sideways in the image, about x up and down: the window follows the
-    // scene. A turn about the lens axis turns the scene the other way, so the window turns back by the same angle
-    // (checked on the 17U: the applied turn cancels the camera's roll in the recorded video).
-    const float want[2] = {-shake.yaw * focal, shake.pitch * focal};
-    float angle = -shake.roll;
-    if (levelling) {
-        // Level first, then shift with what is left.
-        const float turn = maxTurn(0.0f, 0.0f);
-        angle = std::clamp(angle, -turn, turn);
-        const float c = std::cos(angle), sn = std::fabs(std::sin(angle));
-        const float leftX = std::max(0.0f, halfW + marginX - scale * (halfW * c + halfH * sn));
-        const float leftY = std::max(0.0f, halfH + marginY - scale * (halfW * sn + halfH * c));
-        warp.shiftX = std::clamp(want[0], -leftX, leftX);
-        warp.shiftY = std::clamp(want[1], -leftY, leftY);
-    } else {
-        // Even crop steps (the CFA phase) in the regular pass. Hysteresis: the crop only moves when the wanted shift
-        // is more than 1.5 px from where it is, so a shift hovering at a step boundary doesn't toggle 0/2 px.
-        static float applied[2] = {0.0f, 0.0f};
-        static int64_t lastFrameNs = 0;
-        if (frameNs - lastFrameNs > 500'000'000 || frameNs < lastFrameNs) applied[0] = applied[1] = 0.0f;
-        lastFrameNs = frameNs;
-        const float room[2] = {float(int32_t(roomX) & ~1), float(int32_t(roomY) & ~1)};
+    if (!plan.active) {
+        logDiag(plan);
+        return std::nullopt;
+    }
+
+    if (!plan.subpixel) {
+        // 1.5 px hysteresis on even-step crop shifts (1080p 2x reduction or non-fast-path 4K) prevents boundary toggle.
+        if (query.midTimeNs - fallbackShiftNs_ > 500'000'000 || query.midTimeNs < fallbackShiftNs_) {
+            fallbackShift_[0] = fallbackShift_[1] = 0;
+        }
+        fallbackShiftNs_ = query.midTimeNs;
+        const float rawWant[2] = {plan.midShiftX, plan.midShiftY};
+        const int32_t targetEven[2] = {plan.evenShiftX, plan.evenShiftY};
         for (int i = 0; i < 2; ++i) {
-            const float target = std::clamp(want[i], -room[i], room[i]);
-            if (std::fabs(target - applied[i]) > 1.5f)
-                applied[i] = std::clamp(float(std::lround(target * 0.5f) * 2), -room[i], room[i]);
+            if (std::fabs(rawWant[i] - float(fallbackShift_[i])) > 1.5f) {
+                fallbackShift_[i] = targetEven[i];
+            }
         }
-        warp.shiftX = applied[0];
-        warp.shiftY = applied[1];
-        angle = 0.0f;
+        plan.evenShiftX = fallbackShift_[0];
+        plan.evenShiftY = fallbackShift_[1];
     }
-    warp.cosAngle = scale * std::cos(angle);
-    warp.sinAngle = scale * std::sin(angle);
-    // Per-frame trace for checking the gyro/frame timing offline (`adb logcat -s RawrStab`).
-    // raw = the camera's integrated turn as pixels (x, y) and roll in degrees, before smoothing.
-    __android_log_print(ANDROID_LOG_INFO, "RawrStab",
-                        "STAB t=%lld want=%.2f,%.2f applied=%.2f,%.2f room=%.0f,%.0f raw=%.2f,%.2f,%.3f focal=%.1f "
-                        "roll=%.3f,%.3f zoom=%.3f maxRoll=%.2f",
-                        static_cast<long long>(frameNs), want[0], want[1], warp.shiftX, warp.shiftY, marginX, marginY,
-                        -shake.rawYaw * focal, shake.rawPitch * focal, shake.rawRoll * 57.29578f, focal,
-                        -shake.roll * 57.29578f, angle * 57.29578f, 1.0f / scale,
-                        levelling ? maxTurn(0.0f, 0.0f) * 57.29578f : 0.0f);
-    return warp;
+
+    // Rawr 17U fork, debug.rawr.stab_apply=0: everything computed and logged, nothing applied (an OIS measurement
+    // clip: the picture then moves by the rotation minus the OIS only). Read once a second.
+    {
+        static int64_t checkedNs = 0;
+        static bool apply = true;
+        if (query.midTimeNs - checkedNs > 1'000'000'000 || query.midTimeNs < checkedNs) {
+            checkedNs = query.midTimeNs;
+            char value[PROP_VALUE_MAX] = {};
+            apply = !(__system_property_get("debug.rawr.stab_apply", value) > 0 && value[0] == '0');
+        }
+        if (!apply) {
+            logDiag(plan);
+            return std::nullopt;
+        }
+    }
+    logDiag(plan);
+    if (motion.valid) {
+        __android_log_print(ANDROID_LOG_INFO, "RawrStab",
+                            "STAB t=%lld want=%.2f,%.2f subpx=%d even=%d,%d room=%.0f,%.0f raw=%.2f,%.2f,%.3f "
+                            "focal=%.1f roll=%.3f,%.3f zoom=%.3f maxRoll=%.2f damp=%.3f lead=%.1f",
+                            static_cast<long long>(query.midTimeNs), -motion.midShake.y * geom.focalPx,
+                            motion.midShake.x * geom.focalPx, plan.subpixel ? 1 : 0, plan.evenShiftX, plan.evenShiftY,
+                            marginX, marginY, -motion.rawIntegrated.y * geom.focalPx,
+                            motion.rawIntegrated.x * geom.focalPx, motion.rawIntegrated.z * 57.29578f, geom.focalPx,
+                            -motion.midShake.z * 57.29578f, plan.appliedRollRad * 57.29578f, 1.0f / plan.scale,
+                            plan.maxRollRad * 57.29578f, plan.dampingLambda, motion.bufferedLeadMs);
+    }
+    return plan;
 }
-}  // namespace
 rawr::post::StillDistortionCorrection VideoRecorder::distortionFor(const rawrcam::geometry::LensDistortionModel& lens,
                                                                   uint32_t rawWidth, uint32_t rawHeight) {
     const auto& demosaic = *resources_.demosaic_;
@@ -179,6 +432,19 @@ rawr::post::StillDistortionCorrection VideoRecorder::distortionFor(const rawrcam
                         rawHeight, cropX, cropY, cropW, cropH, scale, outputScale);
     return c.correction;
 }
+namespace {
+// Rawr 17U fork: the encoding the frame is written in (tonemap::color gamut/transfer ids), for the front camera box.
+std::array<uint32_t, 2> pipEncoding(const tonemap::TonemapParams& p) {
+    using tonemap::RenderTransform;
+    if (p.renderTransform == RenderTransform::Log)
+        return {uint32_t(p.outputSpace.gamut), uint32_t(p.outputSpace.transfer)};
+    if (p.renderTransform == RenderTransform::Rec709 ||
+        (p.renderTransform == RenderTransform::AgX && p.outputSpace.transfer == tonemap::color::TransferFunction::Rec709))
+        return {uint32_t(tonemap::color::Gamut::SRgbRec709), uint32_t(tonemap::color::TransferFunction::Rec709)};
+    return {uint32_t(tonemap::color::Gamut::SRgbRec709), uint32_t(tonemap::color::TransferFunction::SRgb)};
+}
+}  // namespace
+
 void VideoRecorder::record(VkCommandBuffer command, uint32_t frameSlot, uint32_t imageIndex, uint32_t rawWidth,
                            uint32_t rawHeight, const VideoDemosaic::Frame& rawFrame,
                            const std::array<float, 9>& cameraToAp1, const tonemap::TonemapParams& params,
@@ -188,8 +454,11 @@ void VideoRecorder::record(VkCommandBuffer command, uint32_t frameSlot, uint32_t
                            const rawrcam::geometry::LensDistortionModel* lensDistortion,
                            const color::DcpProfilePtr& dcp, float dcpWeight1, uint32_t lensMirror) {
     if (!resources_.tonemap_ || imageIndex >= output_.images_.size() || frameSlot >= resources_.monitor_.size() ||
-        rawWidth < output_.extent_.width || rawHeight < output_.extent_.height)
+        ((rawWidth < output_.extent_.width || rawHeight < output_.extent_.height) &&
+         !videoRawUnderfits(rawWidth, rawHeight, output_.extent_.width, output_.extent_.height)))
         throw std::runtime_error("video output unavailable or RAW geometry invalid");
+    // Rawr 17U fork: a recording built to follow the zoom takes this frame's (before anything reads its geometry).
+    resources_.demosaic_->setLiveZoom(rawrcam::camera::currentDigitalZoom());
     std::array<VkImageMemoryBarrier, 4> begins{};
     uint32_t beginCount = 0;
     auto addBegin = [&](VkImage image, VkImageLayout oldLayout, VkAccessFlags access) {
@@ -259,6 +528,8 @@ void VideoRecorder::record(VkCommandBuffer command, uint32_t frameSlot, uint32_t
     const char* fastReason = nullptr;
     if (!resources_.fast_ || !resources_.fastBake_)
         fastReason = "unavailable";
+    else if (!resources_.demosaic_->fastGeometry())
+        fastReason = "raw_geometry";  // Rawr 17U fork: a lens switched while recording to a RAW without the 1:1 crop
     else if (!output_.yuv() || imageIndex >= VideoOutput::kYuvImages || !output_.yuvFrames_[imageIndex].buffer)
         fastReason = "no_yuv";
     else if (activeConfig.highlightEnabled)
@@ -271,31 +542,58 @@ void VideoRecorder::record(VkCommandBuffer command, uint32_t frameSlot, uint32_t
         fastReason = "dcp";
     else if (lensDistortion || lensMirror != 0u)
         fastReason = "geometry";
+    else if (resources_.demosaic_->liveZoom() && !resources_.demosaic_->liveAtBase())
+        fastReason = "zoom";  // Rawr 17U fork: zoomed in a recording that follows the zoom; back at 1x it returns.
+    videoPathState().store(fastReason ? fastReason : "fast", std::memory_order_relaxed);
     if (!resources_.fastLogged_) {
         resources_.fastLogged_ = true;
-        __android_log_print(ANDROID_LOG_INFO, "RawrNativeVideo", "VIDEO_FAST_PATH active=%d reason=%s",
-                            fastReason ? 0 : 1, fastReason ? fastReason : "none");
+        __android_log_print(ANDROID_LOG_INFO, "RawrNativeVideo", "VIDEO_FAST_PATH active=%d reason=%s live=%d",
+                            fastReason ? 0 : 1, fastReason ? fastReason : "none",
+                            resources_.demosaic_->liveZoom() ? 1 : 0);
+        resources_.fastZoomed_ = fastReason && std::strcmp(fastReason, "zoom") == 0;
+    } else if (resources_.fast_ && resources_.demosaic_->liveZoom()) {
+        const bool zoomed = fastReason && std::strcmp(fastReason, "zoom") == 0;
+        if (zoomed != resources_.fastZoomed_) {
+            resources_.fastZoomed_ = zoomed;
+            __android_log_print(ANDROID_LOG_INFO, "RawrNativeVideo", "VIDEO_FAST_PATH switch active=%d reason=%s",
+                                fastReason ? 0 : 1, fastReason ? fastReason : "none");
+        }
     }
+    const auto warp = computeStabilizerWarp(fastReason == nullptr);
     if (!fastReason) {
         tonemap::TonemapRecordInfo bakeTone{};
         bakeTone.cameraToWorkingColumnMajor3x3 = cameraToAp1.data();
         bakeTone.params = params;
         const auto& buffer = *output_.yuvFrames_[imageIndex].buffer;
-        const auto warp = stabilizerWarp(*resources_.demosaic_, resources_.processingKey_.kept,
-                                         resources_.fast_->turnAvailable());
+        if (warp && warp->active) {
+            // The lens OIS is turned off only while frames are really being warped (NativeStabilizer.applied).
+            timespec now{};
+            clock_gettime(CLOCK_MONOTONIC, &now);
+            rawrcam::geometry::stabilizerAppliedNs().store(int64_t(now.tv_sec) * 1'000'000'000 + now.tv_nsec,
+                                                           std::memory_order_relaxed);
+        }
         const VideoFastPath::EncoderTarget target{buffer.buffer,       buffer.yOffsetWords, buffer.yStrideWords,
                                                   buffer.cOffsetWords, buffer.cStrideWords, buffer.swapUV};
+        const bool meterEnabled = static_cast<bool>(sceneMeter);
         resources_.fast_->record(command, frameSlot, developedFrame, *resources_.demosaic_, *resources_.fastBake_,
                                  bakeTone, target, output_.context_.queueFamily(),
                                  monitorEnabled ? resources_.monitor_[frameSlot].view : resources_.dummyMonitor_.view,
-                                 monitorEnabled, stagePool, warp ? &*warp : nullptr);
+                                 monitorEnabled, meterEnabled, stagePool, warp ? &*warp : nullptr, [&] {
+                                     const auto pipSpace = pipEncoding(params);
+                                     output_.recordPip(command, imageIndex, pipSpace[0], pipSpace[1]);
+                                 });
+        if (sceneMeter)
+            sceneMeter(command, resources_.fast_->meterView(frameSlot), resources_.fast_->meterWidth(),
+                       resources_.fast_->meterHeight());
         timing.markVideoDemosaicDone(command, frameSlot);
         timing.markVideoPostDone(command, frameSlot);
         resources_.stagePending_[frameSlot] = true;
         finishFrame();
         return;
     }
-    resources_.demosaic_->record(command, frameSlot, developedFrame);
+    const int32_t fallbackShiftX = (warp && warp->active) ? (warp->evenShiftX & ~1) : 0;
+    const int32_t fallbackShiftY = (warp && warp->active) ? (warp->evenShiftY & ~1) : 0;
+    resources_.demosaic_->record(command, frameSlot, developedFrame, fallbackShiftX, fallbackShiftY);
     if (sceneMeter)
         sceneMeter(command, resources_.demosaic_->outputView(frameSlot), output_.extent_.width, output_.extent_.height);
     timing.markVideoDemosaicDone(command, frameSlot);
@@ -325,10 +623,19 @@ void VideoRecorder::record(VkCommandBuffer command, uint32_t frameSlot, uint32_t
     const uint32_t coloroppScale = demosaicGeometry.resampled()
                                        ? uint32_t(std::lround(demosaicGeometry.sourceScale() * 256.0f))
                                        : demosaicGeometry.sensorScale();
-    const rawr::highlight::ColoroppSensorGeometry geometry{rawWidth, rawHeight, demosaicGeometry.cropX(),
-                                                           demosaicGeometry.cropY(), coloroppScale};
+    const int32_t maxGeomCropX = std::max(0, int32_t(rawWidth) - int32_t(demosaicGeometry.sourceWidth())) & ~1;
+    const int32_t maxGeomCropY = std::max(0, int32_t(rawHeight) - int32_t(demosaicGeometry.sourceHeight())) & ~1;
+    const uint32_t shiftedGeomCropX =
+        uint32_t(std::clamp(int32_t(demosaicGeometry.cropX()) + fallbackShiftX, 0, maxGeomCropX));
+    const uint32_t shiftedGeomCropY =
+        uint32_t(std::clamp(int32_t(demosaicGeometry.cropY()) + fallbackShiftY, 0, maxGeomCropY));
+    const rawr::highlight::ColoroppSensorGeometry geometry{rawWidth, rawHeight, shiftedGeomCropX, shiftedGeomCropY,
+                                                           coloroppScale};
     auto lensCorrection =
         lensDistortion ? distortionFor(*lensDistortion, rawWidth, rawHeight) : rawr::post::StillDistortionCorrection{};
+    if (lensCorrection.enabled) {
+        lensCorrection.frameOrigin = {float(shiftedGeomCropX), float(shiftedGeomCropY)};
+    }
     lensCorrection.mirror = lensMirror;
     stage.record(command, resources_.demosaic_->outputImage(frameSlot), resources_.demosaic_->outputView(frameSlot),
                  resources_.demosaic_->clipStateImage(frameSlot), resources_.demosaic_->clipStateView(frameSlot), gains,
@@ -379,7 +686,8 @@ void VideoRecorder::record(VkCommandBuffer command, uint32_t frameSlot, uint32_t
     resources_.stagePending_[frameSlot] = true;
     if (output_.yuv()) {
         // YUV encoder input: pack the tonemapped frame into the encoder buffer.
-        output_.recordYuvPack(command, imageIndex);
+        const auto pipSpace = pipEncoding(params);
+        output_.recordYuvPack(command, imageIndex, pipSpace[0], pipSpace[1]);
     } else {
         VkImageMemoryBarrier end{};
         end.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;

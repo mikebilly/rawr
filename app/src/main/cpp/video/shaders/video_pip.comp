@@ -1,0 +1,150 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+// Rawr 17U fork: the front camera in a box inside the recorded frame (VideoPip). Runs after the frame's Y'CbCr is in
+// the encoder buffer (P010 or NV12, BT.709 limited range, as video_yuv_pack/video_fast_yuv write it) and rewrites only
+// the box (or the dual half): one invocation per 4x2 pixel block, whole 32-bit words, read-modify-write so the rounded corners blend
+// into the picture around them. The front frame (sRGB RGBA8, as the sensor gives it) is turned upright and mirrored
+// for the played orientation and converted to the main picture's encoding (sRGB, Rec.709, LOG or HLG).
+#include "color/cst.glsl"
+
+layout(local_size_x = 8, local_size_y = 8) in;
+#ifndef YUV_10BIT
+#define YUV_10BIT 1
+#endif
+layout(std430, binding = 0) buffer EncoderBuffer { uint words[]; } dst;
+layout(std430, binding = 1) readonly buffer Front { uint pixels[]; } front;
+layout(push_constant) uniform Push {
+    uvec4 sizeOrigin;      // width, height, originX, originY (stored frame)
+    uvec4 blocksRotation;  // blocksX, blocksY, recording rotation, front rotation
+    uvec4 frontInfo;       // frontW, frontH, mirror, output gamut
+    uvec4 encoder0;        // output transfer, yOffsetWords, yStrideWords, cOffsetWords
+    uvec4 encoder1;        // cStrideWords, swapUV, -, -
+    vec4 box;              // x, y, w, h in the played picture
+    vec4 shape;            // corner radius, crop x, crop y (front frame scale about its centre), -
+} pc;
+
+// Rawr 17U fork: the HDR transfers (11 HLG, 12 PQ) go with the BT.2020 matrix, as video_yuv_pack/video_fast_yuv.
+bool bt2020Matrix() { return pc.encoder0.x >= 11u && pc.encoder0.x <= 14u; }  // 13/14: OpenDRT
+vec3 lumaWeights() { return bt2020Matrix() ? vec3(0.2627, 0.6780, 0.0593) : vec3(0.2126, 0.7152, 0.0722); }
+vec2 chromaScale() { return bt2020Matrix() ? vec2(1.0 / 1.8814, 1.0 / 1.4746) : vec2(1.0 / 1.8556, 1.0 / 1.5748); }
+
+vec3 frontTexel(int x, int y) {
+    x = clamp(x, 0, int(pc.frontInfo.x) - 1);
+    y = clamp(y, 0, int(pc.frontInfo.y) - 1);
+    uint p = front.pixels[uint(y) * pc.frontInfo.x + uint(x)];
+    return vec3(float(p & 255u), float((p >> 8u) & 255u), float((p >> 16u) & 255u)) / 255.0;
+}
+
+// Bilinear in the front frame at normalised (a, b), sensor orientation.
+vec3 frontSample(vec2 ab) {
+    vec2 f = ab * vec2(pc.frontInfo.xy) - 0.5;
+    ivec2 i = ivec2(floor(f));
+    vec2 t = f - vec2(i);
+    vec3 c00 = frontTexel(i.x, i.y), c10 = frontTexel(i.x + 1, i.y);
+    vec3 c01 = frontTexel(i.x, i.y + 1), c11 = frontTexel(i.x + 1, i.y + 1);
+    return mix(mix(c00, c10, t.x), mix(c01, c11, t.x), t.y);
+}
+
+// Box colour and coverage for the stored pixel (x, y): rgb in the main picture's encoding, a in 0..1.
+vec4 boxPixel(uint x, uint y) {
+    float W = float(pc.sizeOrigin.x), H = float(pc.sizeOrigin.y);
+    vec2 c = vec2(float(x) + 0.5, float(y) + 0.5);
+    vec2 d;  // where it lands in the played picture
+    uint r = pc.blocksRotation.z;
+    if (r == 90u) d = vec2(H - c.y, c.x);
+    else if (r == 180u) d = vec2(W - c.x, H - c.y);
+    else if (r == 270u) d = vec2(c.y, W - c.x);
+    else d = c;
+    vec2 halfSize = pc.box.zw * 0.5;
+    vec2 q = abs(d - (pc.box.xy + halfSize)) - (halfSize - vec2(pc.shape.x));
+    float sd = length(max(q, vec2(0.0))) + min(max(q.x, q.y), 0.0) - pc.shape.x;
+    float a = clamp(0.5 - sd, 0.0, 1.0);
+    if (a <= 0.0) return vec4(0.0);
+    vec2 uv = clamp((d - pc.box.xy) / pc.box.zw, 0.0, 1.0);
+    if (pc.frontInfo.z != 0u) uv.x = 1.0 - uv.x;
+    uv = 0.5 + (uv - 0.5) * pc.shape.yz;
+    vec2 ab;  // upright (played) front -> sensor orientation
+    uint fr = pc.blocksRotation.w;
+    if (fr == 90u) ab = vec2(uv.y, 1.0 - uv.x);
+    else if (fr == 180u) ab = vec2(1.0 - uv.x, 1.0 - uv.y);
+    else if (fr == 270u) ab = vec2(1.0 - uv.y, uv.x);
+    else ab = uv;
+    vec3 rgb = frontSample(ab);
+    uint gamut = pc.frontInfo.w, tf = pc.encoder0.x;
+    if (!(gamut == RAWR_GAMUT_SRGB_REC709 && tf == RAWR_TF_SRGB))
+        rgb = rawrCst(rgb, RAWR_GAMUT_SRGB_REC709, RAWR_TF_SRGB, gamut, tf);
+    return vec4(clamp(rgb, 0.0, 1.0), a);
+}
+
+void main() {
+    if (gl_GlobalInvocationID.x >= pc.blocksRotation.x || gl_GlobalInvocationID.y >= pc.blocksRotation.y) return;
+    uvec2 o = pc.sizeOrigin.zw + gl_GlobalInvocationID.xy * uvec2(4u, 2u);
+    if (o.x + 3u >= pc.sizeOrigin.x || o.y + 1u >= pc.sizeOrigin.y) return;
+    float y[8];
+    float alpha[8];
+    vec2 c[2] = vec2[2](vec2(0.0), vec2(0.0));
+    float ca[2] = float[2](0.0, 0.0);
+    bool touched = false;
+    for (uint r = 0u; r < 2u; ++r) {
+        for (uint i = 0u; i < 4u; ++i) {
+            vec4 p = boxPixel(o.x + i, o.y + r);
+            float l = dot(lumaWeights(), p.rgb);
+            y[r * 4u + i] = l;
+            alpha[r * 4u + i] = p.a;
+            c[i >> 1] += p.a * vec2(p.b - l, p.r - l) * chromaScale();
+            ca[i >> 1] += p.a;
+            touched = touched || p.a > 0.0;
+        }
+    }
+    if (!touched) return;
+    vec2 c0 = ca[0] > 0.0 ? c[0] / ca[0] : vec2(0.0);
+    vec2 c1 = ca[1] > 0.0 ? c[1] / ca[1] : vec2(0.0);
+    if (pc.encoder1.y != 0u) { c0 = c0.yx; c1 = c1.yx; }
+    float a0 = ca[0] * 0.25, a1 = ca[1] * 0.25;
+    uint yOffset = pc.encoder0.y, yStride = pc.encoder0.z, cOffset = pc.encoder0.w, cStride = pc.encoder1.x;
+#if YUV_10BIT
+    for (uint r = 0u; r < 2u; ++r) {
+        uint base = yOffset + (o.y + r) * yStride + (o.x >> 1);
+        for (uint w = 0u; w < 2u; ++w) {
+            uint old = dst.words[base + w];
+            uint lo = 0u, hi = 0u;
+            for (uint k = 0u; k < 2u; ++k) {
+                uint idx = r * 4u + w * 2u + k;
+                float prev = float((old >> (16u * k + 6u)) & 1023u);
+                float code = mix(prev, 64.0 + 876.0 * y[idx], alpha[idx]);
+                uint s = uint(clamp(round(code), 0.0, 1023.0)) << 6u;
+                if (k == 0u) lo = s; else hi = s;
+            }
+            dst.words[base + w] = lo | (hi << 16u);
+        }
+    }
+    uint cbase = cOffset + (o.y >> 1) * cStride + (o.x >> 1);
+    for (uint w = 0u; w < 2u; ++w) {
+        uint old = dst.words[cbase + w];
+        vec2 prev = vec2(float((old >> 6u) & 1023u), float((old >> 22u) & 1023u));
+        vec2 cc = w == 0u ? c0 : c1;
+        float aa = w == 0u ? a0 : a1;
+        uvec2 q = uvec2(clamp(round(mix(prev, 512.0 + 896.0 * cc, aa)), 0.0, 1023.0)) << 6u;
+        dst.words[cbase + w] = q.x | (q.y << 16u);
+    }
+#else
+    for (uint r = 0u; r < 2u; ++r) {
+        uint at = yOffset + (o.y + r) * yStride + (o.x >> 2);
+        uint old = dst.words[at];
+        uint word = 0u;
+        for (uint i = 0u; i < 4u; ++i) {
+            uint idx = r * 4u + i;
+            float prev = float((old >> (8u * i)) & 255u);
+            word |= uint(clamp(round(mix(prev, 16.0 + 219.0 * y[idx], alpha[idx])), 0.0, 255.0)) << (8u * i);
+        }
+        dst.words[at] = word;
+    }
+    uint cat = cOffset + (o.y >> 1) * cStride + (o.x >> 2);
+    uint oldC = dst.words[cat];
+    vec4 prevC = vec4(float(oldC & 255u), float((oldC >> 8u) & 255u), float((oldC >> 16u) & 255u),
+                      float((oldC >> 24u) & 255u));
+    vec4 target = vec4(128.0 + 224.0 * c0, 128.0 + 224.0 * c1);
+    uvec4 q = uvec4(clamp(round(mix(prevC, target, vec4(a0, a0, a1, a1))), 0.0, 255.0));
+    dst.words[cat] = q.x | (q.y << 8u) | (q.z << 16u) | (q.w << 24u);
+#endif
+}

@@ -111,6 +111,12 @@ void tapFocus() {
     policy.acceptedTap(true, 100000);
     policy.clear();  // explicit clear / mode change / session retirement
     assert(!policy.shouldClear(104000));
+    // Tap hold setting (from apos-fandango's X14U): a custom time, and 0 = until the next tap.
+    policy.acceptedTap(true, 200000, 10000);
+    assert(!policy.shouldClear(209999));
+    assert(policy.shouldClear(210000));
+    policy.acceptedTap(true, 300000, 0);
+    assert(!policy.shouldClear(10000000));
 }
 
 CameraControlState snapshot() {

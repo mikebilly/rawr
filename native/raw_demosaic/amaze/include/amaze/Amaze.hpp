@@ -76,9 +76,19 @@ struct PipelineConfig {
     // so the output is camera-linear like RCD's.
     float outputScale = 1.0f;
     float outputAlpha = 1.0f;
-    // Tiles recorded concurrently per pass; each owns ~3.9 MB of scratch. Adreno 840 (12 and 50 MP): 8-16 slots run at the same
-    // speed, 12 is about 2-3% faster than 16 and holds 15 MB less; below 6 the passes starve (4: +18%, 2: +60%).
+    // Concurrent tiles per dispatch. Each slot holds one normalized CFA plane and 13 scratch planes
+    // of 160 x 160 float32 values (about 1.37 MiB per slot; half that with halfScratch).
     uint32_t tileSlots = 12;
+    // Store the scratch planes as float16 (about 1.15x faster end to end, half the scratch memory, same quality against
+    // ground truth). Requires VK_KHR_16bit_storage storageBuffer16BitAccess and shaderFloat16 to be ENABLED on the
+    // device; the caller decides (the app passes VulkanContext::float16ComputeEnabled()).
+    bool halfScratch = false;
+    // Fast AMaZE: parallel large-tile passes derived from Eszdman's PhotonCamera Vulkan port instead of the exact
+    // librtprocess tile walk (see shaders/fast and ../NOTICE.md). Output differs from the exact path by about
+    // 0.02-0.1 dB PSNR against ground truth. Needs even width and height (otherwise the exact path is used).
+    // fastTile is the tile interior in pixels (the window adds a 32 px skirt on every side).
+    bool fast = false;
+    uint32_t fastTile = 1024;
 };
 
 // Records AMaZE into a caller-owned command buffer on librtprocess's tile grid
@@ -117,7 +127,9 @@ class AmazePipeline {
 
    private:
     struct Impl;
+    struct FastImpl;
     std::unique_ptr<Impl> impl_;
+    std::unique_ptr<FastImpl> fast_;
 };
 
 }  // namespace amaze

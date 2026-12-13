@@ -50,6 +50,7 @@ object CaptureReducer {
             state.copy(
                 monitorPanelOpen = !state.monitorPanelOpen,
                 whiteBalancePanelOpen = false,
+                aspectPanelOpen = false,
                 focus = state.focus.copy(selectorOpen = false)
             )
         }
@@ -58,6 +59,16 @@ object CaptureReducer {
             state.copy(
                 whiteBalancePanelOpen = !state.whiteBalancePanelOpen,
                 monitorPanelOpen = false,
+                aspectPanelOpen = false,
+                focus = state.focus.copy(selectorOpen = false)
+            )
+        }
+
+        ToggleAspectPanel -> {
+            state.copy(
+                aspectPanelOpen = !state.aspectPanelOpen,
+                monitorPanelOpen = false,
+                whiteBalancePanelOpen = false,
                 focus = state.focus.copy(selectorOpen = false)
             )
         }
@@ -72,7 +83,7 @@ object CaptureReducer {
         }
 
         CloseTopBarPanels -> {
-            state.copy(monitorPanelOpen = false, whiteBalancePanelOpen = false)
+            state.copy(monitorPanelOpen = false, whiteBalancePanelOpen = false, aspectPanelOpen = false)
         }
 
         is SetControlSurfaceStyle -> {
@@ -90,6 +101,8 @@ object CaptureReducer {
         is SetCaptureLayout -> {
             state.copy(captureLayout = action.layout)
         }
+
+        is SetCaptureGrid -> state.copy(grid = action.mode)
 
         is SetCaptureMode -> {
             if (action.mode == state.captureMode) {
@@ -185,7 +198,9 @@ object CaptureReducer {
         is ToggleOverlayArmed -> {
             state.copy(
                 armedOverlays =
-                    if (action.overlay in state.armedOverlays) state.armedOverlays - action.overlay
+                    // Rawr 17U fork: peaking off also drops PEAKING ALWAYS.
+                    if (action.overlay in state.armedOverlays) state.armedOverlays - action.overlay -
+                        (if (action.overlay == OverlayMode.Peaking) setOf(OverlayMode.PeakingAlways) else emptySet())
                     else state.armedOverlays + action.overlay
             )
         }
@@ -209,6 +224,7 @@ object CaptureReducer {
                     }
             )
         }
+        is SetWaveformMode -> state.copy(waveformMode = action.mode)
 
         is ToggleScopeExpanded -> {
             if (action.scope in state.activeScopes) {
@@ -222,7 +238,8 @@ object CaptureReducer {
             state.copy(
                 focus = state.focus.copy(selectorOpen = true),
                 monitorPanelOpen = false,
-                whiteBalancePanelOpen = false
+                whiteBalancePanelOpen = false,
+                aspectPanelOpen = false
             )
         }
 

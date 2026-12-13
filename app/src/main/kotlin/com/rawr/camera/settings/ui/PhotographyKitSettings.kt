@@ -28,7 +28,8 @@ internal fun PhotographyKitSettings() {
                     "permission each time."
             ) { GripSettings.setOpenOnAttach(context, it) }
         }
-        SettingsGroup(title = "Controls") {
+        // The dial, lever, red button and half press are read over USB only: no controls to set without it.
+        if (GripSettings.usb) SettingsGroup(title = "Controls") {
             DropdownChoiceRow(
                 title = "Dial",
                 selected = GripSettings.dial,
@@ -42,9 +43,19 @@ internal fun PhotographyKitSettings() {
                 selected = GripSettings.lever,
                 values = GripSettings.Lever.entries,
                 label = { it.label },
-                supportingText = "Lenses + tele zoom: on the tele it moves the optics (75 to 100 mm); elsewhere, or pushed " +
-                    "wide at 75 mm, each press changes lens."
+                supportingText = "Zoom like the stock camera: held, it zooms smoothly from 0.6x up, changing lens on the " +
+                    "way (the picture jumps a little there) and moving the tele's optics from 75 to 100 mm, then " +
+                    "digital zoom. Lenses + tele zoom: on the tele it moves the optics; elsewhere, or pushed wide at " +
+                    "75 mm, each press changes lens."
             ) { GripSettings.setLever(context, it) }
+            SettingDivider()
+            SettingsSwitchRow(
+                title = "Zoom while recording",
+                checked = GripSettings.zoomWhileRecording,
+                enabled = GripSettings.lever == GripSettings.Lever.Zoom || GripSettings.dial == GripSettings.Dial.Zoom,
+                supportingText = "With the stock-camera zoom: HEVC and APV keep zooming (digitally, on the lens in use) " +
+                    "while recording. Those recordings have no gyro stabilisation. Off: the zoom is fixed at the start."
+            ) { GripSettings.setZoomWhileRecording(context, it) }
             SettingDivider()
             DropdownChoiceRow(
                 title = "Red button",

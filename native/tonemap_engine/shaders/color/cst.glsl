@@ -78,6 +78,43 @@ float rawrRec709Encode1(float x) {
 float rawrRec709Decode1(float x) {
     return x < 0.081 ? x / 4.5 : pow((x + 0.099) / 1.099, 1.0 / 0.45);
 }
+// Rawr 17U fork: HLG (BT.2100), scene-linear diffuse white 1.0 -> 0.75, soft roll-off above E 0.5 (ColorSpace.h).
+const uint RAWR_TF_HLG = 11u;
+float rawrHlgEncode1(float x) {
+    const float A = 0.17883277, B = 0.28466892, C = 0.55991073, WHITE = 0.2647, KNEE = 0.5;
+    float e = max(x, 0.0) * WHITE;
+    if (e > KNEE) e = KNEE + (1.0 - KNEE) * tanh((e - KNEE) / (1.0 - KNEE));
+    return e <= 1.0 / 12.0 ? sqrt(3.0 * e) : A * log(12.0 * e - B) + C;
+}
+float rawrHlgDecode1(float v) {
+    const float A = 0.17883277, B = 0.28466892, C = 0.55991073, WHITE = 0.2647, KNEE = 0.5;
+    v = clamp(v, 0.0, 1.0);
+    float e = v <= 0.5 ? v * v / 3.0 : (exp((v - C) / A) + B) / 12.0;
+    if (e > KNEE) e = KNEE + (1.0 - KNEE) * atanh(min((e - KNEE) / (1.0 - KNEE), 0.999999));
+    return e / WHITE;
+}
+// Rawr 17U fork: PQ (ST 2084), nits = 203 * x, soft knee 400 -> 1000 cd/m2 (ColorSpace.h).
+const uint RAWR_TF_PQ = 12u;
+// Rawr 17U fork: HLG / PQ rendered by OpenDRT (tonemap.comp, color/opendrt.glsl). As a plain transfer (the front camera
+// box, a CST) they are the HLG / PQ curves above.
+const uint RAWR_TF_HLG_OPENDRT = 13u;
+const uint RAWR_TF_PQ_OPENDRT = 14u;
+float rawrPqEncode1(float x) {
+    const float M1 = 0.1593017578125, M2 = 78.84375, C1 = 0.8359375, C2 = 18.8515625, C3 = 18.6875;
+    const float WHITE = 203.0, KNEE = 400.0, PEAK = 1000.0;
+    float nits = max(x, 0.0) * WHITE;
+    if (nits > KNEE) nits = KNEE + (PEAK - KNEE) * tanh((nits - KNEE) / (PEAK - KNEE));
+    float y = pow(nits / 10000.0, M1);
+    return pow((C1 + C2 * y) / (1.0 + C3 * y), M2);
+}
+float rawrPqDecode1(float v) {
+    const float M1 = 0.1593017578125, M2 = 78.84375, C1 = 0.8359375, C2 = 18.8515625, C3 = 18.6875;
+    const float WHITE = 203.0, KNEE = 400.0, PEAK = 1000.0;
+    float p = pow(clamp(v, 0.0, 1.0), 1.0 / M2);
+    float nits = 10000.0 * pow(max(p - C1, 0.0) / (C2 - C3 * p), 1.0 / M1);
+    if (nits > KNEE) nits = KNEE + (PEAK - KNEE) * atanh(min((nits - KNEE) / (PEAK - KNEE), 0.999999));
+    return nits / WHITE;
+}
 float rawrTfDecode1(float x, uint tf) {
     if (tf == RAWR_TF_REC709) return rawrRec709Decode1(x);
     if (tf == RAWR_TF_LINEAR) return x;
@@ -89,6 +126,8 @@ float rawrTfDecode1(float x, uint tf) {
     if (tf == RAWR_TF_LOGC3) return rawrLogC3Decode1(x);
     if (tf == RAWR_TF_SLOG3) return rawrSLog3Decode1(x);
     if (tf == RAWR_TF_FLOG2C) return rawrFLog2CDecode1(x);
+    if (tf == RAWR_TF_HLG || tf == RAWR_TF_HLG_OPENDRT) return rawrHlgDecode1(x);
+    if (tf == RAWR_TF_PQ || tf == RAWR_TF_PQ_OPENDRT) return rawrPqDecode1(x);
     return rawrVLogDecode1(x);
 }
 float rawrTfEncode1(float x, uint tf) {
@@ -102,6 +141,8 @@ float rawrTfEncode1(float x, uint tf) {
     if (tf == RAWR_TF_LOGC3) return rawrLogC3Encode1(x);
     if (tf == RAWR_TF_SLOG3) return rawrSLog3Encode1(x);
     if (tf == RAWR_TF_FLOG2C) return rawrFLog2CEncode1(x);
+    if (tf == RAWR_TF_HLG || tf == RAWR_TF_HLG_OPENDRT) return rawrHlgEncode1(x);
+    if (tf == RAWR_TF_PQ || tf == RAWR_TF_PQ_OPENDRT) return rawrPqEncode1(x);
     return rawrVLogEncode1(x);
 }
 vec3 rawrDecodeTransfer(vec3 x, uint tf) {

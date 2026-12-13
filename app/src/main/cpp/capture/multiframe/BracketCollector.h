@@ -44,6 +44,7 @@ class BracketCollector final {
             std::lock_guard<std::mutex> lock(mutex_);
             if (closed_ || frames_.size() >= expected_) return false;
             frames_.push_back(std::move(frame));
+            lastOffer_ = std::chrono::steady_clock::now();
             if (frames_.size() >= expected_) doneLocked();
         }
         changed_.notify_all();
@@ -73,6 +74,23 @@ class BracketCollector final {
         return std::move(frames_);
     }
 
+    // Like take(), but once frames have started arriving it stops waiting when none comes for [idle]: a burst
+    // that lost a frame ends shortly after its last one instead of at the deadline.
+    std::vector<FrozenBurst> takeUntilIdle(std::chrono::steady_clock::time_point deadline,
+                                           std::chrono::milliseconds idle) {
+        std::unique_lock<std::mutex> lock(mutex_);
+        while (!closed_ && frames_.size() < expected_) {
+            auto until = deadline;
+            if (!frames_.empty()) until = std::min(until, lastOffer_ + idle);
+            if (std::chrono::steady_clock::now() >= until) break;
+            const auto seen = frames_.size();
+            changed_.wait_until(lock, until, [&] { return closed_ || frames_.size() != seen; });
+        }
+        closed_ = true;
+        doneLocked();
+        return std::move(frames_);
+    }
+
    private:
     void doneLocked() {
         if (done_) return;
@@ -86,6 +104,7 @@ class BracketCollector final {
     std::mutex mutex_;
     std::condition_variable changed_;
     bool closed_ = false;
+    std::chrono::steady_clock::time_point lastOffer_{};
     std::vector<FrozenBurst> frames_;
 };
 

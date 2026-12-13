@@ -5,6 +5,7 @@
 #include <iomanip>
 #include <sstream>
 
+#include "capture/multiframe/FullSizeBaseFrame.h"
 #include "encoding/SoftwareName.h"
 
 namespace rawrcam::capture::multiframe {
@@ -24,7 +25,10 @@ std::string f3(float value) {
 
 }  // namespace
 
-std::string buildExifHeader() { return std::string(rawrcam::encoding::kCapturedWith) + "\nMultiframe GPU merge\n"; }
+std::string buildExifHeader(bool torch, bool flashFired) {
+    return std::string(rawrcam::encoding::kCapturedWith) + "\nMultiframe GPU merge" + (torch ? ", torch on" : "") +
+           (flashFired ? ", flash fired" : "") + "\n";
+}
 
 std::string buildParametersBlock(const MultiframeTuningView& tuning, const MultiframeOutputInfo& output,
                                  const TonemapUiValues& tonemap, const std::string& filmDescription, bool filmRendered,
@@ -87,12 +91,16 @@ std::string buildParametersBlock(const MultiframeTuningView& tuning, const Multi
 
 std::string buildSharpnessSection(MultiframeBaseFrameMode mode, const std::vector<float>& scores,
                                   std::uint32_t referenceIndex, std::uint32_t frameCount, bool pressSelected,
-                                  bool firstFrameBase) {
+                                  bool pressWindowBase) {
     std::ostringstream out;
     out << "\nBase Frame Selection:\n";
-    if (firstFrameBase) {
-        out << "- Mode: first frame (full-size burst, closest to the shutter press)\n"
+    if (pressWindowBase) {
+        out << "- Mode: sharpest just after the shutter press (full-size burst, first "
+            << kFullSizeBaseWindowNs / 1'000'000 << " ms)\n"
             << "- Reference: frame " << (referenceIndex + 1u) << " of " << frameCount << '\n';
+        if (scores.size() == frameCount && referenceIndex < scores.size() && std::isfinite(scores[referenceIndex]) &&
+            scores[referenceIndex] > 0.0f && std::isfinite(scores[0]))
+            out << "- First frame sharpness: " << f3(scores[0] / scores[referenceIndex]) << " (relative to base)\n";
         return out.str();
     }
     if (pressSelected) {
@@ -132,6 +140,9 @@ std::string formatMultiframeTimings(const MultiframeStageTimings& stages, Multif
             << ", queue/GPU idle " << ms1(std::max(stages.mergeWaitMs - stages.mergeGpuMs, 0.0)) << ", host "
             << ms1(std::max(stages.mergeWallMs - stages.mergeWaitMs, 0.0))
             << "; the stages below are GPU-timestamped)\n";
+        if (stages.frameLoadWaitMs > 0.0)
+            out << "- Waiting for frame loads: " << ms1(stages.frameLoadWaitMs)
+                << " ms (merge blocked on frames from the journal; part of the wall time)\n";
     }
     if (mode == MultiframeBaseFrameMode::Sharpest && stages.sharpnessMs > 0.0) {
         out << "- Sharpness: " << ms1(stages.sharpnessMs) << " ms\n";
@@ -145,8 +156,13 @@ std::string formatMultiframeTimings(const MultiframeStageTimings& stages, Multif
     out << "- Alignment: " << ms1(stages.alignmentTotalMs()) << " ms\n"
         << "  - Reference prepare: " << ms1(stages.refPrepareMs) << " ms\n"
         << "  - Companion prepare: " << ms1(stages.companionPrepareMs) << " ms\n"
-        << "  - Block/LK align: " << ms1(stages.alignMs) << " ms\n"
-        << "- Merge: " << ms1(stages.mergeTotalMs()) << " ms\n"
+        << "  - Block/LK align: " << ms1(stages.alignMs) << " ms\n";
+    if (stages.cpuAlignedFrames >= 0)
+        out << "  - CPU alignment: " << stages.cpuAlignedFrames << " frames on the CPU, " << stages.gpuAlignedFrames
+            << " on the GPU\n";
+    else
+        out << "  - CPU alignment: off\n";
+    out << "- Merge: " << ms1(stages.mergeTotalMs()) << " ms\n"
         << "  - Noise estimate: " << ms1(stages.noiseMs) << " ms\n"
         << "  - Reference stats: " << ms1(stages.refStatsMs) << " ms\n"
         << "  - Kernel stats: " << ms1(stages.kernelMs) << " ms\n"

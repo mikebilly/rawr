@@ -109,9 +109,9 @@ void MonitorRecorder::recordSceneExposure(VkCommandBuffer command, uint32_t slot
                                           float clipLuma, const std::array<float, 4>& spot,
                                           uint32_t weighting, const std::array<float, 3>& channelCeilings,
                                           const std::array<float, 4>& focus,
-                                          const std::array<float, 4>& sample) const {
+                                          const std::array<float, 4>& sample, float inputScale) const {
     imageScopes_.recordSceneExposure(command, slotIndex, linearView, width, height, lumaWeights, clipLuma, spot,
-                                     weighting, channelCeilings, focus, sample);
+                                     weighting, channelCeilings, focus, sample, inputScale);
 }
 void MonitorRecorder::recordOverlays(const MonitorFrame& in) const {
     if (in.diagnosticMode == 0u) {
@@ -121,7 +121,7 @@ void MonitorRecorder::recordOverlays(const MonitorFrame& in) const {
                             in.renderedExposureFeedbackEnabled, in.scopeWidth, in.scopeHeight);
         performance_.markScopesDone(in.command, in.slotIndex);
         monitoringOverlay_.record(in.command, in.slotIndex, in.linearView, in.linearImage, in.tonemappedView,
-                                  in.tonemappedImage, in.shadowLiftEv, in.blackPointEv);
+                                  in.tonemappedImage, in.shadowLiftEv, in.blackPointEv, in.focusDetailScale);
         performance_.markOverlayDone(in.command, in.slotIndex);
     } else {
         performance_.markScopesDone(in.command, in.slotIndex);

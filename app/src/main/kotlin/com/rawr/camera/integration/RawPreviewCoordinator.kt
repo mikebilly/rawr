@@ -59,6 +59,9 @@ class RawPreviewCoordinator(application: Application) : AutoCloseable {
 
     /** Frozen into each capture at the shutter, so it is set at once rather than posted. */
     fun setPhotoAspect(num: Int, den: Int) = native.setPhotoAspect(num, den)
+    fun setTapFocusHold(holdMs: Int) = native.setTapFocusHold(holdMs)
+    fun setDigitalZoom(zoom: Float) = native.setDigitalZoom(zoom)
+    fun setVideoLiveZoom(on: Boolean) = native.setVideoLiveZoom(on)
 
     fun clearVideoPreviewCrop() = postNative { native.setVideoPreviewCrop(nativeHandle, 0, 0, 0, 0, false) }
 
@@ -286,6 +289,23 @@ class RawPreviewCoordinator(application: Application) : AutoCloseable {
 
     /** Semantic UI lens ID only; camera-ID/geometry mapping is native-owned. */
     fun selectLens(lensId: String) = postNative { native.selectLens(nativeHandle, lensId) }
+    /** Rawr 17U fork: a lens switch while recording needs a RAW that fills the recording (Open Gate: not the tele). */
+    fun videoLensFits(lensId: String): Boolean =
+        if (synchronized(this) { closed }) true else native.videoLensFits(nativeHandle, lensId)
+
+    /**
+     * Rawr 17U fork: the main camera's lens (named "1x ..." or "23mm ..."), for a first start with no lens used
+     * yet; the profiles start on their first lens, the ultra-wide (Paulo: the 15 Ultra opened on the 14mm).
+     */
+    fun mainLensId(lenses: List<LensProfile>?): String? {
+        val ids = lenses?.filter { it.enabled }?.map { it.name }
+            ?: runCatching {
+                val array = org.json.JSONObject(native.builtInCameraProfile()).getJSONArray("lenses")
+                (0 until array.length()).map { array.getJSONObject(it).getString("id") }
+            }.getOrNull()
+            ?: return null
+        return ids.firstOrNull { MAIN_LENS.containsMatchIn(it) }
+    }
 
     /** Enabled lenses in order; null restores the device's built-in lenses. */
     fun setLensProfiles(lenses: List<LensProfile>?) {
@@ -311,8 +331,8 @@ class RawPreviewCoordinator(application: Application) : AutoCloseable {
 
 
     /** Frames frozen; more than maxFrames when native folded the long frames into the burst. */
-    fun prepareExperimentalMultiframe(maxFrames: Int, longFrames: Int = 0): Int =
-        native.prepareExperimentalMultiframe(nativeHandle, maxFrames.coerceIn(2, 30), longFrames.coerceIn(0, 28))
+    fun prepareExperimentalMultiframe(maxFrames: Int, longFrames: Int = 0, rextureLongFrame: Boolean = false): Int =
+        native.prepareExperimentalMultiframe(nativeHandle, maxFrames.coerceIn(2, 30), longFrames.coerceIn(0, 28), rextureLongFrame)
 
     fun cancelPreparedMultiframeCapture() = native.cancelPreparedMultiframeCapture(nativeHandle)
 
@@ -352,7 +372,7 @@ class RawPreviewCoordinator(application: Application) : AutoCloseable {
     fun setRawrAutoExposure(s: com.rawr.camera.settings.model.RawrAeSettings) = postNative {
         native.setRawrAutoExposure(
             nativeHandle, s.enabled, s.nightLook.nativeId, 0, 0, 0L,
-            s.maxShutter.ns, s.balance.ev, s.digitalGain.ev, s.speed.nativeId, s.metering.nativeId
+            s.maxShutterNs, s.balance.ev, s.digitalGain.ev, s.speed.nativeId, s.metering.nativeId
         )
     }
 
@@ -361,6 +381,19 @@ class RawPreviewCoordinator(application: Application) : AutoCloseable {
 
     fun beginVideoFps(fps: Int): Boolean = cameraWorker.submit<Boolean> {
         if (synchronized(this) { closed }) false else native.setRecordingFps(nativeHandle, fps)
+    }.get()
+
+    /** Rawr 17U fork: RAW video's monitor surface; a change restarts the camera session ([wait]: until it has). */
+    fun setRawVideoMonitor(surface: android.view.Surface?, wait: Boolean) {
+        val task = cameraWorker.submit {
+            if (!synchronized(this) { closed }) native.setRawVideoMonitor(nativeHandle, surface)
+        }
+        if (wait) task.get()
+    }
+
+    /** Rawr 17U fork: the camera fills the monitor surface (while a RAW recording runs). */
+    fun setRawVideoMonitorActive(on: Boolean): Boolean = cameraWorker.submit<Boolean> {
+        if (synchronized(this) { closed }) false else native.setRawVideoMonitorActive(nativeHandle, on)
     }.get()
 
     fun endVideoFps() {
@@ -644,6 +677,8 @@ class RawPreviewCoordinator(application: Application) : AutoCloseable {
         multiframeBaseFrameMode: com.rawr.camera.settings.model.MultiframeBaseFrameMode,
         multiframeChromaDenoise: Boolean = false,
         multiframeDetailRestore: Boolean = false,
+        multiframeRextureFullStep: Boolean = false,
+        multiframeCpuAlign: Int = 0,
         distortionCorrectionEnabled: Boolean,
         filmDescription: String?,
         defringeEnabled: Boolean,
@@ -663,7 +698,8 @@ class RawPreviewCoordinator(application: Application) : AutoCloseable {
         ultraHdrGainmapQuality: Int = 95,
         gps: CaptureGps? = null,
         level: CaptureLevel? = null,
-        ambient: AuxSensorReading? = null
+        ambient: AuxSensorReading? = null,
+        pressedAtNs: Long = 0L
     ): Long {
         val subsampling = subsamplingCode(jpegChromaSubsamplingId)
         val demosaic = demosaicCode(demosaicAlgorithm)
@@ -693,11 +729,13 @@ class RawPreviewCoordinator(application: Application) : AutoCloseable {
             mergedDngDisplayName,
             jpegDisplayName,
             dumpRzslRequested,
-            // Tuning contract + chroma-denoise flag (JNI index 22) + merge values (23-28) + Rexture detail restoration (29)
-            // + HDR+ Bracketed under frames and their exposure (30-31).
+            // Tuning contract + chroma-denoise flag (JNI index 22) + merge values (23-28) + Rexture detail restoration (29;
+            // 0 off, 1 on, 2 on with the step at full strength, Ed's #192) + HDR+ Bracketed under frames and their exposure
+            // (30-31) + CPU alignment mode (32, Ed's #183).
             multiframeTuning.sanitized().let { tuning ->
                 tuning.nativeValues() + (if (multiframeChromaDenoise) 1f else 0f) + tuning.nativeMergeValues() +
-                    (if (multiframeDetailRestore) 1f else 0f) + tuning.nativeUnderValues()
+                    (if (!multiframeDetailRestore) 0f else if (multiframeRextureFullStep) 2f else 1f) + tuning.nativeUnderValues() +
+                    multiframeCpuAlign.coerceIn(0, 2).toFloat()
             },
             multiframeBaseFrameMode.nativeId,
             distortionCorrectionEnabled,
@@ -710,7 +748,7 @@ class RawPreviewCoordinator(application: Application) : AutoCloseable {
             denoiseStrengths,
             captureRecipe, captureTone, captureFilmValues, captureFilmEnums, captureFilmEnabled,
             ultraHdrEnabled, ultraHdrGainmapQuality.coerceIn(1, 100),
-            dngCompressionCode(dngCompressionId), gps, level?.toNative(), ambient?.toNative()
+            dngCompressionCode(dngCompressionId), gps, level?.toNative(), ambient?.toNative(), pressedAtNs
         )
     }
 
@@ -741,6 +779,12 @@ class RawPreviewCoordinator(application: Application) : AutoCloseable {
     fun faceDetectionsSnapshot(): String = native.faceDetectionsSnapshot(nativeHandle)
 
     fun setExposureMode(mode: Int) = postNative { native.setExposureMode(nativeHandle, mode) }
+
+    /** Flash (from apos-fandango's rawr-xiaomi14u) (Dec 5): 0 off, 1 auto, 2 on, 3 torch. */
+    fun setFlashMode(mode: Int) = postNative { native.setFlashMode(nativeHandle, mode) }
+
+    /** From apos-fandango's rawr-xiaomi14u (Night): stop early, merging the frames already in (off the capture worker). */
+    fun stopLongExposureBurst(): Boolean = nativeHandle != 0L && native.stopLongExposureBurst(nativeHandle)
 
     fun setManualExposureTimeNs(exposureTimeNs: Long) =
         postNative { native.setManualExposureTimeNs(nativeHandle, exposureTimeNs) }
@@ -865,3 +909,5 @@ class RawPreviewCoordinator(application: Application) : AutoCloseable {
         const val FILM_LIVE_UPDATE_MS = 16L
     }
 }
+
+private val MAIN_LENS = Regex("^(1x|23mm)(\\b|$)", RegexOption.IGNORE_CASE)

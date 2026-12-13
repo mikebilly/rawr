@@ -17,6 +17,7 @@ import androidx.compose.foundation.relocation.BringIntoViewRequester
 import androidx.compose.foundation.relocation.bringIntoViewRequester
 import androidx.compose.ui.graphics.Color
 import kotlinx.coroutines.delay
+import com.rawr.camera.i18n.tr
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.gestures.detectHorizontalDragGestures
 import androidx.compose.foundation.gestures.detectTapGestures
@@ -184,11 +185,11 @@ internal fun SettingsGroup(
                 verticalAlignment = Alignment.CenterVertically,
                 modifier = Modifier.fillMaxWidth().then(settingsHighlightModifier(title)).padding(start = SettingsRowHorizontalPadding)
             ) {
-                // Rawr 17U fork: grey section titles and values - the accent is kept for what is on or chosen
+                // Rawr 17U fork: section titles in the accent (the new layout's tone when it is on; Paulo, Dec 6); values grey
                 Text(
                     tr(title).uppercase(),
                     style = MaterialTheme.typography.labelSmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    color = com.rawr.camera.ui.CaptureColors.Accent,
                     fontWeight = FontWeight.SemiBold
                 )
                 if (description != null) SettingsInfoButton(title, description)
@@ -239,7 +240,8 @@ internal fun SettingsRow(
             Icon(
                 imageVector = leadingIcon,
                 contentDescription = null,
-                tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                // Rawr 17U fork: the icons in the accent (the new layout's tone when it is on); the text stays neutral.
+                tint = com.rawr.camera.ui.CaptureColors.Accent,
                 modifier = Modifier.padding(end = SettingsRowHorizontalPadding)
             )
         }
@@ -345,6 +347,14 @@ internal fun SettingsSwitchRow(
     )
 }
 
+/** Typing a value whose text is not the slider position: [toText] shows the current one, [parse] gives the position or null. */
+internal class SliderTextEntry(
+    val prefix: String,
+    val hint: String,
+    val toText: (Float) -> String,
+    val parse: (String) -> Float?
+)
+
 @Composable
 internal fun NumericSliderRow(
     spec: NumericSettingSpec,
@@ -384,6 +394,8 @@ internal fun StandaloneNumericSliderRow(
     unit: String = "",
     valueFormatter: ((Float) -> String)? = null,
     dimDisabledText: Boolean = true,
+    /** How to type a value when the number shown is not the slider's own position (e.g. a shutter 1/x); null = type the number. */
+    textEntry: SliderTextEntry? = null,
     onValueChange: (Float) -> Unit
 ) {
     require(maximum > minimum && step > 0f)
@@ -444,7 +456,7 @@ internal fun StandaloneNumericSliderRow(
                 )
             }
             Text(
-                valueFormatter?.invoke(value)
+                tr(valueFormatter?.invoke(value)
                     ?: (
                         (
                             if (decimals ==
@@ -456,14 +468,20 @@ internal fun StandaloneNumericSliderRow(
                             }
                             ) +
                             unit
-                        ),
+                        )),
                 style = MaterialTheme.typography.labelMedium,
                 fontWeight = if (modified) FontWeight.SemiBold else null,
+                // Rawr 17U fork: a double tap on the value resets it too; a tap still opens the entry.
                 modifier = Modifier
                     .testTag("${tag}_value")
-                    .clickable(enabled = enabled, onClickLabel = "Enter $label") {
-                        entry = if (decimals == 0) value.roundToInt().toString()
-                        else String.format(Locale.US, "%.${decimals}f", value)
+                    .combinedClickable(
+                        enabled = enabled,
+                        onClickLabel = "Enter $label",
+                        onDoubleClick = if (defaultValue != null) { { onValueChange(defaultValue) } } else null
+                    ) {
+                        entry = textEntry?.toText?.invoke(value)
+                            ?: if (decimals == 0) value.roundToInt().toString()
+                            else String.format(Locale.US, "%.${decimals}f", value)
                     },
                 color =
                     if (!enabled && dimDisabledText) {
@@ -504,20 +522,22 @@ internal fun StandaloneNumericSliderRow(
     }
     }
     entry?.let { text ->
-        val parsed = text.replace(',', '.').toFloatOrNull()?.takeIf { it.isFinite() }
+        val parsed = textEntry?.parse?.invoke(text)
+            ?: if (textEntry != null) null else text.replace(',', '.').toFloatOrNull()?.takeIf { it.isFinite() }
         AlertDialog(
             onDismissRequest = { entry = null },
-            title = { Text(label) },
+            title = { Text(tr(label)) },
             text = {
                 OutlinedTextField(
                     value = text,
                     onValueChange = { entry = it },
                     singleLine = true,
                     isError = text.isNotEmpty() && parsed == null,
+                    prefix = textEntry?.prefix?.let { { Text(tr(it)) } },
                     supportingText = {
-                        Text(String.format(Locale.US, "%.${decimals}f – %.${decimals}f", minimum, maximum) + unit)
+                        Text(tr(textEntry?.hint ?: (String.format(Locale.US, "%.${decimals}f – %.${decimals}f", minimum, maximum) + unit)))
                     },
-                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal)
+                    keyboardOptions = KeyboardOptions(keyboardType = if (textEntry != null) KeyboardType.Number else KeyboardType.Decimal)
                 )
             },
             confirmButton = {
@@ -562,13 +582,18 @@ private fun SettingsSliderTrack(
                 progressBarRangeInfo = ProgressBarRangeInfo(value.coerceIn(minimum, maximum), minimum..maximum)
                 if (enabled) setProgress { latestChange(it); true } else disabled()
             }
-            .pointerInput(enabled, minimum, maximum) {
+            .pointerInput(enabled, minimum, maximum, defaultValue) {
                 if (!enabled) return@pointerInput
                 val inset = 2.dp.toPx()
                 fun at(x: Float) =
                     minimum + ((x - inset) / (size.width - inset * 2).coerceAtLeast(1f)).coerceIn(0f, 1f) *
                         (maximum - minimum)
-                detectTapGestures { latestChange(at(it.x)) }
+                // Rawr 17U fork (Paulo, Dec 10: a double tap reset only on the name, so it seemed not to work): a
+                // double tap on the slider puts its default back too.
+                val reset = defaultValue
+                detectTapGestures(
+                    onDoubleTap = if (reset != null) { _ -> latestChange(reset) } else null
+                ) { latestChange(at(it.x)) }
             }
             .pointerInput(enabled, minimum, maximum) {
                 if (!enabled) return@pointerInput
@@ -610,7 +635,7 @@ private fun SliderNudge(symbol: String, enabled: Boolean, tag: Modifier, onClick
         contentPadding = PaddingValues(0.dp),
         modifier = tag.size(36.dp, 32.dp)
     ) {
-        Text(symbol, style = MaterialTheme.typography.titleSmall)
+        Text(tr(symbol), style = MaterialTheme.typography.titleSmall)
     }
 }
 
@@ -794,6 +819,8 @@ internal fun ToggleSubmenuRow(
 ) {
     // Android Wireless-debugging pattern: row tap navigates, switch tap toggles.
     // Switch consumes its own gesture so the row navigation does not fire.
+    // Rawr 17U fork (iG0Lka_ru on Telegram, Dec 10: nothing showed that Multiframe opens more settings): a divider
+    // between the name, which opens the page, and the switch, as Android's own settings mark these rows.
     SettingsRow(
         title = title,
         value = value,
@@ -802,6 +829,10 @@ internal fun ToggleSubmenuRow(
         testTag = testTag,
         onClick = onOpen,
         trailing = {
+            Box(
+                Modifier.padding(end = 12.dp).width(1.dp).height(28.dp)
+                    .background(MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = if (enabled) .35f else .15f))
+            )
             CompactSwitch(checked, onCheckedChange, enabled)
         }
     )

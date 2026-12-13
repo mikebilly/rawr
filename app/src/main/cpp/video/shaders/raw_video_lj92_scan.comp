@@ -1,0 +1,30 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+// Pass 2: per tile, block bit counts to exclusive bit offsets, and the tile's total.
+layout(local_size_x = 256) in;
+#include "raw_video_lj92_common.glsl"
+shared uint partial[kThreads];
+void main() {
+    uint tile = gl_WorkGroupID.x, t = gl_LocalInvocationID.x, n = pc.blocksPerTile;
+    uint per = (n + kThreads - 1u) / kThreads, first = t * per, base = tile * n;
+    uint sum = 0u;
+    for (uint k = 0u; k < per; ++k)
+        if (first + k < n) sum += blocks[base + first + k];
+    partial[t] = sum;
+    barrier();
+    // Inclusive scan of the thread sums (Hillis-Steele).
+    for (uint stride = 1u; stride < kThreads; stride <<= 1u) {
+        uint add = t >= stride ? partial[t - stride] : 0u;
+        barrier();
+        partial[t] += add;
+        barrier();
+    }
+    uint offset = partial[t] - sum;
+    for (uint k = 0u; k < per; ++k) {
+        if (first + k >= n) break;
+        uint b = blocks[base + first + k];
+        blocks[base + first + k] = offset;
+        offset += b;
+    }
+    if (t == kThreads - 1u) tileBits[tile] = partial[t];
+}

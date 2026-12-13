@@ -38,6 +38,20 @@ struct alignas(16) GpuParameters {
 };
 static_assert(sizeof(GpuParameters) == 1200, "GPU parameter layout changed");
 
+// tonemap.comp RENDER_PATH: the one path these parameters take through main().
+// Mirrors the shader's runtime choice (pathLog() ... pathPostLut()) exactly.
+uint32_t renderPathOf(const GpuParameters& g) noexcept {
+    const uint32_t transform = g.directRender[0];
+    if (transform == 3u) return 1u;   // log
+    if (transform == 4u) return 2u;   // AgX
+    if (transform != 0u) return 3u;   // direct sRGB / Rec.709
+    const bool lut = g.lutControl[0] != 0u && g.lutControl[1] > 0u && g.lutBlend[0] > 0.0f;
+    if (lut && g.lutOutput[2] == 0u) return 4u;   // render-transform LUT
+    if (lut && g.lutOutput[2] == 1u) return 6u;   // neutral + post-render LUT
+    return 5u;                                    // neutral
+}
+constexpr uint32_t kRenderPathCount = 7;
+
 constexpr VkDeviceSize kRawLscBytes = 64 * 1024;
 struct RawPush {
     float black[4], invRange[4], wb[4];
@@ -88,7 +102,7 @@ bool validConfig(const TonemapConfig& config) noexcept {
 bool validParams(const TonemapParams& params) noexcept {
     if (static_cast<unsigned>(params.renderTransform) > 4 ||
         static_cast<unsigned>(params.outputSpace.gamut) > 7 ||
-        static_cast<unsigned>(params.outputSpace.transfer) > 10) return false;
+        static_cast<unsigned>(params.outputSpace.transfer) > 14) return false;  // 11: HLG, 12: PQ, 13/14: OpenDRT (Rawr 17U fork)
     if (params.renderTransform == RenderTransform::AgX &&
         (!validAgx(params.agx) || (params.outputSpace.transfer != color::TransferFunction::SRgb &&
                                    params.outputSpace.transfer != color::TransferFunction::Rec709)))
@@ -239,6 +253,9 @@ struct TonemapEngine::Impl {
     VkDescriptorSetLayout descriptorSetLayout = VK_NULL_HANDLE;
     VkPipelineLayout pipelineLayout = VK_NULL_HANDLE;
     VkPipeline pipeline = VK_NULL_HANDLE;
+    bool specializeRenderPath = false;
+    VkShaderModule shaderModule = VK_NULL_HANDLE;   // kept while path pipelines may still be built
+    std::array<VkPipeline, kRenderPathCount> pathPipelines{};
     VkDescriptorPool descriptorPool = VK_NULL_HANDLE;
     std::vector<VkDescriptorSet> descriptorSets;
     std::vector<VkBuffer> uniformBuffers;
@@ -279,6 +296,7 @@ struct TonemapEngine::Impl {
           userLutTexture(createInfo.userLutTexture),
           userLutLinear(createInfo.userLutTexture && createInfo.userLutLinear),
           rendererConfig(createInfo.config),
+          specializeRenderPath(createInfo.specializeRenderPath),
           userLutPayload(lut::packGpuPayload(createInfo.lutChain)),
           gamutConversions(userLutPayload) {
         const char* reason = nullptr;
@@ -623,35 +641,58 @@ struct TonemapEngine::Impl {
         moduleInfo.sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO;
         moduleInfo.codeSize = spirvBytes;
         moduleInfo.pCode = spirv;
-        VkShaderModule shaderModule = VK_NULL_HANDLE;
         checkVulkanResult(vkCreateShaderModule(context.device, &moduleInfo, context.allocator, &shaderModule),
                           "TonemapEngine: failed to create shader module");
+        // A specializing engine builds each path's pipeline on first use, so
+        // the generic one is only needed for the RAW video entry point.
+        if (!specializeRenderPath || rawVideoInput) pipeline = buildPipeline(0u);
+        if (!specializeRenderPath) {
+            vkDestroyShaderModule(context.device, shaderModule, context.allocator);
+            shaderModule = VK_NULL_HANDLE;
+        }
+    }
 
+    VkPipeline buildPipeline(uint32_t renderPath) {
         VkPipelineShaderStageCreateInfo stage{};
 
         stage.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
         stage.stage = VK_SHADER_STAGE_COMPUTE_BIT;
         stage.module = shaderModule;
         stage.pName = "main";
-        const std::array<VkBool32, 2> cstChoices{{gamutConversions.combineUser ? VK_TRUE : VK_FALSE,
-                                               gamutConversions.combineNeutral ? VK_TRUE : VK_FALSE}};
-        const std::array<VkSpecializationMapEntry, 2> cstEntries{{
-            {0, 0, sizeof(VkBool32)}, {1, sizeof(VkBool32), sizeof(VkBool32)}}};
-        VkSpecializationInfo cstSpecialization{};
-        cstSpecialization.mapEntryCount = static_cast<uint32_t>(cstEntries.size());
-        cstSpecialization.pMapEntries = cstEntries.data();
-        cstSpecialization.dataSize = sizeof(cstChoices);
-        cstSpecialization.pData = cstChoices.data();
-        stage.pSpecializationInfo = &cstSpecialization;
+        struct {
+            VkBool32 combineUser, combineNeutral;
+            uint32_t renderPath;
+        } choices{gamutConversions.combineUser ? VK_TRUE : VK_FALSE,
+                  gamutConversions.combineNeutral ? VK_TRUE : VK_FALSE, renderPath};
+        static_assert(sizeof(choices) == 3 * sizeof(uint32_t));
+        // RENDER_PATH (id 2) is mapped only when specializing, so a generic
+        // pipeline is created exactly as before.
+        const std::array<VkSpecializationMapEntry, 3> entries{{
+            {0, 0, sizeof(VkBool32)}, {1, sizeof(VkBool32), sizeof(VkBool32)},
+            {2, 2 * sizeof(VkBool32), sizeof(uint32_t)}}};
+        VkSpecializationInfo specialization{};
+        specialization.mapEntryCount = renderPath != 0u ? 3u : 2u;
+        specialization.pMapEntries = entries.data();
+        specialization.dataSize = sizeof(choices);
+        specialization.pData = &choices;
+        stage.pSpecializationInfo = &specialization;
         VkComputePipelineCreateInfo pipelineInfo{};
 
         pipelineInfo.sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO;
         pipelineInfo.stage = stage;
         pipelineInfo.layout = pipelineLayout;
-        const VkResult result =
-            vkCreateComputePipelines(context.device, VK_NULL_HANDLE, 1, &pipelineInfo, context.allocator, &pipeline);
-        vkDestroyShaderModule(context.device, shaderModule, context.allocator);
-        checkVulkanResult(result, "TonemapEngine: failed to create compute pipeline");
+        VkPipeline built = VK_NULL_HANDLE;
+        checkVulkanResult(
+            vkCreateComputePipelines(context.device, VK_NULL_HANDLE, 1, &pipelineInfo, context.allocator, &built),
+            "TonemapEngine: failed to create compute pipeline");
+        return built;
+    }
+
+    VkPipeline pipelineFor(const GpuParameters& parameters) {
+        if (!specializeRenderPath) return pipeline;
+        const uint32_t path = renderPathOf(parameters);
+        if (!pathPipelines[path]) pathPipelines[path] = buildPipeline(path);
+        return pathPipelines[path];
     }
 
     void createFrameResources() {
@@ -819,6 +860,9 @@ struct TonemapEngine::Impl {
         if (userLutMemory) vkFreeMemory(context.device, userLutMemory, context.allocator);
         if (descriptorPool) vkDestroyDescriptorPool(context.device, descriptorPool, context.allocator);
         if (pipeline) vkDestroyPipeline(context.device, pipeline, context.allocator);
+        for (VkPipeline built : pathPipelines)
+            if (built) vkDestroyPipeline(context.device, built, context.allocator);
+        if (shaderModule) vkDestroyShaderModule(context.device, shaderModule, context.allocator);
         if (pipelineLayout) vkDestroyPipelineLayout(context.device, pipelineLayout, context.allocator);
         if (descriptorSetLayout) vkDestroyDescriptorSetLayout(context.device, descriptorSetLayout, context.allocator);
     }
@@ -982,7 +1026,7 @@ void TonemapEngine::record(const TonemapRecordInfo& recordInfo) {
     }
     vkUpdateDescriptorSets(impl_->context.device, impl_->videoMonitorOutput ? 3u : 2u, writes.data(), 0, nullptr);
 
-    vkCmdBindPipeline(recordInfo.commandBuffer, VK_PIPELINE_BIND_POINT_COMPUTE, impl_->pipeline);
+    vkCmdBindPipeline(recordInfo.commandBuffer, VK_PIPELINE_BIND_POINT_COMPUTE, impl_->pipelineFor(parameters));
     const VkDescriptorSet descriptorSet = impl_->descriptorSets[recordInfo.frameSlot];
     vkCmdBindDescriptorSets(recordInfo.commandBuffer, VK_PIPELINE_BIND_POINT_COMPUTE, impl_->pipelineLayout, 0, 1,
                             &descriptorSet, 0, nullptr);

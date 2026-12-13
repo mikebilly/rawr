@@ -22,7 +22,7 @@ struct Bridge {
     // JavaCameraDevice
     jmethodID deviceStatus = nullptr, deviceError = nullptr, deviceConfigure = nullptr, deviceClose = nullptr;
     // JavaCameraSession
-    jmethodID setRepeating = nullptr, capture = nullptr, stopRepeating = nullptr, sessionClose = nullptr,
+    jmethodID setRepeating = nullptr, capture = nullptr, stopRepeating = nullptr, abortCaptures = nullptr, sessionClose = nullptr,
               sessionError = nullptr;
     jclass surfaceClass = nullptr, stringClass = nullptr, byteArrayClass = nullptr;
 };
@@ -132,6 +132,12 @@ class JavaSessionDriver final : public CameraSessionDriver {
         if (!e || !session_) return ACAMERA_ERROR_SESSION_CLOSED;
         const jint s = e->CallIntMethod(session_, gBridge.stopRepeating);
         return clearException(e, "stopRepeating") ? ACAMERA_ERROR_UNKNOWN : s;
+    }
+    RequestStatus abortCaptures() override {
+        JNIEnv* e = env();
+        if (!e || !session_ || !gBridge.abortCaptures) return ACAMERA_ERROR_SESSION_CLOSED;
+        const jint s = e->CallIntMethod(session_, gBridge.abortCaptures);
+        return clearException(e, "abortCaptures") ? ACAMERA_ERROR_UNKNOWN : s;
     }
     void close() override {
         if (closed_) return;
@@ -325,6 +331,7 @@ void installJavaCameraBackend(JNIEnv* e, jobject backend) {
     b.setRepeating = e->GetMethodID(sessionClass, "setRepeating", "([B)I");
     b.capture = e->GetMethodID(sessionClass, "capture", "([[B)I");
     b.stopRepeating = e->GetMethodID(sessionClass, "stopRepeating", "()I");
+    b.abortCaptures = e->GetMethodID(sessionClass, "abortCaptures", "()I");
     b.sessionClose = e->GetMethodID(sessionClass, "close", "()V");
     b.sessionError = e->GetMethodID(sessionClass, "error", "()Ljava/lang/String;");
     b.surfaceClass = global("android/view/Surface");

@@ -31,6 +31,11 @@ class FrameCapturePort {
     virtual void recordMultiframeFrame(VkCommandBuffer command, VkImage rawCopy, uint64_t timestampNs,
                                        const metadata::FrameMetadataSnapshot& metadata,
                                        const color::FrameColorTransform& color) = 0;
+    // Same, filling the ring straight from the frame's RAW16 import buffer (rows rowLengthPixels apart), recorded
+    // where the bridge copy would have been: the ring then needs no intermediate image.
+    virtual void recordMultiframeFrameFromBuffer(VkCommandBuffer command, VkBuffer rawBuffer, uint32_t rowLengthPixels,
+                                                 uint64_t timestampNs, const metadata::FrameMetadataSnapshot& metadata,
+                                                 const color::FrameColorTransform& color) = 0;
     virtual void commitMultiframeFrame(uint64_t timestampNs) noexcept = 0;
     virtual void discardMultiframeFrame(uint64_t timestampNs) noexcept = 0;
     virtual void retireMultiframeFrame(uint64_t timestampNs) noexcept = 0;

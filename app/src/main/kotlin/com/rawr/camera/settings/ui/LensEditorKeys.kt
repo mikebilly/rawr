@@ -232,7 +232,7 @@ internal fun VendorKeyDialog(
 
     AlertDialog(
         onDismissRequest = onDismiss,
-        title = { Text(if (initial == null) "Add key" else "Edit key") },
+        title = { Text(tr(if (initial == null) "Add key" else "Edit key")) },
         text = {
             Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 OutlinedTextField(
@@ -245,14 +245,14 @@ internal fun VendorKeyDialog(
                 )
                 TextButton(onClick = { browsing = true }) { Text(tr("Browse camera keys")) }
                 Text(
-                    keyDetectionText(info, catalog, tag),
+                    tr(keyDetectionText(info, catalog, tag)),
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
                 Text(tr("Applied"), style = MaterialTheme.typography.labelLarge)
                 CompactChoiceRow(offered, scope, { it.label }) { scope = it }
                 Text(
-                    when (scope) {
+                    tr(when (scope) {
                         VendorKeyScope.Session -> "Set when each capture session starts (photo or video)."
                         VendorKeyScope.Request -> "Set on every capture request (preview, stills, multiframe, video)."
                         VendorKeyScope.Still -> "Set only on full-size still requests (High-res photos)."
@@ -260,7 +260,7 @@ internal fun VendorKeyDialog(
                             "Set only on one low-ISO viewfinder frame sent before full-size stills (High-res photos)."
                         VendorKeyScope.SessionAndRequest ->
                             "The same value in the session parameters and on every capture request."
-                    },
+                    }),
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
@@ -285,7 +285,7 @@ internal fun VendorKeyDialog(
                     Switch(checked = enabled, onCheckedChange = { enabled = it })
                 }
                 if (problem != null && tag.isNotBlank()) {
-                    Text(problem, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.error)
+                    Text(tr(problem), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.error)
                 }
                 if (onDelete != null) {
                     TextButton(onClick = onDelete) { Text(tr("Delete key"), color = MaterialTheme.colorScheme.error) }

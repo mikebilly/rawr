@@ -70,7 +70,7 @@ static_assert(sizeof(Push) == 104);
 
 VideoDemosaic::VideoDemosaic(const rawr::vk::GpuContext& context, uint32_t rawWidth, uint32_t rawHeight,
                              uint32_t outputWidth, uint32_t outputHeight, const VideoKeptArea& kept,
-                             bool allowResample)
+                             bool allowResample, float zoom)
     : context_(context),
       rawWidth_(rawWidth),
       rawHeight_(rawHeight),
@@ -81,10 +81,19 @@ VideoDemosaic::VideoDemosaic(const rawr::vk::GpuContext& context, uint32_t rawWi
         throw std::invalid_argument("video demosaic geometry/device invalid");
     // Crop rule shared with the idle preview crop (see VideoCrop.h); behavior
     // is unchanged, only the owner moved.
-    const VideoSourceRect sourceRect =
-        videoSourceRect(rawWidth, rawHeight, outputWidth, outputHeight, kept, allowResample);
+    // Rawr 17U fork, zoom while recording (zoom < 0): the whole record area demosaiced 1:1 and resampled, its images
+    // sized for it; setLiveZoom picks each frame's window inside.
+    live_ = zoom < 0.0f;
+    base_ = videoSourceRect(rawWidth, rawHeight, outputWidth, outputHeight, kept, allowResample);
+    // Rawr 17U fork: a lens switched in while recording with a RAW a little short of the frame resamples up.
+    if (base_.width == 0) base_ = videoUnderfitRect(rawWidth, rawHeight, outputWidth, outputHeight, kept);
+    VideoSourceRect sourceRect = live_ ? base_ : videoZoomRect(base_, zoom);
     if (sourceRect.width == 0 || sourceRect.height == 0)
         throw std::invalid_argument("video output exceeds RAW sensor area");
+    if (live_) {
+        sourceRect.reduceCfa = false;
+        sourceRect.resample = true;
+    }
     reduceCfa_ = sourceRect.reduceCfa;
     resample_ = sourceRect.resample;
     sourceWidth_ = sourceRect.width;
@@ -92,9 +101,9 @@ VideoDemosaic::VideoDemosaic(const rawr::vk::GpuContext& context, uint32_t rawWi
     cropX_ = sourceRect.x;
     cropY_ = sourceRect.y;
     __android_log_print(ANDROID_LOG_INFO, "RawrNativeVideo",
-                        "VIDEO_RAW_STAGE input=%ux%u crop=%u,%u %ux%u output=%ux%u method=%s", rawWidth_, rawHeight_,
-                        cropX_, cropY_, sourceRect.width, sourceRect.height, outputWidth_, outputHeight_,
-                        method());
+                        "VIDEO_RAW_STAGE input=%ux%u crop=%u,%u %ux%u output=%ux%u method=%s zoom=%.2f", rawWidth_,
+                        rawHeight_, cropX_, cropY_, sourceRect.width, sourceRect.height, outputWidth_, outputHeight_,
+                        method(), double(zoom));
 
     try {
         const VkDevice device = context_.device;
@@ -180,6 +189,22 @@ VideoDemosaic::VideoDemosaic(const rawr::vk::GpuContext& context, uint32_t rawWi
 }
 
 VideoDemosaic::~VideoDemosaic() { destroy(); }
+
+void VideoDemosaic::setLiveZoom(float zoom) noexcept {
+    if (!live_) return;
+    // videoZoomRect gives the base area back at 1x; the window only ever shrinks inside it, so the images sized for
+    // the base hold every frame. The resample's push constants carry the window's size and scale.
+    // Below kBaseSnap the frame is the base area: a ring or lever rarely comes back to exactly 1.00x, and at 1x the
+    // recording keeps the 17U fast path and the gyro stabilisation (measured: back at 1.01x neither returned).
+    constexpr float kBaseSnap = 1.03f;
+    if (zoom < kBaseSnap) zoom = 1.0f;
+    const VideoSourceRect window = videoZoomRect(base_, std::clamp(zoom, 1.0f, 16.0f));
+    if (window.width == 0 || window.height == 0 || window.width > base_.width || window.height > base_.height) return;
+    cropX_ = window.x;
+    cropY_ = window.y;
+    sourceWidth_ = window.width;
+    sourceHeight_ = window.height;
+}
 
 void VideoDemosaic::selectDownscaleFilter() {
     char value[PROP_VALUE_MAX]{};
@@ -495,7 +520,8 @@ void VideoDemosaic::destroy() noexcept {
     descriptorLayout_ = VK_NULL_HANDLE;
 }
 
-void VideoDemosaic::record(VkCommandBuffer command, uint32_t frameSlot, const Frame& frame) {
+void VideoDemosaic::record(VkCommandBuffer command, uint32_t frameSlot, const Frame& frame, int32_t cropShiftX,
+                           int32_t cropShiftY) {
     if (frameSlot >= outputs_.size() || (!frame.rawBuffer && !frame.rawView) || frame.cfa > 3u || frame.white <= 0.0f)
         throw std::invalid_argument("video demosaic frame invalid");
     const VkDevice device = context_.device;
@@ -619,8 +645,13 @@ void VideoDemosaic::record(VkCommandBuffer command, uint32_t frameSlot, const Fr
     // The fractional reduction demosaics the whole record area 1:1.
     push.outWidth = resample_ ? sourceWidth_ : outputWidth_;
     push.outHeight = resample_ ? sourceHeight_ : outputHeight_;
-    push.cropX = cropX_;
-    push.cropY = cropY_;
+    // Even-aligned shift inside [0, rawExtent - sourceExtent] keeps the CFA phase intact.
+    const int32_t maxCropX = std::max(0, int32_t(rawWidth_) - int32_t(sourceWidth_)) & ~1;
+    const int32_t maxCropY = std::max(0, int32_t(rawHeight_) - int32_t(sourceHeight_)) & ~1;
+    const uint32_t shiftedCropX = uint32_t(std::clamp(int32_t(cropX_) + (cropShiftX & ~1), 0, maxCropX));
+    const uint32_t shiftedCropY = uint32_t(std::clamp(int32_t(cropY_) + (cropShiftY & ~1), 0, maxCropY));
+    push.cropX = shiftedCropX;
+    push.cropY = shiftedCropY;
     push.pattern = frame.cfa;
     push.stridePixels = frame.rawStridePixels;
     push.bufferEnabled = useBuffer ? 1u : 0u;

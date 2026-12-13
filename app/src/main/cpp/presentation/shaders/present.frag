@@ -7,7 +7,10 @@ layout(push_constant) uniform PC { uint quarterTurns; float srcAspect; float dst
     uint lensWarp; float lensCx; float lensCy; float lensFx; float lensFy; float lensFxOut; float lensFyOut;
     float k1; float k2; float p1; float p2; float k3; float k4; float k5; float k6;
     // Lens profile mirror of the corrected image (bit 0 horizontal, bit 1 vertical, sensor frame).
-    uint lensMirror; } pc;
+    uint lensMirror;
+    // Rawr 17U fork, DUAL front camera: 1/2 = the main picture is the low/high half of source x in [dualX0, dualX1]
+    // and shows the centre of the frame there, as VideoPip records it.
+    uint dualMode; float dualX0; float dualX1; } pc;
 layout(location=0) in vec2 uv;
 layout(location=0) out vec4 outColor;
 
@@ -35,6 +38,19 @@ vec2 lensSource(vec2 s) {
     vec2 d=vec2(x.x*radial+2.0*pc.p1*x.x*x.y+pc.p2*(r2+2.0*x.x*x.x),
                 x.y*radial+pc.p1*(r2+2.0*x.y*x.y)+2.0*pc.p2*x.x*x.y);
     return c+d*vec2(pc.lensFx,pc.lensFy);
+}
+
+// Rawr 17U fork: lensWarp 2 = the idle video viewfinder's gyro stabilisation (geometry::PresentStabilizerWarp), in
+// the lens fields: centre (lensCx, lensCy) and focal (lensFx, lensFy) in source UV, then the 3x3 rows in lensFxOut,
+// lensFyOut, k1, k2, p1, p2, k3, k4, k5. Never with the lens undistort (a recording with it is not stabilised).
+vec2 stabSource(vec2 s) {
+    vec2 c=vec2(pc.lensCx,pc.lensCy);
+    vec2 f=vec2(pc.lensFx,pc.lensFy);
+    vec3 n=vec3((s-c)/f,1.0);
+    vec3 p=vec3(dot(vec3(pc.lensFxOut,pc.lensFyOut,pc.k1),n),
+                dot(vec3(pc.k2,pc.p1,pc.p2),n),
+                dot(vec3(pc.k3,pc.k4,pc.k5),n));
+    return c+f*p.xy/max(p.z,0.25);
 }
 
 void main(){
@@ -80,9 +96,16 @@ void main(){
         q=vec2(mix(pc.cropX0,pc.cropX1,q.x),mix(pc.cropY0,pc.cropY1,q.y));
     }
     vec2 s=sourceUv(q);
+    if(pc.dualMode != 0u){
+        float w=pc.dualX1-pc.dualX0;
+        float mid=pc.dualX0+0.5*w;
+        if(pc.dualMode==1u && s.x<mid) s.x+=0.25*w;
+        else if(pc.dualMode==2u && s.x>=mid) s.x-=0.25*w;
+    }
     if((pc.lensMirror & 1u) != 0u) s.x=1.0-s.x;
     if((pc.lensMirror & 2u) != 0u) s.y=1.0-s.y;
-    if(pc.lensWarp != 0u) s=lensSource(s);
+    if(pc.lensWarp == 2u) s=stabSource(s);
+    else if(pc.lensWarp != 0u) s=lensSource(s);
 
     // 100+ is an application-owned auxiliary texture (scope). The same
     // aspect-fit mapping is used so waveform grids and vectorscope circles are

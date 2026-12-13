@@ -1,0 +1,125 @@
+#version 450
+// Banded Richardson-Lucy for the small kernels (sigma <= 0.84: 3 and 5 taps), an alternative to the tiled
+// cs_deconv. Same iteration (RT capturesharpening.cc):
+//   divide:   R = Y0 / max(G (x) E, eps)
+//   multiply: E = E * (G (x) R)
+// but on a band of image rows plus a halo of 2 * 2 rows per iteration instead of 32x32 tiles with an 8 px
+// border, so each pixel is blurred about 1.05 times instead of 1.7. G is RT's Gaussian truncated to a disc: for
+// 3 taps all 9 sites, for 5 taps the 5x5 minus its four corners. That equals the separable Gaussian with the
+// corner sites subtracted and the weights renormalised.
+//
+// Layout: E and R are fp16 planes packed four horizontal pixels per texel (uvec2), luminance divided by 65535.
+// One invocation handles one texel (4 pixels): the horizontal pass reads the left and right texels, the vertical
+// pass reads rows from shared memory. A 16x16 workgroup covers 64 pixels x 16 rows.
+// Differences from cs_deconv: no early stop (RT "auto limit iterations"), no skipped low-blend tiles, rows near
+// the image edge are sharpened too (replicated border), fp16 storage.
+//
+// pc.mode 0 divide, 1 multiply, 2 finish. Window = image rows [pc.gridH, pc.gridH + pc.gridW); the band the
+// finish pass writes is [pc.tileSize, pc.tileSkip). pc.pad0 = 1 on the first iteration (E is then Y0, in the
+// scratch buffer). Planes E and R live in rl[], each pc.pad1 window rows of ceil(W / 4) texels.
+// Returns at once unless the GPU-chosen sigma is one this path covers.
+#extension GL_EXT_control_flow_attributes : require
+layout(local_size_x = 16, local_size_y = 16) in;
+#include "cs_common.glsl"
+layout(set = 0, binding = 9, std430) buffer RlPlanes {
+    uvec2 rl[];
+};
+
+const float kScale = 1.0 / 65535.0;
+shared vec4 horiz[20 * 16];
+shared vec4 outer[20 * 16];
+
+uint planeBase(uint plane) { return plane * uint((pc.size.x + 3) / 4) * pc.pad1; }
+vec4 unpack4(uvec2 u) { return vec4(unpackHalf2x16(u.x), unpackHalf2x16(u.y)); }
+uvec2 pack4(vec4 v) { return uvec2(packHalf2x16(v.xy), packHalf2x16(v.zw)); }
+// Pixels 4 q.x .. 4 q.x + 3 of window row q.y in the Y0 scratch (columns past the image repeat the last one).
+vec4 y0Texel(ivec2 q) {
+    const uint row = uint(int(pc.gridH) + q.y - pc.strip.x) * uint(pc.size.x);
+    const int x = q.x * 4;
+    vec4 v;
+    [[unroll]] for (int c = 0; c < 4; ++c) v[c] = scratch[row + uint(min(x + c, pc.size.x - 1))] * kScale;
+    return v;
+}
+vec4 planeTexel(uint plane, ivec2 q) {
+    return unpack4(rl[planeBase(plane) + uint(q.y) * uint((pc.size.x + 3) / 4) + uint(q.x)]);
+}
+// Blur source texel: Y0 on the first divide, else plane E (0) or R (1).
+vec4 srcTexel(bool fromScratch, uint plane, ivec2 q) { return fromScratch ? y0Texel(q) : planeTexel(plane, q); }
+vec4 padLast(vec4 v) {
+    const int last = (pc.size.x - 1) % 4;
+    for (int c = last + 1; c < 4; ++c) v[c] = v[last];
+    return v;
+}
+
+void main() {
+    const float sigma = params.sigma;
+    if (sigma > 0.84) return;  // another variant runs (group-uniform)
+    const int W = pc.size.x, Wq = (W + 3) / 4, rows = int(pc.gridW);
+
+    if (pc.mode == 2u) {
+        // finish: blend the converged luminance into the original, scale RGB by the ratio
+        const ivec2 p = ivec2(gl_GlobalInvocationID.xy);  // x pixel pair group is not used: one pixel per lane
+        const ivec2 pix = ivec2(int(gl_WorkGroupID.x) * 64 + int(gl_LocalInvocationID.x) * 4, p.y);
+        if (p.y >= rows || pix.x >= W) return;
+        const int imageRow = int(pc.gridH) + p.y;
+        if (imageRow < int(pc.tileSkip) && imageRow >= int(pc.tileSize)) {
+            const vec4 e = planeTexel(0u, ivec2(pix.x / 4, p.y)) * 65535.0;
+            for (int c = 0; c < 4; ++c) {
+                const int x = pix.x + c;
+                if (x >= W) break;
+                const ivec2 q = ivec2(x, imageRow);
+                const float yOld = scratch[uint(imageRow - pc.strip.x) * uint(W) + uint(x)];
+                const float b = blendAt(q);
+                const float yNew = b * (e[c] - yOld) + yOld;
+                const vec4 px = imageLoad(rgbImage, q);
+                imageStore(rgbImage, q, vec4(px.rgb * (yNew / max(yOld, 0.00001)), px.a));
+            }
+        }
+        return;
+    }
+
+    // Gaussian weights (unnormalised): 3 taps for sigma < 0.6, else 5.
+    const float a = 1.0 / (2.0 * sigma * sigma);
+    const float g0 = 1.0, g1 = exp(-a), g2 = sigma < 0.6 ? 0.0 : exp(-4.0 * a);
+    const float z = g0 + 2.0 * (g1 + g2), corner = g2 * g2;
+    const float norm = 1.0 / (z * z - 4.0 * corner);
+
+    const bool blurR = pc.mode == 1u;
+    const bool fromScratch = !blurR && pc.pad0 != 0u;
+    const uint plane = blurR ? 1u : 0u;
+    const ivec2 origin = ivec2(int(gl_WorkGroupID.x) * 16, int(gl_WorkGroupID.y) * 16);
+    // Horizontal pass for 20 rows (16 + 2 + 2) of 16 texels.
+    for (uint k = gl_LocalInvocationIndex; k < 20u * 16u; k += 256u) {
+        ivec2 q = origin + ivec2(int(k) % 16, int(k) / 16 - 2);
+        q.y = clamp(q.y, 0, rows - 1);
+        q.x = min(q.x, Wq - 1);
+        const vec4 c = srcTexel(fromScratch, plane, q);
+        const vec4 l = q.x == 0 ? vec4(c.x) : srcTexel(fromScratch, plane, q - ivec2(1, 0));
+        const vec4 r = q.x == Wq - 1 ? vec4(c[(W - 1) % 4]) : srcTexel(fromScratch, plane, q + ivec2(1, 0));
+        const vec4 pair = vec4(l.z, l.w, c.x, c.y) + vec4(c.z, c.w, r.x, r.y);
+        vec4 h = g0 * c + g1 * (vec4(l.w, c.x, c.y, c.z) + vec4(c.y, c.z, c.w, r.x)) + g2 * pair;
+        if (q.x == Wq - 1) h = padLast(h);
+        horiz[k] = h;
+        outer[k] = pair;
+    }
+    barrier();
+    const ivec2 q = ivec2(gl_GlobalInvocationID.xy);
+    if (q.x >= Wq || q.y >= rows) return;
+    const int at = int(gl_LocalInvocationID.y + 2u) * 16 + int(gl_LocalInvocationID.x);
+    vec4 blur = g0 * horiz[at] + g1 * (horiz[at - 16] + horiz[at + 16]) + g2 * (horiz[at - 32] + horiz[at + 32]);
+    blur -= corner * (outer[at - 32] + outer[at + 32]);
+    blur = max(blur * norm, vec4(0.0));
+    const uint index = uint(q.y) * uint(Wq) + uint(q.x);
+    if (pc.mode == 0u) {
+        // Row-clamped halo rows replicate the first/last window row, so the reference row must exist.
+        const vec4 y0 = y0Texel(q);
+        vec4 value = min(y0 / max(blur, vec4(1.0e-7)), vec4(60000.0));
+        if (q.x == Wq - 1) value = padLast(value);
+        rl[planeBase(1u) + index] = pack4(value);
+    } else {
+        const vec4 eIn = pc.pad0 != 0u ? y0Texel(q) : planeTexel(0u, q);
+        vec4 value = eIn * blur;
+        if (q.x == Wq - 1) value = padLast(value);
+        rl[planeBase(0u) + index] = pack4(value);
+    }
+}

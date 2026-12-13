@@ -13,7 +13,7 @@ import com.rawr.camera.settings.architecture.*
 import com.rawr.camera.settings.model.*
 
 @Composable
-internal fun AboutSettings() {
+internal fun AboutSettings(dispatch: SettingsDispatch) {
     var showLicenses by remember { mutableStateOf(false) }
     val uriHandler = LocalUriHandler.current
     SettingsPageContainer(testTag = SettingsTestTags.sectionRoot("About")) {
@@ -22,6 +22,28 @@ internal fun AboutSettings() {
                 "Rawr",
                 "Version ${BuildConfig.VERSION_NAME}",
                 testTag = SettingsTestTags.row("About", "app_version")
+            )
+            SettingDivider()
+            // Rawr 17U fork: the people behind the fork's additions, the fork's page and its changelog.
+            SettingsRow(
+                "Credits",
+                "Who made this fork possible",
+                testTag = SettingsTestTags.row("About", "credits"),
+                onClick = { dispatch.invoke(OpenSection(SettingsSection.Credits)) }
+            )
+            SettingDivider()
+            SettingsRow(
+                "Rawr 17U on GitHub",
+                "github.com/utalpt/rawr",
+                testTag = SettingsTestTags.row("About", "github"),
+                onClick = { uriHandler.openUri("https://github.com/utalpt/rawr") }
+            )
+            SettingDivider()
+            SettingsRow(
+                "Changelog",
+                "What changed in each version",
+                testTag = SettingsTestTags.row("About", "changelog"),
+                onClick = { uriHandler.openUri("https://github.com/utalpt/rawr/blob/xiaomi-17u/CHANGELOG.md") }
             )
             SettingDivider()
             SettingsRow(

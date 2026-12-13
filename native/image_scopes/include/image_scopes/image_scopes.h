@@ -52,6 +52,9 @@ struct SceneExposureStatsRecordInfo {
     // unclipped input RGB inside this normalized rectangle is summed into
     // wbSampleSum/wbSampleCount (1/255 resolution). Rawr 17U fork.
     float sampleX0 = 0.0f, sampleY0 = 0.0f, sampleX1 = 0.0f, sampleY1 = 0.0f;
+    // The input RGB is read times this (lumaWeights, clipLuma and channelCeilings are in the scaled units).
+    // Rawr 17U fork: the LOFIC viewfinder's merged frame is normalised to a higher white than the meter's units.
+    float inputScale = 1.0f;
 };
 
 struct DisplayWaveformRecordInfo {

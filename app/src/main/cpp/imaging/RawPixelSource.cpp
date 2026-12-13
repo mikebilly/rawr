@@ -67,11 +67,14 @@ void unpackRaw14Row(const uint8_t* packed, uint32_t width, uint16_t* destination
     }
 }
 
-bool copyRawToPackedRaw16(const RawPixelSource& source, uint16_t* destination) noexcept {
+bool copyRawToPackedRaw16(const RawPixelSource& source, uint16_t* destination, uint16_t* maximum) noexcept {
     if (!source.base || !destination || source.width == 0 || source.height == 0) return false;
     if (source.rowStrideBytes < minimumRowBytes(source.format, source.width)) return false;
     if (source.format != RawPixelFormat::Raw16 && source.width % 4u != 0) return false;
-    const auto rows = [&](uint32_t begin, uint32_t end) noexcept {
+    // Ed's #187: the largest code of a Raw16 frame, measured while the rows are copied (RAW10: 1023).
+    const bool measure = maximum && source.format != RawPixelFormat::Raw10;
+    const auto rows = [&](uint32_t begin, uint32_t end, uint16_t* rangeMaximum) noexcept {
+        uint16_t top = 0;
         for (uint32_t y = begin; y < end; ++y) {
             const uint8_t* row = source.base + static_cast<size_t>(y) * source.rowStrideBytes;
             uint16_t* out = destination + static_cast<size_t>(y) * source.width;
@@ -81,7 +84,9 @@ bool copyRawToPackedRaw16(const RawPixelSource& source, uint16_t* destination) n
                 unpackRaw14Row(row, source.width, out);
             else
                 std::memcpy(out, row, static_cast<size_t>(source.width) * sizeof(uint16_t));
+            if (measure) top = std::max(top, *std::max_element(out, out + source.width));
         }
+        if (rangeMaximum) *rangeMaximum = top;
     };
     // Full-size stills (50 / 200 MP) split the rows across cores: one thread took ~180 ms per 200 MP RAW10 frame.
     // Smaller frames stay on the calling thread. A thread that cannot be started leaves its rows to this one.
@@ -89,9 +94,12 @@ bool copyRawToPackedRaw16(const RawPixelSource& source, uint16_t* destination) n
     const uint32_t threads =
         pixels >= 24'000'000ull || source.format == RawPixelFormat::Raw14Packed ? std::clamp(std::thread::hardware_concurrency(), 1u, 8u) : 1u;
     if (threads <= 1u || source.height < threads) {
-        rows(0, source.height);
+        uint16_t top = 0;
+        rows(0, source.height, &top);
+        if (maximum) *maximum = measure ? top : uint16_t(1023);
         return true;
     }
+    std::vector<uint16_t> tops(threads, 0);
     const uint32_t chunk = (source.height + threads - 1u) / threads;
     const auto range = [&](uint32_t i) {
         const uint32_t begin = std::min(source.height, i * chunk);
@@ -103,18 +111,19 @@ bool copyRawToPackedRaw16(const RawPixelSource& source, uint16_t* destination) n
         pool.reserve(threads - 1u);
         for (uint32_t i = 1; i < threads; ++i) {
             const auto [begin, end] = range(i);
-            pool.emplace_back(rows, begin, end);
+            pool.emplace_back(rows, begin, end, &tops[i]);
             ++started;
         }
     } catch (...) {
     }
     for (uint32_t i = started + 1u; i < threads; ++i) {
         const auto [begin, end] = range(i);
-        rows(begin, end);
+        rows(begin, end, &tops[i]);
     }
     const auto [begin, end] = range(0);
-    rows(begin, end);
+    rows(begin, end, &tops[0]);
     for (auto& thread : pool) thread.join();
+    if (maximum) *maximum = measure ? *std::max_element(tops.begin(), tops.end()) : uint16_t(1023);
     return true;
 }
 

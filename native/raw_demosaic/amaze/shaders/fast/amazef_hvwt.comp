@@ -1,0 +1,164 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// AMaZE demosaicing pass "hvwt" of the fast (large-tile, parallel) AMaZE path.
+// Derived from PhotonCamera by Eszdman (https://github.com/eszdman/PhotonCamera, branch vulkan, commit
+// 3e68e362eda3484d8269251e8ef51c7678249020; app/src/main/cpp/shaders/shared/shaders/amaze), Copyright (C) 2020-2022
+// Eszdman, GPL-3.0-or-later. (Not bjzhou's PhotonCamera.) AMaZE itself: Copyright (c) 2008-2010 Emil Martinec,
+// (c) Ingo Weyrich, GPL-3.0-or-later. Flattened to the packed-buffer storage variant and changed for Rawr:
+// runtime CFA layout and white balance in the push constants, the input read straight from the packed CFA image
+// or the normalized float buffer, and the final pass writing the RGBA16F output image.
+#version 450
+
+layout(local_size_x = 16, local_size_y = 8) in;
+
+uint halfBits(float value, uint hardware) {
+    if (abs(value) >= 0.00006103515625 || isnan(value)) return hardware;
+    return( (floatBitsToUint(value) >> 16) & 0x8000u) | uint(roundEven(abs(value) * 16777216.0));
+}
+uint storeHalfPair(vec2 value) {
+    uint hw = packHalf2x16(value);
+    return halfBits(value.x, hw & 65535u) | (halfBits(value.y, hw >> 16) << 16);
+}
+float halfValue(uint bits, float hardware) {
+    if ( (bits & 0x7c00u) != 0u) return hardware;
+    float magnitude = float(bits & 1023u) / 16777216.0;
+    return(bits & 32768u) == 0u ? magnitude : - magnitude;
+}
+vec2 loadHalfPair(uint bits) {
+    vec2 hw = unpackHalf2x16(bits);
+    return vec2(halfValue(bits & 65535u, hw.x), halfValue(bits >> 16, hw.y));
+}
+
+layout(push_constant) uniform Tile {
+    ivec2 windowSize;
+    ivec2 imageSize;
+    ivec2 tileOrigin;
+    ivec2 tileSize;
+    ivec2 interior;
+    ivec4 fc;         // CFA colour (0=R, 1=G, 2=B) at index (y & 1) * 2 + (x & 1)
+    ivec4 comp;       // packed {R,G1,G2,B} component at the same index (packed CFA input)
+    vec4 wb;          // xyz: white balance gains (divided out again on export), w: input scale of the float buffer
+    vec4 outParams;   // x: output scale, y: output alpha
+} tile;
+
+layout(std430, binding = 0) readonly buffer B0 { uvec2 data[]; } u_cd2;
+vec4 halfRead0(int idx) { uvec2 v = u_cd2.data[idx]; return vec4(loadHalfPair(v.x), loadHalfPair(v.y)); }
+
+vec4 read_u_cd2(ivec2 p) { return halfRead0(p.y * tile.windowSize.x + p.x); }
+
+layout(std430, binding = 1) readonly buffer B1 { uint data[]; } u_cdb;
+vec4 halfRead1(int idx) { return vec4(loadHalfPair(u_cdb.data[idx]), 0, 1); }
+
+vec4 read_u_cdb(ivec2 p) { return halfRead1(p.y * tile.windowSize.x + p.x); }
+
+layout(std430, binding = 2) readonly buffer B2 { uvec2 data[]; } u_grad;
+vec4 halfRead2(int idx) { uvec2 v = u_grad.data[idx]; return vec4(loadHalfPair(v.x), loadHalfPair(v.y)); }
+
+vec4 read_u_grad(ivec2 p) { return halfRead2(p.y * tile.windowSize.x + p.x); }
+layout(std430, binding = 3) writeonly buffer B3 { float data[]; } img_hvwt;
+void write_img_hvwt(ivec2 p, vec4 v) { if ( (p.x & 1) == 0) img_hvwt.data[p.y * (tile.windowSize.x >> 1) + (p.x >> 1)] = v.x; }
+layout(std430, binding = 4) writeonly buffer B4 { float data[]; } img_nyq;
+void write_img_nyq(ivec2 p, vec4 v) { if ( (p.x & 1) == 0) img_nyq.data[p.y * (tile.windowSize.x >> 1) + (p.x >> 1)] = v.x; }
+
+const float EPS = 1e-5;
+const float EPSSQ = 1e-10;
+const float ARTHRESH = 0.75;
+const float CLIP8_MULT = 0.8;
+
+const float GAUSSODD[4] = float[4] (0.14659727707323927, 0.103592713382435, 0.0732036125103057, 0.0365543548389495);
+
+const float GAUSSGRAD[6] = float[6] (0.03692205946710551, 0.03103755984085744, 0.0260909097373903,
+                                    0.01843709643366797, 0.01549866102028923, 0.009206597080729441);
+const float GAUSSEVEN[2] = float[2] (0.13719494435797422, 0.05640252782101291);
+const float GQUINC[4] = float[4] (0.169917, 0.108947, 0.069855, 0.0287182);
+
+int FC(int y, int x) {
+    return(y & 1) == 0 ? ( (x & 1) == 0 ? tile.fc.x : tile.fc.y)
+                        : ( (x & 1) == 0 ? tile.fc.z : tile.fc.w);
+}
+bool isG(int y, int x) { return(FC(y, x) & 1) == 1; }
+
+int lin(ivec2 p) { return p.y * tile.windowSize.x + p.x; }
+
+ivec2 hpos(int l) {
+    int h = l >> 1;
+    int tsh = tile.windowSize.x >> 1;
+    return ivec2( (h % tsh) * 2, h / tsh);
+}
+
+ivec2 hh(int h) {
+    int tsh = tile.windowSize.x >> 1;
+    return ivec2( (h % tsh) * 2, h / tsh);
+}
+
+float median3(float a, float b, float c) { return max(min(a, b), min(max(a, b), c)); }
+float sq(float x) { return x * x; }
+
+int site_x(ivec2 p) { return isG(p.y, p.x) ? p.x + 1 : p.x; }
+bool inside(ivec2 p, int m) {
+    return p.x >= m && p.y >= m && p.x < tile.windowSize.x - m && p.y < tile.windowSize.y - m;
+}
+
+const int LW = int(gl_WorkGroupSize.x);
+const int LH = int(gl_WorkGroupSize.y);
+
+float V(ivec2 p) { return read_u_cd2(p).r; }
+float H(ivec2 p) { return read_u_cd2(p).g; }
+float dgi(ivec2 p) { return read_u_cdb(p).r; }
+float dgh(ivec2 p) { return read_u_cdb(p).g; }
+float dw0(ivec2 p) { return read_u_grad(p).r; }
+float dw1(ivec2 p) { return read_u_grad(p).g; }
+float cds(ivec2 p) { return read_u_cd2(p).b; }
+float dhs(ivec2 p) { return read_u_grad(p).b; }
+
+float hvwt_val(ivec2 s) {
+    float uave = V(s) + V(s + ivec2(0, - 1)) + V(s + ivec2(0, - 2)) + V(s + ivec2(0, - 3));
+    float dave = V(s) + V(s + ivec2(0, 1)) + V(s + ivec2(0, 2)) + V(s + ivec2(0, 3));
+    float lave = H(s) + H(s + ivec2(- 1, 0)) + H(s + ivec2(- 2, 0)) + H(s + ivec2(- 3, 0));
+    float rave = H(s) + H(s + ivec2(1, 0)) + H(s + ivec2(2, 0)) + H(s + ivec2(3, 0));
+    float varu = sq(V(s) - uave) + sq(V(s + ivec2(0, - 1)) - uave) + sq(V(s + ivec2(0, - 2)) - uave) + sq(V(s + ivec2(0, - 3)) - uave);
+    float vard = sq(V(s) - dave) + sq(V(s + ivec2(0, 1)) - dave) + sq(V(s + ivec2(0, 2)) - dave) + sq(V(s + ivec2(0, 3)) - dave);
+    float varl = sq(H(s) - lave) + sq(H(s + ivec2(- 1, 0)) - lave) + sq(H(s + ivec2(- 2, 0)) - lave) + sq(H(s + ivec2(- 3, 0)) - lave);
+    float varr = sq(H(s) - rave) + sq(H(s + ivec2(1, 0)) - rave) + sq(H(s + ivec2(2, 0)) - rave) + sq(H(s + ivec2(3, 0)) - rave);
+    float hwt = dw1(s + ivec2(- 1, 0)) / (dw1(s + ivec2(- 1, 0)) + dw1(s + ivec2(1, 0)));
+    float vwt = dw0(s + ivec2(0, - 1)) / (dw0(s + ivec2(0, 1)) + dw0(s + ivec2(0, - 1)));
+    float vcdvar = EPSSQ + vwt * vard + (1.0 - vwt) * varu;
+    float hcdvar = EPSSQ + hwt * varr + (1.0 - hwt) * varl;
+    float varu1 = dgi(s) + dgi(s + ivec2(0, - 1)) + dgi(s + ivec2(0, - 2));
+    float vard1 = dgi(s) + dgi(s + ivec2(0, 1)) + dgi(s + ivec2(0, 2));
+    float varl1 = dgh(s) + dgh(s + ivec2(- 1, 0)) + dgh(s + ivec2(- 2, 0));
+    float varr1 = dgh(s) + dgh(s + ivec2(1, 0)) + dgh(s + ivec2(2, 0));
+    float vcdvar1 = EPSSQ + vwt * vard1 + (1.0 - vwt) * varu1;
+    float hcdvar1 = EPSSQ + hwt * varr1 + (1.0 - hwt) * varl1;
+    float varwt = hcdvar / (vcdvar + hcdvar);
+    float diffwt = hcdvar1 / (vcdvar1 + hcdvar1);
+    return( (0.5 - varwt) * (0.5 - diffwt) > 0.0 && abs(0.5 - diffwt) < abs(0.5 - varwt)) ? varwt : diffwt;
+}
+
+float nyq_val(ivec2 s) {
+    return GAUSSODD[0] * cds(s)
+        + GAUSSODD[1] * (cds(s + ivec2(1, 1)) + cds(s + ivec2(1, - 1)) + cds(s + ivec2(- 1, - 1)) + cds(s + ivec2(- 1, 1)))
+        + GAUSSODD[2] * (cds(s + ivec2(0, - 2)) + cds(s + ivec2(- 2, 0)) + cds(s + ivec2(2, 0)) + cds(s + ivec2(0, 2)))
+        + GAUSSODD[3] * (cds(s + ivec2(2, 2)) + cds(s + ivec2(2, - 2)) + cds(s + ivec2(- 2, - 2)) + cds(s + ivec2(- 2, 2)))
+        - GAUSSGRAD[0] * dhs(s)
+        - GAUSSGRAD[1] * (dhs(s + ivec2(0, - 1)) + dhs(s + ivec2(1, 0)) + dhs(s + ivec2(- 1, 0)) + dhs(s + ivec2(0, 1)))
+        - GAUSSGRAD[2] * (dhs(s + ivec2(1, 1)) + dhs(s + ivec2(1, - 1)) + dhs(s + ivec2(- 1, - 1)) + dhs(s + ivec2(- 1, 1)))
+        - GAUSSGRAD[3] * (dhs(s + ivec2(0, - 2)) + dhs(s + ivec2(- 2, 0)) + dhs(s + ivec2(2, 0)) + dhs(s + ivec2(0, 2)))
+        - GAUSSGRAD[4] * (dhs(s + ivec2(- 1, - 2)) + dhs(s + ivec2(1, - 2)) + dhs(s + ivec2(- 2, - 1)) + dhs(s + ivec2(2, - 1))
+                          + dhs(s + ivec2(- 2, 1)) + dhs(s + ivec2(2, 1)) + dhs(s + ivec2(- 1, 2)) + dhs(s + ivec2(1, 2)))
+        - GAUSSGRAD[5] * (dhs(s + ivec2(2, 2)) + dhs(s + ivec2(2, - 2)) + dhs(s + ivec2(- 2, - 2)) + dhs(s + ivec2(- 2, 2)));
+}
+
+void main() {
+    ivec2 p = ivec2(gl_GlobalInvocationID.xy) * ivec2(2, 1);
+    if (any(greaterThanEqual(p, tile.windowSize))) return;
+    ivec2 s = ivec2(site_x(p), p.y);
+    float hv = 0.0, val = 0.0;
+    if (inside(s, 6)) {
+        hv = hvwt_val(s);
+        val = nyq_val(s);
+    }
+                                    write_img_hvwt(p, vec4(hv));
+                                    write_img_nyq(p, vec4(val));
+                                                   write_img_hvwt(p + ivec2(1, 0), vec4(0.0));
+                                                  write_img_nyq(p + ivec2(1, 0), vec4(0.0));
+}

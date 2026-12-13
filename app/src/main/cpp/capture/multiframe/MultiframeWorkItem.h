@@ -1,4 +1,5 @@
 #pragma once
+#include "capture/multiframe/JournalTimings.h"
 #include <spektrafilm/SpektraFilm.h>
 #include <tonemap/TonemapEngine.h>
 
@@ -50,6 +51,8 @@ struct MultiframeWorkItem {
     // Set when the merge runs on the live frames while the journal is written (any algorithm): blocks until the journal is
     // durable (or failed). The job calls it before publishing any output and before it releases the capture.
     std::function<void()> awaitDurable;
+    // Live merge: the journal's timings once awaitDurable returned (invalid before, or when it failed).
+    std::function<JournalTimings()> journalTimings;
 };
 
 }  // namespace rawrcam::capture::multiframe

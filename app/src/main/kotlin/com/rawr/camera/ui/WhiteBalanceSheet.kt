@@ -46,7 +46,7 @@ internal fun WhiteBalanceSheet(state: CaptureUiState, dispatch: CaptureDispatch,
         ?.takeIf { manualSupported }
     Column(
         modifier
-            .background(Color.Black.copy(alpha = .66f), RoundedCornerShape(14.dp))
+            .flatSheet(RoundedCornerShape(14.dp), Color.Black.copy(alpha = .66f))
             .pointerInput(Unit) { detectTapGestures(onTap = {}) }  // taps inside never reach the scrim
             .testTag(CaptureTestTags.WB_PANEL)
             .padding(8.dp),

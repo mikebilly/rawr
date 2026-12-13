@@ -8,6 +8,10 @@
 
 #include "camera/CameraWhiteBalanceControls.h"
 
+#ifdef __ANDROID__
+#include <android/log.h>
+#endif
+
 namespace rawrcam::camera {
 
 void CameraResultState::reset() { *this = CameraResultState{}; }
@@ -30,6 +34,16 @@ std::optional<CameraPriorityAudit> CameraResultState::observe(CameraControlState
         } else if (result.targetFpsRange && (*result.targetFpsRange)[1] > 0) {
             state.appliedRawFps = static_cast<double>((*result.targetFpsRange)[1]);
         }
+#ifdef __ANDROID__
+        // Rawr 17U fork: in Video, what the camera ran every ~240 results: a frame longer than the recording's period
+        // (a shutter as long as the frame) shows as a frame lost every few seconds.
+        if (state.videoMode && ++videoCadenceLogCount_ % 240u == 0u)
+            __android_log_print(ANDROID_LOG_INFO, "RawrCamNative",
+                                "CAMERA_VIDEO_CADENCE exposureNs=%lld iso=%d frameDurationNs=%lld mode=%d recordingFps=%d",
+                                static_cast<long long>(frame.exposureTimeNs), frame.sensitivity,
+                                static_cast<long long>(result.frameDurationNs ? *result.frameDurationNs : 0),
+                                static_cast<int>(state.exposureMode), state.recordingFps);
+#endif
         const uint64_t ts = frame.timestampNs;
         if (lastMonitorTimestampNs_ != 0 && ts > lastMonitorTimestampNs_) {
             const uint64_t dt = ts - lastMonitorTimestampNs_;
@@ -51,7 +65,8 @@ std::optional<CameraPriorityAudit> CameraResultState::observe(CameraControlState
             if ((!state.tapAfActive && state.focusMode != FocusControlMode::LockedAuto) ||
                 state.focusTriggerTimestampNs != 0 || state.focusMode == FocusControlMode::Manual) {
                 state.focusTimestampNs = ts;
-                state.afState = result.afState;
+                // AF-L held by distance: AF is off, so the driver reports INACTIVE; keep the lock's own state.
+                if (!state.afLockHoldDiopters) state.afState = result.afState;
                 state.appliedAfMode = result.afMode;
                 state.lensState = result.lensState;
                 if (result.focusDistance) state.appliedFocusDistance = result.focusDistance;

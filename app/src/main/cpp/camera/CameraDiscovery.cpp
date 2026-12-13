@@ -118,7 +118,19 @@ bool hasCharacteristics(ACameraManager* manager, const std::string& id) {
     return ok;
 }
 
+// The hidden ids of a device never change while the listed ones stay the same, but finding them costs a failed
+// binder lookup per missing id (28 or more) on every camera start. The result is kept for as long as the listed ids
+// are the same; an empty list (the camera service restarting) is never kept.
+std::mutex gCandidatesMutex;
+std::set<std::string> gCandidatesFor;
+std::vector<std::string> gCandidates;
+std::set<std::string> gEmittedFor;  // the listed ids the discovery lines were last written for
+
 std::vector<std::string> discoveryCandidates(ACameraManager* manager, const std::set<std::string>& enumerated) {
+    if (!enumerated.empty()) {
+        std::lock_guard<std::mutex> lock(gCandidatesMutex);
+        if (enumerated == gCandidatesFor && !gCandidates.empty()) return gCandidates;
+    }
     std::vector<std::string> ids;
     int lastHit = -1;
     for (int id = 0; id <= kHiddenIdMax && id - lastHit <= kHiddenIdGap; ++id) {
@@ -130,6 +142,11 @@ std::vector<std::string> discoveryCandidates(ACameraManager* manager, const std:
     }
     for (const auto& id : enumerated) {
         if (std::find(ids.begin(), ids.end(), id) == ids.end()) ids.push_back(id);
+    }
+    if (!enumerated.empty()) {
+        std::lock_guard<std::mutex> lock(gCandidatesMutex);
+        gCandidatesFor = enumerated;
+        gCandidates = ids;
     }
     return ids;
 }
@@ -143,10 +160,17 @@ std::vector<std::string> cameraDiscoveryCandidates(ACameraManager* manager) {
 void emitCameraDiscovery(ACameraManager* manager, const CameraDiagnostic& diagnostic) {
     if (!manager || !diagnostic) return;
     const auto enumerated = enumeratedCameraIds(manager);
+    {
+        // One write per process (and per change of the listed ids): every camera start would repeat the same lines.
+        std::lock_guard<std::mutex> lock(gCandidatesMutex);
+        if (!enumerated.empty() && enumerated == gEmittedFor) return;
+    }
+    bool complete = true;
     for (const auto& cameraId : discoveryCandidates(manager, enumerated)) {
         ACameraMetadata* characteristics = nullptr;
         if (ACameraManager_getCameraCharacteristics(manager, cameraId.c_str(), &characteristics) != ACAMERA_OK ||
             !characteristics) {
+            complete = false;  // the service is not steady yet: the next start writes the lines again
             continue;
         }
 
@@ -171,6 +195,10 @@ void emitCameraDiscovery(ACameraManager* manager, const CameraDiagnostic& diagno
         diagnostic(line.str());
         emitVendorCharacteristics(characteristics, cameraId, diagnostic);
         ACameraMetadata_free(characteristics);
+    }
+    if (complete && !enumerated.empty()) {
+        std::lock_guard<std::mutex> lock(gCandidatesMutex);
+        gEmittedFor = enumerated;
     }
 }
 

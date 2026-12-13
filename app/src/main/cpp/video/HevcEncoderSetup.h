@@ -18,6 +18,8 @@ struct HevcEncoderOpening final {
     AMediaCodec* codec = nullptr;
     media_status_t configureStatus = AMEDIA_OK;
     std::string codecName;
+    // Rawr 17U fork: the encoder took Main10 HDR10 with static metadata (its SPS already says BT.2020/PQ).
+    bool hdr10 = false;
 };
 
 // Creates the platform HEVC encoder and configures it exactly as a recording does:
@@ -25,7 +27,17 @@ struct HevcEncoderOpening final {
 // encoder without them, because a refused configure leaves no promise about the codec's
 // state (the NDK has no reset). Throws for a software implementation, which cannot keep
 // up with a 4K surface feed, exactly as the recorder always has.
+// Rawr 17U fork: spec.hdr 1 (PQ) asks first for HEVC Main10 HDR10 with static metadata, then plain Main10.
 HevcEncoderOpening prepareHevcEncoder(const HevcVideoEncoderSpec& spec);
+
+// Rawr 17U fork: Dolby Vision profile 8.4 (HLG base layer) on the hardware Dolby Vision encoder; realtime hints first.
+// [codec] is nullptr when there is none.
+HevcEncoderOpening prepareDolbyVisionEncoder(const HevcVideoEncoderSpec& spec);
+
+// Rawr 17U fork: Dolby Vision chosen in Settings > Video > Codec (NativeAvEngine.nativeSetDolbyVision); used when the
+// recording profile is HDR HLG.
+void setDolbyVisionChoice(bool dolbyVision) noexcept;
+bool dolbyVisionSelected() noexcept;
 
 // Rawr 17U fork: APV (Advanced Professional Video, RFC 9924) on the phone's hardware encoder (c2.qti.apv.encoder on
 // the Xiaomi 17 Ultra), profile 422-10, VBR at [bitrate] (bits/s). Same Surface input and colour signalling as HEVC;

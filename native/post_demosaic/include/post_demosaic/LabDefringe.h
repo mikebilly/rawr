@@ -15,6 +15,9 @@ class LabDefringe final {
     void record(VkCommandBuffer cmd, VkImageView source, VkImageView target, const float* cameraToSrgbRowMajor,
                 float strength);
     uint64_t allocatedBytes() const noexcept;
+    // Validation only: when set, record() writes 4 timestamps (before and after each
+    // of the 3 dispatches) starting at query `first`. The caller resets the queries.
+    void setTimestampQueries(VkQueryPool pool, uint32_t first) noexcept;
 
    private:
     struct Impl;

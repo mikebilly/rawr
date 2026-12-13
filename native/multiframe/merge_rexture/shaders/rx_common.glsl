@@ -8,6 +8,16 @@ ivec2 rxRedOffset(int cfa) { return ivec2((cfa == 1 || cfa == 3) ? 1 : 0, (cfa =
 // colour a few percent under it (V2562 35 mm red at about 0.978).
 const float RX_CLIP_NORM = 0.95;
 
+// At fixed ISO, scaling a longer frame by gain reduces its shot coefficient by gain and its read variance by gain².
+float rxShadowVarianceRatio(float x, float gain, float alpha, float beta) {
+    float shot = alpha * max(x, 0.0);
+    return max(gain * gain, (gain * shot + gain * gain * beta) / max(shot + beta, 1e-20));
+}
+
+float rxShadowNoiseWeight(float varianceRatio) {
+    return min(16.0, 1.0 / max(varianceRatio, 1e-20));
+}
+
 // Merged own-site CFA (rx_finalize's RX_MERGED_CFA variant), the input of the fallback demosaic: the merged value of each
 // pixel's own colour stored as uint16 = RX_MCFA_BLACK + x * RX_MCFA_SCALE, finer than any sensor's codes and with room for
 // noise below black. Read it as a raw frame with black RX_MCFA_BLACK and white RX_MCFA_BLACK + RX_MCFA_SCALE.

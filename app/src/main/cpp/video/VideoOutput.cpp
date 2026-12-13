@@ -230,6 +230,12 @@ bool VideoOutput::acquire(uint32_t frameSlot, uint32_t* imageIndex, uint64_t fra
     if (yuv_) {
         std::unique_lock<std::mutex> lock(yuvMutex_);
         const auto findFree = [this] {
+            // Cancelled images become free once the frame that used them has finished on the GPU.
+            while (!cancelledImages_.empty() &&
+                   vkGetFenceStatus(context_.device(), yuvFences_[cancelledImages_.front()]) == VK_SUCCESS) {
+                yuvFrames_[cancelledImages_.front()] = {};
+                cancelledImages_.pop_front();
+            }
             for (uint32_t k = 0; k < kYuvImages; ++k) {
                 const uint32_t candidate = (nextYuvIndex_ + k) % kYuvImages;
                 if (!yuvFrames_[candidate].inUse) return candidate;
@@ -304,6 +310,28 @@ bool VideoOutput::acquire(uint32_t frameSlot, uint32_t* imageIndex, uint64_t fra
     return true;
 }
 bool VideoOutput::stampsPresentTime() const noexcept { return yuv_ || context_.displayTimingEnabled(); }
+bool VideoOutput::cancel(VkQueue queue, uint32_t imageIndex) {
+    if (!yuv_) return false;
+    std::lock_guard<std::mutex> lock(yuvMutex_);
+    if (imageIndex >= kYuvImages || !yuvFrames_[imageIndex].inUse || !yuvFrames_[imageIndex].image) return false;
+    // Any GPU write to the buffer is queued before the next frame that acquires it again (same queue, in order).
+    readyImages_.push_front({yuvFrames_[imageIndex].image, yuvFrames_[imageIndex].buffer});
+    // The index's descriptor set and internal image are still used by the queued frame: keep the index reserved
+    // (inUse, nothing to hand to the encoder) until an empty submit behind that frame signals its fence.
+    yuvFrames_[imageIndex].image = nullptr;
+    yuvFrames_[imageIndex].buffer = nullptr;
+    const VkFence fence = yuvFences_[imageIndex];
+    bool fenced = vkResetFences(context_.device(), 1, &fence) == VK_SUCCESS;
+    if (fenced) {
+        VkSubmitInfo submit{};
+        submit.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
+        fenced = vkQueueSubmit(queue, 1, &submit, fence) == VK_SUCCESS;
+    }
+    if (fenced) cancelledImages_.push_back(imageIndex);
+    else yuvFrames_[imageIndex] = {};  // no fence to wait for: fall back to freeing it now
+    yuvCv_.notify_one();
+    return true;
+}
 VkResult VideoOutput::present(VkQueue queue, uint32_t frameSlot, uint32_t imageIndex, uint64_t presentTimeNs) {
     if (yuv_) {
         // The caller holds the queue lock. A fence after the frame's work tells
@@ -434,6 +462,13 @@ bool VideoOutput::startYuv(JNIEnv* env, jobject surface, uint32_t width, uint32_
     allocInfo.descriptorSetCount = kYuvImages;
     allocInfo.pSetLayouts = layouts.data();
     check(vkAllocateDescriptorSets(device, &allocInfo, packSets_.data()), "yuv sets");
+    // Rawr 17U fork: the front camera box; a recording without it if its pipeline cannot be made.
+    try {
+        pip_ = std::make_unique<VideoPip>(context_.physicalDevice(), device, bitDepth != 8, kYuvImages);
+    } catch (const std::exception& error) {
+        pip_.reset();
+        YLOG("VIDEO_PIP unavailable: %s", error.what());
+    }
 
     // Output images the tonemap writes (same formats as the RGBA swapchain).
     outputFormat_ = format;
@@ -467,6 +502,32 @@ bool VideoOutput::startYuv(JNIEnv* env, jobject surface, uint32_t width, uint32_
     for (uint32_t i = 0; i < yuvReadyTarget_; ++i) {
         if (!dequeueEncoderImage(env)) throw std::runtime_error("first encoder buffer");
         ++outstandingImages_;
+    }
+    // Rawr 17U fork: the encoder's input pool grows when a frame takes longer (the full path after the fast one, a
+    // zoom while recording): each new 25 MB buffer is allocated and imported mid-recording, and 4K60 dropped frames
+    // right there (24 on the 1x, 68 on the 0.6x, 03/12). Dequeue more now, so they are allocated and imported before
+    // the first frame, then hand the extra ones back unqueued (Image.close): the pool and the imports stay.
+    // `adb shell setprop debug.rawr.video_yuv_prewarm N` (0 = off).
+    {
+        char prewarmSetting[PROP_VALUE_MAX] = {};
+        __system_property_get("debug.rawr.video_yuv_prewarm", prewarmSetting);
+        const uint32_t prewarm =
+            std::min<uint32_t>(prewarmSetting[0] ? uint32_t(std::atoi(prewarmSetting)) : 12u, kYuvWriterImages - 2u);
+        std::vector<jobject> extra;
+        const auto prewarmStart = monotonicNs();
+        while (yuvReadyTarget_ + extra.size() < prewarm) {
+            if (!dequeueEncoderImage(env)) break;
+            std::lock_guard<std::mutex> lock(yuvMutex_);
+            extra.push_back(readyImages_.back().image);
+            readyImages_.pop_back();
+        }
+        for (jobject image : extra) {
+            env->CallVoidMethod(image, imageClose_);
+            clearException(env);
+            env->DeleteGlobalRef(image);
+        }
+        YLOG("VIDEO_YUV_PREWARM buffers=%zu imported=%zu ms=%.1f", yuvReadyTarget_ + extra.size(),
+             encoderBuffers_.size(), double(monotonicNs() - prewarmStart) / 1e6);
     }
     yuv_ = true;
     startedAtNs_ = monotonicNs();
@@ -650,7 +711,15 @@ void VideoOutput::feederLoop() {
     vm_->DetachCurrentThread();
 }
 
-void VideoOutput::recordYuvPack(VkCommandBuffer command, uint32_t imageIndex) {
+void VideoOutput::recordPip(VkCommandBuffer command, uint32_t imageIndex, uint32_t gamut, uint32_t transfer) {
+    if (!pip_ || !yuv_ || imageIndex >= kYuvImages || !yuvFrames_[imageIndex].buffer) return;
+    const EncoderBuffer& b = *yuvFrames_[imageIndex].buffer;
+    pip_->record(command, imageIndex, extent_.width, extent_.height,
+                 {b.buffer, b.yOffsetWords, b.yStrideWords, b.cOffsetWords, b.cStrideWords, b.swapUV}, gamut, transfer);
+}
+
+void VideoOutput::recordYuvPack(VkCommandBuffer command, uint32_t imageIndex, uint32_t pipGamut,
+                                uint32_t pipTransfer) {
     if (!yuv_ || imageIndex >= kYuvImages || !yuvFrames_[imageIndex].buffer) return;
     const EncoderBuffer& buffer = *yuvFrames_[imageIndex].buffer;
     VkImageMemoryBarrier toneDone{};
@@ -674,14 +743,16 @@ void VideoOutput::recordYuvPack(VkCommandBuffer command, uint32_t imageIndex) {
     vkCmdPipelineBarrier(command, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
                          VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 0, nullptr, 1, &acquireBuffer, 1, &toneDone);
     struct {
-        uint32_t width, height, yOffsetWords, yStrideWords, cOffsetWords, cStrideWords, swapUV, pad;
+        uint32_t width, height, yOffsetWords, yStrideWords, cOffsetWords, cStrideWords, swapUV, bt2020;
     } push{extent_.width, extent_.height, buffer.yOffsetWords, buffer.yStrideWords, buffer.cOffsetWords,
-           buffer.cStrideWords, buffer.swapUV, 0};
+           buffer.cStrideWords, buffer.swapUV, (pipTransfer >= 11u && pipTransfer <= 14u) ? 1u : 0u};
+    // Rawr 17U fork: HLG (11, 13) and PQ (12, 14) are written with the BT.2020 matrix (video_yuv_pack.comp).
     vkCmdBindPipeline(command, VK_PIPELINE_BIND_POINT_COMPUTE, packPipeline_);
     vkCmdBindDescriptorSets(command, VK_PIPELINE_BIND_POINT_COMPUTE, packLayout_, 0, 1, &packSets_[imageIndex], 0,
                             nullptr);
     vkCmdPushConstants(command, packLayout_, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(push), &push);
     vkCmdDispatch(command, (extent_.width / 4u + 7u) / 8u, (extent_.height / 2u + 7u) / 8u, 1);
+    recordPip(command, imageIndex, pipGamut, pipTransfer);
     // Hand the buffer to the encoder.
     VkBufferMemoryBarrier release{};
     release.sType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER;
@@ -698,7 +769,11 @@ void VideoOutput::stopYuv() noexcept {
     const bool active = yuv_ || writer_ || feeder_.joinable() || packPipeline_ || !ownedImages_.empty();
     if (!active) return;
     {
-        std::lock_guard<std::mutex> lock(yuvMutex_);
+        std::unique_lock<std::mutex> lock(yuvMutex_);
+        // Frames already rendered (e.g. the last ones a stabiliser look-ahead drain finished) still go to the
+        // encoder: give the feeder a bounded moment to hand them over before it stops.
+        if (feeder_.joinable())
+            yuvCv_.wait_for(lock, std::chrono::milliseconds(200), [this] { return pendingImages_.empty(); });
         yuvStopping_ = true;
     }
     yuvCv_.notify_all();
@@ -736,6 +811,7 @@ void VideoOutput::stopYuv() noexcept {
     writerClass_ = imageClass_ = hardwareBufferClass_ = nullptr;
     readyImages_.clear();
     pendingImages_.clear();
+    cancelledImages_.clear();
     yuvFrames_.fill(YuvFrame{});
     outstandingImages_ = 0;
     if (device) {
@@ -745,6 +821,7 @@ void VideoOutput::stopYuv() noexcept {
         }
         for (auto& fence : yuvFences_)
             if (fence) vkDestroyFence(device, fence, nullptr);
+        pip_.reset();
         if (packPipeline_) vkDestroyPipeline(device, packPipeline_, nullptr);
         if (packLayout_) vkDestroyPipelineLayout(device, packLayout_, nullptr);
         if (packPool_) vkDestroyDescriptorPool(device, packPool_, nullptr);

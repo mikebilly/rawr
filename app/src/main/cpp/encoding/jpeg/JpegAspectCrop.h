@@ -3,7 +3,9 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <algorithm>
 #include <cstring>
+#include <thread>
 #include <vector>
 
 namespace rawrcam::encoding::jpeg {
@@ -59,4 +61,100 @@ inline std::vector<unsigned char> cropPlanes(const unsigned char* src, std::uint
     return out;
 }
 
+
+// Rawr 17U fork: digital zoom (camera/DigitalZoom.h). The centred 1/zoom window, even origin and size.
+inline PixelCrop zoomCrop(std::uint32_t width, std::uint32_t height, float zoom) {
+    if (!(zoom > 1.001f) || width < 4 || height < 4) return {0, 0, width, height};
+    const auto w = std::max(2u, std::uint32_t(double(width) / zoom) & ~1u);
+    const auto h = std::max(2u, std::uint32_t(double(height) / zoom) & ~1u);
+    return {((width - w) / 2u) & ~1u, ((height - h) / 2u) & ~1u, w, h};
+}
+
+namespace detail {
+inline float catmullRom(float t) {
+    t = std::fabs(t);
+    if (t < 1.0f) return 1.5f * t * t * t - 2.5f * t * t + 1.0f;
+    if (t < 2.0f) return -0.5f * t * t * t + 2.5f * t * t - 4.0f * t + 2.0f;
+    return 0.0f;
+}
+}  // namespace detail
+
+// Rawr 17U fork: scales [planes] packed RGBA8 planes to dstW x dstH with a Catmull-Rom (bicubic) filter, for the
+// digital zoom's crop going back to full size. Row by row with four cached source rows per thread, so a 200 MP
+// still needs no full-size intermediate.
+inline std::vector<unsigned char> resizePlanes(const unsigned char* src, std::uint32_t srcW, std::uint32_t srcH,
+                                               std::uint32_t planes, std::uint32_t dstW, std::uint32_t dstH) {
+    std::vector<unsigned char> out(std::size_t(dstW) * dstH * 4u * planes);
+    if (!src || !srcW || !srcH || !dstW || !dstH) return out;
+    struct Tap {
+        int i[4];
+        float w[4];
+    };
+    auto taps = [](std::uint32_t from, std::uint32_t to) {
+        std::vector<Tap> t(to);
+        const double scale = double(from) / to;
+        for (std::uint32_t d = 0; d < to; ++d) {
+            const double s = (d + 0.5) * scale - 0.5;
+            const int base = int(std::floor(s));
+            float sum = 0.0f;
+            for (int k = 0; k < 4; ++k) {
+                const int idx = std::clamp(base - 1 + k, 0, int(from) - 1);
+                const float wgt = detail::catmullRom(float(s - (base - 1 + k)));
+                t[d].i[k] = idx;
+                t[d].w[k] = wgt;
+                sum += wgt;
+            }
+            if (sum != 0.0f)
+                for (float& w : t[d].w) w /= sum;
+        }
+        return t;
+    };
+    const auto tx = taps(srcW, dstW), ty = taps(srcH, dstH);
+    const std::size_t srcRow = std::size_t(srcW) * 4u, dstRow = std::size_t(dstW) * 4u;
+    auto work = [&](std::uint32_t p, std::uint32_t y0, std::uint32_t y1) {
+        const unsigned char* plane = src + p * srcRow * srcH;
+        unsigned char* dst = out.data() + p * dstRow * dstH;
+        // Horizontally scaled source rows, cached by source row index.
+        std::vector<float> cache(4 * dstRow);
+        int cached[4] = {-1, -1, -1, -1};
+        auto row = [&](int sy) -> const float* {
+            const int slot = sy & 3;
+            float* r = cache.data() + std::size_t(slot) * dstRow;
+            if (cached[slot] != sy) {
+                const unsigned char* s = plane + std::size_t(sy) * srcRow;
+                for (std::uint32_t x = 0; x < dstW; ++x) {
+                    const Tap& t = tx[x];
+                    for (int c = 0; c < 4; ++c) {
+                        float v = 0.0f;
+                        for (int k = 0; k < 4; ++k) v += t.w[k] * s[std::size_t(t.i[k]) * 4u + c];
+                        r[std::size_t(x) * 4u + c] = v;
+                    }
+                }
+                cached[slot] = sy;
+            }
+            return r;
+        };
+        for (std::uint32_t y = y0; y < y1; ++y) {
+            const Tap& t = ty[y];
+            const float* r[4];
+            for (int k = 0; k < 4; ++k) r[k] = row(t.i[k]);
+            unsigned char* d = dst + std::size_t(y) * dstRow;
+            for (std::size_t i = 0; i < dstRow; ++i) {
+                const float v = t.w[0] * r[0][i] + t.w[1] * r[1][i] + t.w[2] * r[2][i] + t.w[3] * r[3][i];
+                d[i] = (unsigned char)std::clamp(int(v + 0.5f), 0, 255);
+            }
+        }
+    };
+    const std::uint32_t threads = std::clamp(std::thread::hardware_concurrency(), 1u, 8u);
+    for (std::uint32_t p = 0; p < planes; ++p) {
+        std::vector<std::thread> pool;
+        const std::uint32_t chunk = (dstH + threads - 1) / threads;
+        for (std::uint32_t t = 0; t < threads; ++t) {
+            const std::uint32_t a = t * chunk, b = std::min(dstH, a + chunk);
+            if (a < b) pool.emplace_back(work, p, a, b);
+        }
+        for (auto& th : pool) th.join();
+    }
+    return out;
+}
 }  // namespace rawrcam::encoding::jpeg

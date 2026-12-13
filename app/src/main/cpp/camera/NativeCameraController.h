@@ -53,8 +53,12 @@ class NativeCameraController {
     void setAccessRoute(const std::string& route);
 
     CameraControlState controlState() const;
+    // Rawr 17U fork: the RAW size the lens streams (nullopt = not known); no lock on the camera.
+    std::optional<std::pair<uint32_t, uint32_t>> lensRawSize(const std::string& lensId) const;
     // -1 while no selected camera context is available.
     int videoRotationDegrees(int deviceRotationDegrees) const;
+    // Rawr 17U fork: the lens profile's distortion model of the camera in use as JSON ("" = none), for RAW video.
+    std::string profileDistortionJson() const;
     bool setExposureMode(ExposureControlMode mode);
     void setManualExposureTimeNs(int64_t exposureTimeNs);
     void setManualSensitivity(int32_t sensitivity);
@@ -85,10 +89,21 @@ class NativeCameraController {
     // requestId; the viewfinder stalls until the last returns. False when not
     // needed or not submitted.
     bool captureLongExposure(uint64_t requestId, LongExposure* submitted, uint32_t count = 1);
+    // A tagged same-ISO burst on the preview RAW stream, based on a frozen ZSL frame.
+    bool captureRextureLongFrames(uint64_t requestId, const metadata::FrameMetadataSnapshot& base, uint32_t count);
+    // Flash (from apos-fandango's rawr-xiaomi14u) (Dec 5): 0 off, 1 auto, 2 on, 3 torch; whether a still fires it; the flash still itself.
+    void setFlashMode(int mode);
+    // From apos-fandango's rawr-xiaomi14u (Night): drops a long-exposure burst's frames still to come (stop and merge).
+    bool abortLongExposure();
+    bool flashStillArmed() const;
+    // count > 1: a burst of that many frames under one lit flash window (for the multiframe merge).
+    bool captureFlash(uint64_t requestId, uint32_t count = 1);
     // Capture-stream routes (LensRoute::photoStream): `count` full-size
     // stills at the viewfinder's exposure, tagged requestId.
     bool captureFullSize(uint64_t requestId, uint32_t count, bool retainFocus = false, bool moreExposures = false);
     bool waitFullSizeIdle(int64_t timeoutMs);
+    // The submitted full-size sequence has not ended (and has not failed): more of its frames can still arrive.
+    bool fullSizeSequenceRunning() const;
     void releaseFullSizeFocus();
     bool hasFullSizeCapture() const;
     // LensRoute::mergeFrameLimit of the open route (0 = no profile limit).
@@ -188,6 +203,9 @@ class NativeCameraController {
     void setVideoMode(bool video, int fps);
     void setShutterAngleDegrees(double degrees);
     bool setRecordingFps(int fps);
+    // Rawr 17U fork: RAW video's monitor surface (owned from here; nullptr removes it) and whether it is targeted.
+    void setRawVideoMonitor(ANativeWindow* window);
+    bool setRawVideoMonitorActive(bool on);
     // Diagnostic mirror of the SessionEngine ingress toggle so SELECTION logs
     // the effective per-session value. CameraSessionPolicy owns restarts.
     void setExperimentalZeroCopyEnabled(bool enabled);
@@ -201,6 +219,8 @@ class NativeCameraController {
     // exposure. Coordinates are normalized in sensor/source space.
     void setSpotMeteringTargetSensorNormalized(bool active, float x, float y);
     bool setFocusMode(FocusControlMode mode, uint64_t requestId);
+    /** X14U: AF-L at the lens's current distance (no scan); needs a calibrated distance readout. */
+    void holdFocusHere();
     void focusAtSensorNormalized(float x, float y, uint64_t requestId);
     void acknowledgeFocusRequest(uint64_t requestId);
     void clearTapAf(uint64_t requestId);

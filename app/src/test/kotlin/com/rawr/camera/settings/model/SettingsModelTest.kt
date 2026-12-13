@@ -1,7 +1,6 @@
 package com.rawr.camera.settings.model
 
 import com.rawr.camera.model.ControlSurfaceStyle
-import com.rawr.camera.model.CaptureControlLayout
 import com.rawr.camera.model.GridMode
 import com.rawr.camera.model.OverlayMode
 import com.rawr.camera.model.ScopeType
@@ -43,7 +42,7 @@ class SettingsModelTest {
                     "JPEG",
                     "Display & Control",
                     "Monitoring",
-                    "Control Style",
+                    "Layout",
                     "Storage",
                     "Debug",
                     "About"
@@ -91,10 +90,10 @@ class SettingsModelTest {
         assertEquals("fps.12", v.autoMinFpsId)
         assertFalse(v.aePriorityDisabled)
         // Display.
-        assertEquals(CaptureControlLayout.Compact, v.captureControlLayout)
         assertEquals(ControlSurfaceStyle.Basic, v.controlSurfaceStyle)
         assertEquals(GridMode.Thirds, v.gridMode)
         assertEquals(2, v.viewfinderDivisor)
+        assertEquals(4, v.videoViewfinderDivisor)
         assertTrue(v.showDcpQuickSelect)
         // Output.
         assertEquals("dng.lossless", v.dngCompressionId)
@@ -436,15 +435,6 @@ class SettingsModelTest {
         assertEquals(GridMode.Cross, controller.state.value.values.gridMode)
     }
 
-    @Test fun dcpQuickSelectIsShownByDefaultAndHidesTheCaptureShortcut() {
-        val controller = PersistentSettingsController()
-        assertTrue(controller.state.value.values.showDcpQuickSelect)
-        controller.dispatch(SetShowDcpQuickSelect(false))
-        val values = controller.state.value.values
-        assertFalse(values.showDcpQuickSelect)
-        assertTrue(values.toViewfinderQuickState().dcps.isEmpty())
-    }
-
     @Test fun levelMeterIsOffByDefaultAndReachesTheViewfinder() {
         val controller = PersistentSettingsController()
         assertFalse(controller.state.value.values.levelMeterEnabled)
@@ -634,6 +624,33 @@ class SettingsModelTest {
         assertEquals(MultiframeBaseFrameMode.Middle, persisted?.multiframeBaseFrameMode)
         assertEquals(0, MultiframeBaseFrameMode.Middle.nativeId)
         assertEquals(1, MultiframeBaseFrameMode.Sharpest.nativeId)
+    }
+
+    @Test fun multiframeCpuAlignDefaultsToAutoAndIsPersistable() {
+        var persisted: SettingsValues? = null
+        val controller = PersistentSettingsController(onValuesChanged = { persisted = it })
+        assertEquals(MultiframeCpuAlign.Auto, controller.state.value.values.multiframeCpuAlign)
+
+        controller.dispatch(SetMultiframeCpuAlign(MultiframeCpuAlign.Off))
+
+        assertEquals(MultiframeCpuAlign.Off, controller.state.value.values.multiframeCpuAlign)
+        assertEquals(MultiframeCpuAlign.Off, persisted?.multiframeCpuAlign)
+        // The native side reads these ids (MultiframeTuning::cpuAlignMode): 0 = Auto, 1 = always on, 2 = off.
+        assertEquals(listOf(0, 1, 2), MultiframeCpuAlign.entries.map { it.nativeId })
+        assertEquals(listOf("Auto", "Always on", "Off"), MultiframeCpuAlign.entries.map { it.label })
+    }
+
+    @Test fun multiframeRextureGrainDefaultsToFullAndIsPersistable() {
+        var persisted: SettingsValues? = null
+        val controller = PersistentSettingsController(onValuesChanged = { persisted = it })
+        assertEquals(MultiframeRextureGrain.Full, controller.state.value.values.multiframeRextureGrain)
+        assertEquals(false, controller.state.value.values.multiframeRextureNativeRgb)
+
+        controller.dispatch(SetMultiframeRextureGrain(MultiframeRextureGrain.Even))
+
+        assertEquals(MultiframeRextureGrain.Even, controller.state.value.values.multiframeRextureGrain)
+        assertEquals(MultiframeRextureGrain.Even, persisted?.multiframeRextureGrain)
+        assertEquals(listOf("Even", "Full texture"), MultiframeRextureGrain.entries.map { it.label })
     }
 
     @Test fun multiframeNativeContractKeepsItsLayout() {

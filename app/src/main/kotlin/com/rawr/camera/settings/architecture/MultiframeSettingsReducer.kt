@@ -16,6 +16,15 @@ internal fun reduceMultiframeSettings(
     is SetMultiframeRextureDetailRestore -> {
         state.withValues(state.values.copy(multiframeRextureDetailRestore = action.enabled))
     }
+    is SetMultiframeRextureGrain -> {
+        state.withValues(state.values.copy(multiframeRextureGrain = action.value))
+    }
+    is SetMultiframeRextureLongFrame -> {
+        state.withValues(state.values.copy(multiframeRextureLongFrame = action.enabled))
+    }
+    is SetMultiframeCpuAlign -> {
+        state.withValues(state.values.copy(multiframeCpuAlign = action.value))
+    }
 
     is SetMultiframeBaseFrameMode -> {
         state.withValues(state.values.copy(multiframeBaseFrameMode = action.value))

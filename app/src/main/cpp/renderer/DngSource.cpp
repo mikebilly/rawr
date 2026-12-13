@@ -190,40 +190,69 @@ DngSource::DngSource(const std::string& path, const CfaOverride& cfaOverride)
             }
         }
         whiteLevel = p.raw.white_level_present ? double(p.raw.white_level[0]) : 0.0;
-        // Rawr 17U fork: a float DNG (LOFIC) carries the standard NoiseProfile
-        // (S, O per colour plane, normalized to 0..WhiteLevel): as per-site pairs
-        // in the 0..65535 domain the float samples are read in.
-        if (floatSamples_ && noiseProfileCount == 0 &&
+        // Rawr 17U fork: a Rawr LOFIC merge (UniqueCameraModel ".../ LOFIC <setup> / ..."): 16-bit
+        // float up to 02/12, then 16-bit integers (black 1024, white 65535, 1.0 of the merge at
+        // 63711 DN above black, LoficDngWriter).
+        const char* model = root->raw.unique_camera_model ? root->raw.unique_camera_model : p.raw.unique_camera_model;
+        loficMerge_ = model && std::strstr(model, "/ LOFIC ");
+        // A float DNG or a LOFIC merge carries the standard NoiseProfile (S, O per colour plane,
+        // normalized: variance = S x + O, x = (value - black) / (white - black)): as per-site
+        // pairs in the domain the samples are read in (0..65535 for float), variance =
+        // s v + o with v the read value, black included.
+        // The multi-lens camera's DNGs (DngCreator, 10-bit integers) carry the same standard profile:
+        // without it their profiled denoise was forced off. Any DNG with a standard profile is read.
+        if (noiseProfileCount == 0 &&
             (p.raw.noise_profile_count == 6 || p.raw.noise_profile_count == 2)) {
             const double floatWhite =
                 p.raw.white_level_present && p.raw.white_level[0] > 0 ? double(p.raw.white_level[0]) : 1.0;
-            const double scale = 65535.0 / floatWhite;
+            const double scale = floatSamples_ ? 65535.0 / floatWhite : 1.0;
+            const double top = floatSamples_ ? 65535.0 : (whiteLevel > 0.0 ? whiteLevel : 65535.0);
+            const double black0 = double(p.raw.black_level_exact[0]) * scale;
+            const double range = top - black0;
             const uint8_t colours[4][4] = {{0, 1, 1, 2}, {1, 0, 2, 1}, {1, 2, 0, 1}, {2, 1, 1, 0}};
-            bool valid = true;
+            bool valid = std::isfinite(black0) && range > 0.0;
             for (int site = 0; site < 4; ++site) {
                 const int plane = p.raw.noise_profile_count == 6 ? colours[cfa][site] : 0;
                 const double sv = p.raw.noise_profile[plane * 2], ov = p.raw.noise_profile[plane * 2 + 1];
                 valid &= std::isfinite(sv) && std::isfinite(ov) && sv >= 0.0;
-                noiseProfile[size_t(site) * 2] = sv * scale;
-                noiseProfile[size_t(site) * 2 + 1] = ov * scale * scale;
+                noiseProfile[size_t(site) * 2] = sv * range;
+                noiseProfile[size_t(site) * 2 + 1] = ov * range * range - sv * range * black0;
             }
             noiseProfileCount = valid ? 8 : 0;
-            // A Rawr LOFIC merge (UniqueCameraModel ".../ LOFIC <setup> / ..."):
-            // above the middle of its merge ramp (12500 Long DN) the samples are
-            // k x Short, whose fixed noise is 0.5 Short DN^2 (measured on the
-            // 27 Nov test DNGs) = 0.5 / 959^2 normalized whatever k and ISO;
-            // 1.0 = k x 959 = 2^BaselineExposure x 15359 Long DN.
-            const char* model = root->raw.unique_camera_model ? root->raw.unique_camera_model
-                                                               : p.raw.unique_camera_model;
+            // Above the merge ramp the samples are k x Short, whose fixed noise is
+            // (0.52 + 1/12) / stackFrames Short DN^2 = 0.6033 / (959^2 * stackFrames) normalized.
+            // Recover fullScale (k * 959) and stackFrames from NoiseProfile + ISO when available
+            // (exact even when autoExposure shifted BaselineExposure by extraEv), falling back to
+            // BaselineExposure otherwise. Float16 DNGs map 1.0 of the merge to WhiteLevel (unit = 1.0);
+            // legacy uint16 pedestal DNGs map 1.0 to 63711 / 64511 of the range.
+            const double unit = floatSamples_ ? 1.0 : 63711.0 / 64511.0;
             const bool baseline = root->raw.has_baseline_exposure || p.raw.has_baseline_exposure;
             const double exposure =
                 root->raw.has_baseline_exposure ? root->raw.baseline_exposure : p.raw.baseline_exposure;
-            if (noiseProfileCount == 8 && model && std::strstr(model, "/ LOFIC ") && baseline &&
-                std::isfinite(exposure)) {
-                const double fullScale = std::exp2(exposure) * 15359.0;
-                if (fullScale > 12500.0) {
-                    loficNoiseThreshold = 12500.0 / fullScale;
-                    loficNoiseB2 = 0.5 / (959.0 * 959.0);
+            if (noiseProfileCount == 8 && loficMerge_) {
+                double fullScale = 0.0;
+                double stackFrames = 1.0;
+                const int gPlane = p.raw.noise_profile_count == 6 ? 1 : 0;
+                const double svMerged = p.raw.noise_profile[gPlane * 2] / unit;
+                const double ovMerged = p.raw.noise_profile[gPlane * 2 + 1] / (unit * unit);
+                if (captureExif_.sensitivity.has_value() && *captureExif_.sensitivity > 0 && svMerged > 0.0 &&
+                    ovMerged > 0.0) {
+                    const double gain = std::min(std::max(double(*captureExif_.sensitivity), 50.0) / 50.0, 15.94);
+                    const double shot = 0.43 * gain;
+                    const double readSd = 0.45 + 0.45 * gain;
+                    fullScale = (svMerged / ovMerged) * (readSd * readSd) / shot;
+                    if (std::isfinite(fullScale) && fullScale > 14000.0) {
+                        stackFrames = std::clamp(shot / (svMerged * fullScale), 1.0, 8.0);
+                    } else {
+                        fullScale = 0.0;
+                    }
+                }
+                if (!(fullScale > 14000.0) && baseline && std::isfinite(exposure)) {
+                    fullScale = std::exp2(exposure) * 15359.0 * unit;
+                }
+                if (fullScale > 14000.0) {
+                    loficNoiseThreshold = (14000.0 / fullScale) * unit;
+                    loficNoiseB2 = ((0.52 + 1.0 / 12.0) / (959.0 * 959.0) / stackFrames) * unit * unit;
                 }
             }
         }
@@ -331,13 +360,13 @@ DngSource::DngSource(const std::string& path, const CfaOverride& cfaOverride)
         }
         // Block mosaic: Rawr's own DNGs are always Bayer; others are checked
         // unless the editor chose the layout.
-        if (floatSamples_) {
+        if (floatSamples_ || loficMerge_) {
             // Detection and remosaic work on integer codes: a float DNG is read as
-            // the Bayer it is tagged with.
+            // the Bayer it is tagged with; a LOFIC merge is always Bayer.
             if (cfaOverride.layout > 1) throw std::runtime_error("Block CFA layouts are not supported for float DNGs");
             block = 1;
             cfaSource = cfaOverride.layout == 0 ? "tagged" : "override";
-            rawCachePath_ += "-half";
+            if (floatSamples_) rawCachePath_ += "-half";
         } else if (cfaOverride.layout == 0 && !rawr && rawCacheRequired_) {
             // Read through the raw cache (compressed or large strips): a region
             // decode here would pull the whole image into tinydng's capped
@@ -630,11 +659,40 @@ std::vector<float> DngSource::normalized(uint32_t x, uint32_t y, uint32_t w, uin
     auto pixels = read(x, y, w, h);
 #endif
     std::vector<float> result(size_t(w) * h);
-    for (uint32_t yy = 0; yy < h; ++yy)
-        for (uint32_t xx = 0; xx < w; ++xx) {
-            const size_t i = size_t(yy) * w + xx;
-            result[i] = normalizedSample(pixels.empty() ? 0 : pixels[i], x + xx, y + yy, shading);
+    auto rows = [&](uint32_t from, uint32_t to) {
+        for (uint32_t yy = from; yy < to; ++yy)
+            for (uint32_t xx = 0; xx < w; ++xx) {
+                const size_t i = size_t(yy) * w + xx;
+                result[i] = normalizedSample(pixels.empty() ? 0 : pixels[i], x + xx, y + yy, shading);
+            }
+    };
+    // Rawr 17U fork: each sample interpolates every GainMap (DngCreator DNGs carry four, the multi-lens camera's):
+    // a 12 MP frame took seconds on one core. Rows are independent, so large requests share them among cores
+    // (the binned cache already calls this from several threads at once).
+    const unsigned workers = std::clamp(std::thread::hardware_concurrency(), 1u, 8u);
+    if (workers < 2 || h < 2u * workers || size_t(w) * h < (size_t(1) << 20)) {
+        rows(0, h);
+        return result;
+    }
+    std::vector<std::exception_ptr> errors(workers);
+    {
+        std::vector<std::thread> threads;
+        rawrcam::support::JoinGuard joinAll(threads);
+        const uint32_t band = (h + workers - 1) / workers;
+        for (unsigned t = 0; t < workers; ++t) {
+            const uint32_t from = std::min(h, t * band), to = std::min(h, from + band);
+            if (from >= to) break;
+            threads.emplace_back([&, t, from, to] {
+                try {
+                    rows(from, to);
+                } catch (...) {
+                    errors[t] = std::current_exception();
+                }
+            });
         }
+    }
+    for (auto& error : errors)
+        if (error) std::rethrow_exception(error);
     return result;
 }
 void DngSource::prepareBinned(const std::string& path, bool shading, const std::function<void()>& check) {

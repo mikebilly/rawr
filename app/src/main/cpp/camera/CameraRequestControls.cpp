@@ -1,3 +1,4 @@
+#include <sys/system_properties.h>
 #include "camera/CameraRequestControls.h"
 
 #include <camera/NdkCameraMetadataTags.h>
@@ -12,6 +13,8 @@
 #include "camera/CameraWorkarounds.h"
 #include "camera/CameraRequestCadence.h"
 #include "camera/StillFocus.h"
+#include "geometry/Stabilizer.h"
+#include "geometry/StabilizerTuning.h"
 #include "camera/ViewfinderExposure.h"
 #include "camera/WhiteBalanceMath.h"
 
@@ -60,6 +63,11 @@ CameraSessionCadenceApplyResult applyCameraSessionCadence(CameraRequest* request
     return result;
 }
 
+uint8_t continuousAfMode(const CameraControlState& state) {
+    return state.videoMode && state.capabilities.continuousVideoAfSupported ? ACAMERA_CONTROL_AF_MODE_CONTINUOUS_VIDEO
+                                                                            : ACAMERA_CONTROL_AF_MODE_CONTINUOUS_PICTURE;
+}
+
 CameraControlApplyResult applyCameraControlState(CameraRequest* request, const CameraControlState& state,
                                                  const CameraMeteringRequest& metering) {
     CameraControlApplyResult result{};
@@ -68,12 +76,28 @@ CameraControlApplyResult applyCameraControlState(CameraRequest* request, const C
     const uint8_t controlMode = ACAMERA_CONTROL_MODE_AUTO;
     (void)request->setU8(ACAMERA_CONTROL_MODE, 1, &controlMode);
 
-    const bool rawrAe = state.exposureMode != ExposureControlMode::Manual && state.rawrAeActive &&
+    // Flash (from apos-fandango's rawr-xiaomi14u) auto / on (not M): the camera's AE runs its flash mode, so it meters the flash (pre-flash) and fires
+    // it on the still; rawr AE steps aside for it.
+    // Dec 5 test: flash AE only from the press didn't fire at all (nor the AF assist): this camera wants the flash AE
+    // mode settled on the repeating request. Back to always while Auto / On is set (0.5x / 3x viewfinders hunt in Auto).
+    const bool aeFlash = state.exposureMode != ExposureControlMode::Manual && (state.flashMode == 1 || state.flashMode == 2);
+    const bool rawrAe = state.exposureMode != ExposureControlMode::Manual && state.rawrAeActive && !aeFlash &&
                         state.rawrAeExposureTimeNs > 0 && state.rawrAeSensitivity > 0;
     // rawr AE is AE OFF with the app-solved pair: the same sensor ownership as M.
     const bool manual = state.exposureMode == ExposureControlMode::Manual || rawrAe;
-    const uint8_t ae = manual ? ACAMERA_CONTROL_AE_MODE_OFF : ACAMERA_CONTROL_AE_MODE_ON;
+    const uint8_t ae = manual ? ACAMERA_CONTROL_AE_MODE_OFF
+                       : aeFlash && state.flashMode == 1 ? ACAMERA_CONTROL_AE_MODE_ON_AUTO_FLASH
+                       : aeFlash && state.flashMode == 2 ? ACAMERA_CONTROL_AE_MODE_ON_ALWAYS_FLASH
+                                                         : ACAMERA_CONTROL_AE_MODE_ON;
     (void)request->setU8(ACAMERA_CONTROL_AE_MODE, 1, &ae);
+    // Torch (video) or off; the still's single flash is set on the still request itself.
+    const uint8_t flash = state.flashMode == 3 ? ACAMERA_FLASH_MODE_TORCH : ACAMERA_FLASH_MODE_OFF;
+    (void)request->setU8(ACAMERA_FLASH_MODE, 1, &flash);
+    // The torch at its brightest (a merged flash burst wants all the light it can get).
+    if (state.flashMode == 3 && state.flashTorchLevel > 1) {
+        const int32_t level = state.flashTorchLevel;
+        (void)request->setI32(ACAMERA_FLASH_STRENGTH_LEVEL, 1, &level);
+    }
 
     // AE priority is a distinct Camera2 mode (API 36). Explicitly write OFF for
     // ordinary Auto/Manual requests because this ACaptureRequest object is reused.
@@ -118,8 +142,12 @@ CameraControlApplyResult applyCameraControlState(CameraRequest* request, const C
                                   : rawrAe && state.videoMode && cameraVideoPreviewFps(state) > 0
                                       ? 1'000'000'000LL / cameraVideoPreviewFps(state)
                                       : 0;
+    // Rawr 17U fork (Dec 7): a shutter as long as the frame stretches the sensor's frame by its blanking. In the dark
+    // at 4K60 rawr AE asked 1/60 s and the sensor ran 16.78 ms frames (59.6 fps): one frame lost every 2.5 s (v60a).
+    // 300 us short of the period (-0.03 EV at 60 fps) keeps the frame at the period.
+    constexpr int64_t kFrameBlankingMarginNs = 300'000;
     const int64_t exposureMaximum = framePeriodNs > 0
-        ? std::min(state.capabilities.exposureTimeMaxNs, framePeriodNs)
+        ? std::min(state.capabilities.exposureTimeMaxNs, framePeriodNs - kFrameBlankingMarginNs)
         : state.capabilities.exposureTimeMaxNs;
     // M: shutters past the viewfinder cap run only on capture (ViewfinderExposure.h).
     const auto manualPair = viewfinderManualPair(state);
@@ -254,11 +282,14 @@ CameraControlApplyResult applyCameraControlState(CameraRequest* request, const C
         }
     }
 
-    uint8_t af = ACAMERA_CONTROL_AF_MODE_CONTINUOUS_PICTURE;
+    uint8_t af = continuousAfMode(state);
     const bool focusHold = state.viewfinderFocusHold && std::isfinite(*state.viewfinderFocusHold) &&
                            state.focusMode == FocusControlMode::Continuous && !state.tapAfActive &&
                            state.capabilities.manualFocusSupported;
-    if (state.focusMode == FocusControlMode::Manual || focusHold) {
+    // AF-L that has focused: held by its distance (the driver may drop an AUTO lock on some routes).
+    const bool lockHold = state.focusMode == FocusControlMode::LockedAuto && state.afLockHoldDiopters &&
+                          std::isfinite(*state.afLockHoldDiopters) && state.capabilities.manualFocusSupported;
+    if (state.focusMode == FocusControlMode::Manual || focusHold || lockHold) {
         af = ACAMERA_CONTROL_AF_MODE_OFF;
     } else if (state.focusMode == FocusControlMode::LockedAuto || state.tapAfActive) {
         af = ACAMERA_CONTROL_AF_MODE_AUTO;
@@ -278,13 +309,23 @@ CameraControlApplyResult applyCameraControlState(CameraRequest* request, const C
     else
         (void)request->setU8(ACAMERA_STATISTICS_FACE_DETECT_MODE, 1, &faceDetect);
 
-    const uint8_t ois = (state.capabilities.oisSupported && state.oisEnabled)
+    // The app turns OIS off while the gyro stabilisation is applied to recorded frames (OIS + full EIS doubled the
+    // fine jitter): CaptureSettingsSync, StabilizerState.applied.
+    // Optical + image stabilisation (geometry/ImagePath.h) keeps OIS on: the app's setting does that through
+    // oisEnabled (CaptureSettingsSync, respecting the OIS setting); debug.rawr.img_stab=1 forces it for tests.
+    char imgStabValue[PROP_VALUE_MAX] = {};
+    const bool imgStab = __system_property_get("debug.rawr.img_stab", imgStabValue) > 0 && imgStabValue[0] == '1';
+    const uint8_t ois = (state.capabilities.oisSupported && (state.oisEnabled || imgStab))
                             ? ACAMERA_LENS_OPTICAL_STABILIZATION_MODE_ON
                             : ACAMERA_LENS_OPTICAL_STABILIZATION_MODE_OFF;
     (void)request->setU8(ACAMERA_LENS_OPTICAL_STABILIZATION_MODE, 1, &ois);
 
     if (focusHold) {
         const float diopters = *state.viewfinderFocusHold;
+        const auto status = request->setFloat(ACAMERA_LENS_FOCUS_DISTANCE, 1, &diopters);
+        if (status != kRequestOk) result.focusStatus = status;
+    } else if (lockHold) {
+        const float diopters = *state.afLockHoldDiopters;
         const auto status = request->setFloat(ACAMERA_LENS_FOCUS_DISTANCE, 1, &diopters);
         if (status != kRequestOk) result.focusStatus = status;
     } else if ((state.focusMode == FocusControlMode::Manual) && state.capabilities.manualFocusSupported) {

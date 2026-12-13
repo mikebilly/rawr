@@ -12,13 +12,11 @@ import com.rawr.camera.settings.model.*
 internal fun PhotoHubSettings(state: SettingsUiState, dispatch: SettingsDispatch) {
     SettingsPageContainer(testTag = SettingsTestTags.sectionRoot("PhotoHub")) {
         SettingsGroup {
-            HubRow("Capture", "Lenses, multiframe, auto exposure, OIS, location", SettingsSection.Capture, dispatch)
+            HubRow("Capture", "Lenses, multiframe, auto exposure, OIS, S/I, LOFIC, location", SettingsSection.Capture, dispatch)
             SettingDivider()
             HubRow("DNG", "RAW files and compression", SettingsSection.Dng, dispatch)
             SettingDivider()
             HubRow("JPEG", "Ultra HDR, colour space, chroma", SettingsSection.Jpeg, dispatch)
-            SettingDivider()
-            HubRow("Storage", "Where photos and videos are saved", SettingsSection.Storage, dispatch)
         }
     }
 }
@@ -33,6 +31,7 @@ internal fun LookHubSettings(state: SettingsUiState, dispatch: SettingsDispatch)
             ToggleSubmenuRow(
                 title = "Film Simulation",
                 checked = v.filmSimEnabled,
+                value = if (v.filmSimEnabled) com.rawr.camera.settings.model.FilmStocks.films.getOrElse(v.filmSimLook.film) { "" } else "Off",
                 testTag = SettingsTestTags.row("LookHub", "film_simulation"),
                 onOpen = { dispatch.invoke(OpenSection(SettingsSection.FilmSim)) },
                 onCheckedChange = { dispatch.invoke(SetFilmSimEnabled(it)) }
@@ -104,6 +103,10 @@ internal fun RawHubSettings(state: SettingsUiState, dispatch: SettingsDispatch) 
                 dispatch
             )
         }
+        // Rawr 17U fork: the Renderer develops DNGs, so it sits with RAW development (it was under System).
+        SettingsGroup {
+            HubRow("Renderer", "Develop DNGs from Rawr and other apps", SettingsSection.Renderer, dispatch)
+        }
     }
 }
 
@@ -111,7 +114,8 @@ internal fun RawHubSettings(state: SettingsUiState, dispatch: SettingsDispatch) 
 internal fun SystemHubSettings(dispatch: SettingsDispatch) {
     SettingsPageContainer(testTag = SettingsTestTags.sectionRoot("SystemHub")) {
         SettingsGroup {
-            HubRow("Renderer", "Develop DNGs from Rawr and other apps", SettingsSection.Renderer, dispatch)
+            // Rawr 17U fork: Storage here (photos and videos), Renderer under RAW development, About on the home.
+            HubRow("Storage", "Where photos and videos are saved", SettingsSection.Storage, dispatch)
             SettingDivider()
             HubRow("Experimental", "GPU driver, zero copy, persistent engine", SettingsSection.Experimental, dispatch)
             SettingDivider()
@@ -119,8 +123,6 @@ internal fun SystemHubSettings(dispatch: SettingsDispatch) {
             SettingDivider()
             // Rawr 17U fork: backup on its own page, About keeps the app's details.
             HubRow("Backup & restore", "Settings and lens profiles as a zip", SettingsSection.Backup, dispatch)
-            SettingDivider()
-            HubRow("About", "Version and licences", SettingsSection.About, dispatch)
         }
         LanguageSettings()
     }

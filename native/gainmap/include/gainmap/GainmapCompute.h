@@ -120,6 +120,10 @@ struct GainmapCreateInfo {
     VulkanContext context{};
     const uint32_t* shaderSpirv = nullptr;
     size_t shaderSpirvBytes = 0;
+    // Optional gainmap.comp built with GAINMAP_PLAIN=1, used for records with
+    // neither a clip boost nor a glow map. Null = always use shaderSpirv.
+    const uint32_t* plainShaderSpirv = nullptr;
+    size_t plainShaderSpirvBytes = 0;
     // Blur stage (separable Gaussian over the encoded map). Null/empty
     // disables the blur pass (mapBlurSigma is then ignored).
     const uint32_t* blurShaderSpirv = nullptr;

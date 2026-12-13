@@ -13,10 +13,14 @@
 #include <algorithm>
 #include <array>
 #include <cerrno>
+#include <condition_variable>
 #include <cstddef>
+#include <exception>
 #include <filesystem>
 #include <fstream>
+#include <mutex>
 #include <stdexcept>
+#include <thread>
 #include <type_traits>
 
 #include "capture/CaptureRequest.h"
@@ -253,7 +257,7 @@ struct Reader {
         }
     }
     // Merge algorithm, HDR+ strength, tile size, the bracket fields and the
-    // long-frame/headroom fields and the Rexture detail-restoration flag were appended to MultiframeTuning without a
+    // long-frame/headroom fields and the Rexture detail-restoration flag and the CPU-alignment mode were appended to MultiframeTuning without a
     // journal bump; older jobs carry a shorter prefix (88 bytes: before the merge algorithm,
     // 96: before the tile size, 100: before the bracket fields, 108: before
     // the long-frame fields, read as legacy dark-frame captures; 124: before the detail restoration, read as on; 128: before
@@ -273,6 +277,8 @@ struct Reader {
         constexpr uint32_t kBeforeLongFrameBytes = kBeforeBracketBytes + sizeof(float) + sizeof(uint32_t);
         static_assert(offsetof(multiframe::MultiframeTuning, longFrameEv) == kBeforeLongFrameBytes,
                       "MultiframeTuning journal long-frame layout");
+        static_assert(offsetof(multiframe::MultiframeTuning, rextureLongFrameCount) == kBeforeLongFrameBytes + sizeof(float),
+                      "MultiframeTuning journal long-frame count layout");
         constexpr uint32_t kBeforeCurveShareBytes = kBeforeLongFrameBytes + 2u * sizeof(float) + sizeof(uint32_t);
         static_assert(offsetof(multiframe::MultiframeTuning, bracketCurveEv) == kBeforeCurveShareBytes,
                       "MultiframeTuning journal curve-share layout");
@@ -282,9 +288,12 @@ struct Reader {
         constexpr uint32_t kBeforeUnderBytes = kBeforeDetailRestoreBytes + sizeof(uint32_t);
         static_assert(offsetof(multiframe::MultiframeTuning, underFrames) == kBeforeUnderBytes,
                       "MultiframeTuning journal under-frame layout");
+        constexpr uint32_t kBeforeCpuAlignBytes = kBeforeUnderBytes + sizeof(uint32_t) + sizeof(float);
+        static_assert(offsetof(multiframe::MultiframeTuning, cpuAlignMode) == kBeforeCpuAlignBytes,
+                      "MultiframeTuning journal CPU-alignment layout");
         if (n != sizeof(v) && n != kPrefixBytes && n != kBeforeTileBytes && n != kBeforeBracketBytes &&
             n != kBeforeLongFrameBytes && n != kBeforeCurveShareBytes && n != kBeforeDetailRestoreBytes &&
-            n != kBeforeUnderBytes)
+            n != kBeforeUnderBytes && n != kBeforeCpuAlignBytes)
             throw std::runtime_error("capture_job_tuning_schema_mismatch");
         v = {};
         bytes(&v, n);
@@ -546,18 +555,18 @@ AcquiredRawJournal::AcquiredRawJournal(const std::string& filesDir, uint64_t fra
 AcquiredRawJournal::~AcquiredRawJournal() {
     if (!path_.empty()) unlink(path_.c_str());
 }
-void AcquiredRawJournal::append(const std::vector<uint8_t>& pixels) {
+void AcquiredRawJournal::append(const uint8_t* pixels, size_t size) {
     uint32_t index = 0;
     {
         std::lock_guard<std::mutex> lock(mutex_);
-        if (path_.empty() || count_ >= expected_ || pixels.size() != bytes_)
+        if (path_.empty() || count_ >= expected_ || !pixels || size != bytes_)
             throw std::runtime_error("capture_job_acquisition_frame_invalid");
         index = count_;
     }
     size_t done = 0;
     while (done < bytes_) {
         const auto n =
-            pwrite(fd_.get(), pixels.data() + done, bytes_ - done, acquisitionPrefixBytes + index * bytes_ + done);
+            pwrite(fd_.get(), pixels + done, bytes_ - done, acquisitionPrefixBytes + index * bytes_ + done);
         if (n < 0 && errno == EINTR) continue;
         if (n <= 0) throw std::runtime_error("capture_job_acquisition_write_failed");
         done += size_t(n);
@@ -596,19 +605,89 @@ void AcquiredRawJournal::commit(const std::string& path, CaptureJob& job) {
 
 namespace {
 void save(const std::string& path, CaptureJob& job, const std::function<std::vector<uint8_t>(size_t)>& readFrame,
-          const std::function<void(size_t, std::vector<uint8_t>&)>* fillFrame, std::vector<uint8_t>* buffer);
+          const std::function<void(size_t, std::vector<uint8_t>&)>* fillFrame, std::vector<uint8_t>* buffer,
+          bool overlapWrites = false, const FrameSlotFill* fillSlot = nullptr);
+
+// Journal payload with the read of frame i+1 overlapping the write of frame i: two slots, one being filled by the
+// caller's thread while the writer thread stores the other. A slot goes back to the reader only once it is written.
+void writeFramesOverlapped(std::ostream& stream, size_t count, uint64_t frameBytes, const FrameSlotFill& fillSlot) {
+    std::array<const uint8_t*, 2> slots{};
+    std::mutex mutex;
+    std::condition_variable changed;
+    int ready = -1;  // the buffer handed to the writer, -1 once it is stored
+    bool finished = false;
+    std::exception_ptr writeError;
+    std::thread writer([&] {
+        std::unique_lock<std::mutex> lock(mutex);
+        for (;;) {
+            changed.wait(lock, [&] { return ready >= 0 || finished; });
+            if (ready < 0) return;
+            const uint8_t* pixels = slots[static_cast<size_t>(ready)];
+            lock.unlock();
+            std::exception_ptr error;
+            try {
+                stream.write(reinterpret_cast<const char*>(pixels), std::streamsize(frameBytes));
+                if (!stream) throw std::runtime_error("capture_job_write_failed");
+            } catch (...) {
+                error = std::current_exception();
+            }
+            lock.lock();
+            ready = -1;
+            if (error) writeError = error;
+            changed.notify_all();
+            if (error) return;
+        }
+    });
+    struct Join {  // also on a read failure: the writer finishes its frame before the stream goes away
+        std::thread& thread;
+        std::mutex& mutex;
+        std::condition_variable& changed;
+        bool& finished;
+        ~Join() {
+            {
+                std::lock_guard<std::mutex> lock(mutex);
+                finished = true;
+            }
+            changed.notify_all();
+            thread.join();
+        }
+    };
+    {
+        Join join{writer, mutex, changed, finished};
+        for (size_t i = 0; i < count; ++i) {
+            slots[i & 1u] = fillSlot(i, static_cast<unsigned>(i & 1u));
+            if (!slots[i & 1u]) throw std::runtime_error("capture_job_raw_size");
+            std::unique_lock<std::mutex> lock(mutex);
+            changed.wait(lock, [&] { return ready < 0; });
+            if (writeError) break;
+            ready = static_cast<int>(i & 1u);
+            changed.notify_all();
+        }
+        std::unique_lock<std::mutex> lock(mutex);
+        changed.wait(lock, [&] { return ready < 0; });
+    }
+    if (writeError) std::rethrow_exception(writeError);
+}
 }  // namespace
 void save(const std::string& path, CaptureJob& job,
           const std::function<void(size_t, std::vector<uint8_t>&)>& fillFrame) {
     std::vector<uint8_t> buffer;
     save(path, job, std::function<std::vector<uint8_t>(size_t)>{}, &fillFrame, &buffer);
 }
+void saveOverlapped(const std::string& path, CaptureJob& job,
+                    const std::function<void(size_t, std::vector<uint8_t>&)>& fillFrame) {
+    save(path, job, std::function<std::vector<uint8_t>(size_t)>{}, &fillFrame, nullptr, true);
+}
+void saveOverlappedSlots(const std::string& path, CaptureJob& job, const FrameSlotFill& fillSlot) {
+    save(path, job, std::function<std::vector<uint8_t>(size_t)>{}, nullptr, nullptr, true, &fillSlot);
+}
 void save(const std::string& path, CaptureJob& job, const std::function<std::vector<uint8_t>(size_t)>& readFrame) {
     save(path, job, readFrame, nullptr, nullptr);
 }
 namespace {
 void save(const std::string& path, CaptureJob& job, const std::function<std::vector<uint8_t>(size_t)>& readFrame,
-          const std::function<void(size_t, std::vector<uint8_t>&)>* fillFrame, std::vector<uint8_t>* buffer) {
+          const std::function<void(size_t, std::vector<uint8_t>&)>* fillFrame, std::vector<uint8_t>* buffer,
+          bool overlapWrites, const FrameSlotFill* fillSlot) {
     const uint64_t n = payloadSize(job);
     const auto dir = std::filesystem::path(path).parent_path();
     std::filesystem::create_directories(dir);
@@ -620,7 +699,18 @@ void save(const std::string& path, CaptureJob& job, const std::function<std::vec
         w(version);
         writeHeader(w, job);
         const size_t count = job.multiframe ? job.metadata.size() : 1;
-        for (size_t i = 0; i < count; ++i) {
+        if (overlapWrites && fillSlot) {
+            writeFramesOverlapped(stream, count, n, *fillSlot);
+        } else if (overlapWrites && fillFrame) {
+            // The caller fills vectors: two of them stand for the slots.
+            std::array<std::vector<uint8_t>, 2> buffers;
+            writeFramesOverlapped(stream, count, n, [&](size_t i, unsigned slot) -> const uint8_t* {
+                auto& pixels = buffers[slot];
+                (*fillFrame)(i, pixels);
+                return pixels.size() == n ? pixels.data() : nullptr;
+            });
+        }
+        for (size_t i = 0; i < count && !overlapWrites; ++i) {
             if (fillFrame) {
                 buffer->resize(n);
                 (*fillFrame)(i, *buffer);
@@ -659,6 +749,34 @@ CaptureJob load(const std::string& path,
     return loadImpl(path, consume, nullptr);
 }
 CaptureJob loadHeader(const std::string& path, uint64_t& framesOffset) { return loadImpl(path, {}, &framesOffset); }
+std::function<void(std::size_t, std::vector<uint8_t>&)> journalFrameReader(const std::string& path) {
+    struct State {
+        std::string path;
+        std::mutex mutex;
+        std::ifstream file;
+        uint64_t offset = 0, bytes = 0;
+        std::size_t frames = 0;
+        bool opened = false;
+    };
+    auto state = std::make_shared<State>();
+    state->path = path;
+    return [state](std::size_t i, std::vector<uint8_t>& pixels) {
+        std::lock_guard<std::mutex> lock(state->mutex);
+        if (!state->opened) {
+            const auto header = loadHeader(state->path, state->offset);
+            state->bytes = uint64_t(header.frame.width) * header.frame.height * sizeof(uint16_t);
+            state->frames = header.multiframe ? header.metadata.size() : 1;
+            state->file.open(state->path, std::ios::binary);
+            if (!state->file) throw std::runtime_error("capture_job_open_failed");
+            state->opened = true;
+        }
+        if (i >= state->frames) throw std::out_of_range("capture_job_frame_index");
+        pixels.resize(static_cast<std::size_t>(state->bytes));
+        state->file.seekg(std::streamoff(state->offset + i * state->bytes));
+        state->file.read(reinterpret_cast<char*>(pixels.data()), std::streamsize(state->bytes));
+        if (!state->file) throw std::runtime_error("capture_job_frame_read_failed");
+    };
+}
 namespace {
 CaptureJob loadImpl(const std::string& path,
                     const std::function<void(CaptureJob&, size_t, const std::vector<uint8_t>&)>& consume,

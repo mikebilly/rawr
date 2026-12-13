@@ -63,7 +63,11 @@ internal fun CompactFocusButton(state: CaptureUiState, dispatch: CaptureDispatch
         else (0 until barSteps).map { ExposureFormat.formatFocusDistance(ladder.dioptersOf(it / (barSteps - 1f))) }
     }
     val barIndex = (state.focus.mfNormalized * (barSteps - 1)).let { kotlin.math.round(it).toInt() }.coerceIn(0, barSteps - 1)
-    androidx.compose.runtime.SideEffect { SliderBar.sync(CaptureTestTags.COMPACT_FOCUS, barIndex) }
+    // Rawr 17U fork: in AF the tape's mark follows the distance the autofocus is at (it stayed on the manual position,
+    // at infinity, while the value beside it moved; Paulo's video, Dec 6).
+    val shownIndex = if (mode == FocusMode.Mf || ladder == null) barIndex
+        else (ladder.normalizedOf(seedDiopters) * (barSteps - 1)).let { kotlin.math.round(it).toInt() }.coerceIn(0, barSteps - 1)
+    androidx.compose.runtime.SideEffect { SliderBar.sync(CaptureTestTags.COMPACT_FOCUS, shownIndex) }
     fun openBar() {
         val l = ladder ?: return
         SliderBar.toggle(
@@ -99,7 +103,7 @@ internal fun CompactFocusButton(state: CaptureUiState, dispatch: CaptureDispatch
         modifier = modifier
             .then(if (ladder == null) Modifier.graphicsLayer(alpha = .45f) else Modifier)
             .pointerInput(state.capabilities.tapAfSupported) {
-                detectTapGestures(
+                detectTapsNoDoubleTapWait(
                     onTap = {
                         if (!dragging && ladder != null && CapturePalette.tapSliderBar) {
                             haptics.selection()
@@ -113,7 +117,7 @@ internal fun CompactFocusButton(state: CaptureUiState, dispatch: CaptureDispatch
                         }
                     },
                     onLongPress = {
-                        if (dragging) return@detectTapGestures
+                        if (dragging) return@detectTapsNoDoubleTapWait
                         haptics.longPress()
                         if (latestMode == FocusMode.Af && state.capabilities.tapAfSupported) {
                             dispatch(SetFocusMode(FocusMode.AfLock))

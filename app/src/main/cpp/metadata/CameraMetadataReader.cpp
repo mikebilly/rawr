@@ -200,6 +200,9 @@ std::optional<CameraContextMetadata> readCameraContextMetadata(const ACameraMeta
         out.hasFlashInfoAvailable = true;
         out.flashInfoAvailable = flashAvailable->data.u8[0] != 0;
     }
+    if (const auto strength = entry(characteristics, ACAMERA_FLASH_INFO_STRENGTH_MAXIMUM_LEVEL);
+        strength && strength->data.i32 && strength->count >= 1)
+        out.flashStrengthMaxLevel = strength->data.i32[0];
 
     out.color.referenceIlluminant1 = illuminant(characteristics, ACAMERA_SENSOR_REFERENCE_ILLUMINANT1);
     out.color.referenceIlluminant2 = illuminant(characteristics, ACAMERA_SENSOR_REFERENCE_ILLUMINANT2);
@@ -298,6 +301,9 @@ std::optional<FrameMetadataSnapshot> readFrameMetadataSnapshot(const ACameraMeta
     if (const auto exposure = entry(result, ACAMERA_SENSOR_EXPOSURE_TIME);
         exposure && exposure->data.i64 && exposure->count >= 1)
         out.exposureTimeNs = exposure->data.i64[0];
+    if (const auto skew = entry(result, ACAMERA_SENSOR_ROLLING_SHUTTER_SKEW);
+        skew && skew->data.i64 && skew->count >= 1 && skew->data.i64[0] > 0)
+        out.rollingShutterSkewNs = skew->data.i64[0];
     if (const auto sensitivity = entry(result, ACAMERA_SENSOR_SENSITIVITY);
         sensitivity && sensitivity->data.i32 && sensitivity->count >= 1)
         out.sensitivity = sensitivity->data.i32[0];
@@ -308,6 +314,8 @@ std::optional<FrameMetadataSnapshot> readFrameMetadataSnapshot(const ACameraMeta
     if (const auto focus = entry(result, ACAMERA_LENS_FOCUS_DISTANCE); focus && focus->data.f && focus->count)
         out.focusDistanceDiopters = focus->data.f[0];
     out.flashState = firstU8(result, ACAMERA_FLASH_STATE, -1);
+    out.flashMode = firstU8(result, ACAMERA_FLASH_MODE, -1);
+    out.captureIntent = firstU8(result, ACAMERA_CONTROL_CAPTURE_INTENT, -1);
     if (const auto hotPixels = entry(result, ACAMERA_STATISTICS_HOT_PIXEL_MAP);
         hotPixels && hotPixels->data.i32 && hotPixels->count >= 2) {
         // int32[2*n] flat x,y pairs. Cap to bound memory on buggy HALs.

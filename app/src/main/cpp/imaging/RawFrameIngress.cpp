@@ -9,9 +9,11 @@
 #include <utility>
 
 #include "imaging/FrameLimits.h"
+#include "imaging/Raw16CpuSnapshot.h"
 #ifdef __ANDROID__
 #include "imaging/LoficGrab.h"
 #include "imaging/RawPixelSource.h"
+#include "video/RawVideoWriter.h"
 #endif
 
 namespace rawrcam::imaging {
@@ -173,6 +175,17 @@ void RawFrameIngress::drainLocked(AImageReader* reader) {
         // The LOFIC lens's rows (module check, LoficModule.watch), every 90th frame: the Long is unpacked on the GPU,
         // so the CPU upload that counted them no longer sees it.
         else if (LoficGrab::instance().active() && (loficRowsCounter_++ % 90u) == 0u) offerLoficLong(image, ahb, fenceFd, -1);
+        // Rawr 17U fork: RAW video copies every frame here, in sensor order, before the viewfinder takes it.
+        if (video::RawVideoWriter::instance().active())
+            video::RawVideoWriter::instance().offerFrame(image, ahb, fenceFd, timestamp);
+        // Rawr 17U fork: RAW video above 30 fps - the viewfinder takes every other frame (debug.rawr.rawvideo.vfskip) (half its GPU and memory work;
+        // the camera missed frames while both took 60 fps), the recorder every frame.
+        if (video::RawVideoWriter::instance().active() && video::RawVideoWriter::instance().viewfinderEvery() > 1 &&
+            (rawVideoViewfinderSkip_++ % video::RawVideoWriter::instance().viewfinderEvery()) != 0u) {
+            if (fenceFd >= 0) close(fenceFd);
+            AImage_delete(image);
+            continue;
+        }
 #endif
         if (frameCallback_) {
             frameCallback_(AcquiredRawFrame{image, ahb, fenceFd, static_cast<uint64_t>(timestamp), generation_});
@@ -249,7 +262,16 @@ void RawFrameIngress::logImageDescription(AImage* image) {
     LOGI("%s", d.str().c_str());
     if (diagnostic_) diagnostic_(d.str());
 
-    if (planesStatus == AMEDIA_OK && planes > 0) {
+    AHardwareBuffer* buffer = nullptr;
+    // The reader's own usage decides: the buffers it hands out carry extra usage bits (0x20103) that claim CPU read.
+    const bool readerCpuReadable = (usage_ & AHARDWAREBUFFER_USAGE_CPU_READ_MASK) != 0;
+    if (planesStatus == AMEDIA_OK && planes > 0 &&
+        (!readerCpuReadable || AImage_getHardwareBuffer(image, &buffer) != AMEDIA_OK || !bufferCpuReadable(buffer))) {
+        // The reader has no CPU read usage: the plane queries would only fail (and log an NDK error per frame).
+        const std::string skipped = "RAW_AIMAGE_PLANE skipped=no_cpu_read_usage planes=" + std::to_string(planes);
+        LOGI("%s", skipped.c_str());
+        if (diagnostic_) diagnostic_(skipped);
+    } else if (planesStatus == AMEDIA_OK && planes > 0) {
         for (int32_t i = 0; i < planes; ++i) {
             int32_t rowStride = 0;
             int32_t pixelStride = 0;

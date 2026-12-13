@@ -10,7 +10,7 @@ layout(std140, set = 0, binding = 4) uniform CombinedParams {
     uvec4 meta0;  // x raw flags (bit0 highlight), y width, z height, w false-color rangeCount
     uvec4 meta1;  // x focus enabled, y false-color enabled, z tonemap-shadow enabled, w reserved
     vec4 focusColor;
-    vec4 focusControls;  // sensitivity, absoluteNoiseFloor, normalizationFloor, unused
+    vec4 focusControls;  // sensitivity, absoluteNoiseFloor, normalizationFloor, detailScale (from apos-fandango's rawr-xiaomi14u)
     vec4 highlightColors[3];
     vec4 shadowControls;  // shadowsUI, blacksUI, thresholdIre, stripePeriod
     vec4 shadowColorA;
@@ -76,7 +76,7 @@ float focusScoreAt(int x, int y) {
     float localMean = (abs(n00) + abs(n01) + abs(n02) + abs(n10) + abs(c) + abs(n12) + abs(n20) + abs(n21) + abs(n22));
     localMean *= 1.0 / 9.0;
     float floorv = max(pc.focusControls.y, 0.0) * (1.0 + 0.5 * sqrt(max(localMean, 0.0)));
-    return max(0.0, hf - floorv) / (localMean + max(pc.focusControls.z, 1e-6));
+    return max(0.0, hf - floorv) / (localMean + max(pc.focusControls.z, 1e-6)) * max(pc.focusControls.w, 1.0);
 }
 
 float focusAlphaFromScore(float score) {

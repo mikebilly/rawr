@@ -4,6 +4,8 @@ import kotlin.math.PI
 import kotlin.math.cos
 import kotlin.math.sin
 import kotlin.test.*
+import com.rawr.camera.ui.viewfinder.LevelReading
+import com.rawr.camera.ui.viewfinder.LevelTracker
 
 class LevelTrackerTest {
     private fun settled(x: Float, y: Float, z: Float, tracker: LevelTracker = LevelTracker()): LevelReading {

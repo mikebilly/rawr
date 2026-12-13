@@ -18,6 +18,7 @@ inline void invalidateFocus(CameraControlState& state) {
     state.focusObservedAtMs = 0;
     state.focusTriggerTimestampNs = 0;
     state.afState.reset();
+    state.afLockHoldDiopters.reset();
 }
 inline bool stillFocusReady(const CameraControlState& state, int64_t nowMs) {
     if (!state.capabilities.manualFocusSupported) return state.capabilities.minimumFocusDistance == 0;  // fixed lens

@@ -27,6 +27,9 @@ struct DngCaptureContext {
     // Owned destination; moves to DngCaptureWriter, which closes it on every outcome.
     OutputFd outputFd;
     int deviceRotationDegrees = 0;    // physical device rotation: 0/90/180/270
+    // Rawr 17U fork: digital zoom at the shutter (camera/DigitalZoom.h). The DNG stays the whole frame, with no
+    // crop; only its EXIF DigitalZoomRatio records the zoom. 1 = none.
+    float digitalZoom = 1.0f;
     int64_t wallClockUnixMillis = 0;  // shutter-request wall clock
     int16_t utcOffsetMinutes = 0;
     std::string deviceMake;

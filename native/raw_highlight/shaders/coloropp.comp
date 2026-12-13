@@ -70,7 +70,8 @@ void storeWhiteBalanced(ivec2 xy, vec3 preWb, float alpha) {
 float shadingAt(ivec2 xy) {
     // 8.8 fixed point from 256 up (a fractional reduction): the even site of the 2x2 cell keeps
     // one CFA channel per pixel, as the 2x reduction's even sites do.
-    ivec2 sensorXY = p.sensorScale >= 256u
+    // 1 and 2: integer scales; above: 8.8 fixed point (a fractional scale, below 1 with the video digital zoom).
+    ivec2 sensorXY = p.sensorScale > 2u
                          ? (ivec2(p.cropX, p.cropY) + ((xy * int(p.sensorScale)) >> 8)) & ~1
                          : ivec2(p.cropX, p.cropY) + xy * int(p.sensorScale);
     int c = rawrCfaChannelAt(p.cfaPattern, sensorXY);

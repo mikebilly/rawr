@@ -36,6 +36,11 @@ internal fun LensAndDcpSelector(
             if (grouped) LensGroupSelector(state, dispatch, Modifier, enabled, onOpenLensSettings)
             else LensSelector(state, dispatch, Modifier, enabled, onOpenLensSettings)
         }
+        // Rawr 17U fork, U6: held sideways, the camera switch ends the row (the row shows one side's lenses).
+        if (grouped && lensSideSplit(state)) {
+            Spacer(Modifier.width(6.dp))
+            CameraSideSwitch(state, dispatch, enabled)
+        }
         if (dcp != null && dcp.profiles.isNotEmpty()) {
             Box(Modifier.widthIn(max = 136.dp)) {
                 var expanded by remember(dcp.lensId, enabled) { mutableStateOf(false) }

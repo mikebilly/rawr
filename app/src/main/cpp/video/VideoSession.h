@@ -118,6 +118,14 @@ class VideoSession final {
     // transition mutex when the camera is configured; recordings and the
     // prewarm crop inside it, and Open Gate records just this area.
     void setKeptArea(const VideoKeptArea& kept) noexcept { kept_ = kept; }
+    // Rawr 17U fork, lens switch while recording. The active lens's sensor orientation, set with the kept area when
+    // the camera is configured; start() latches it as the recording's. A lens turned 180 degrees from it (front vs
+    // back) is turned back in the recorder (both mirror bits), and the viewfinder shows the recording as it began.
+    void setSensorOrientation(int degrees) noexcept { sensorOrientation_ = ((degrees % 360) + 360) % 360; }
+    int monitorOrientation(int current) const noexcept { return ready() ? recordingOrientation_ : current; }
+    // Rebuilds the RAW stage for the new lens while recording (no-op when idle or unchanged). False, with the
+    // reason in the log, when the new lens cannot fill the recording (its frames are then left out).
+    bool switchLens(uint32_t rawWidth, uint32_t rawHeight);
     // Aspect crop (num:den, 0:0 = none) and the 2x halving the prewarm applies
     // to its base size, resolved when it runs so a lens change never leaves a
     // stale size. Same rule as SessionEngine::videoFrameLocked. Transition mutex.
@@ -133,6 +141,9 @@ class VideoSession final {
     VkSemaphore available(uint32_t frameSlot) const { return output_.available(frameSlot); }
     VkSemaphore rendered(uint32_t frameSlot) const { return output_.rendered(frameSlot); }
     VkResult present(VkQueue queue, uint32_t frameSlot, uint32_t imageIndex, uint64_t presentTimeNs);
+    bool cancel(VkQueue queue, uint32_t imageIndex) { return output_.cancel(queue, imageIndex); }
+    bool yuvOutput() const noexcept { return output_.yuv(); }
+    bool stabilizerWarpPossible() const noexcept { return recorder_.stabilizerWarpPossible(); }
     bool stampsPresentTime() const noexcept { return output_.stampsPresentTime(); }
     int64_t startedAtNs() const noexcept { return output_.startedAtNs(); }
     // Average GPU ms per recording stage since start(), as a JSON object.
@@ -144,6 +155,12 @@ class VideoSession final {
    private:
     std::optional<rawrcam::geometry::LensDistortionModel> lensDistortion_;
     uint32_t lensMirror_ = 0;
+    int sensorOrientation_ = 90;
+    int recordingOrientation_ = 90;
+    // Mirror bits that turn the active lens's frames to the recording's orientation (3 = 180 degrees).
+    uint32_t orientationMirror() const noexcept {
+        return ((sensorOrientation_ - recordingOrientation_ + 360) % 360) == 180 ? 3u : 0u;
+    }
     VideoKeptArea kept_{};
     uint32_t aspectNum_ = 0, aspectDen_ = 0;
     bool aspectHalve_ = false;

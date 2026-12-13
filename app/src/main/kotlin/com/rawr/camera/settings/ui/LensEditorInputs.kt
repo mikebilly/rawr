@@ -1,5 +1,6 @@
 package com.rawr.camera.settings.ui
 
+import com.rawr.camera.i18n.tr
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.compose.foundation.clickable
@@ -151,7 +152,7 @@ internal fun CompactInput(
                 contentAlignment = Alignment.CenterEnd
             ) {
                 if (text.isEmpty()) {
-                    Text(placeholder, style = MaterialTheme.typography.bodyMedium, color = colors.onSurfaceVariant)
+                    Text(tr(placeholder), style = MaterialTheme.typography.bodyMedium, color = colors.onSurfaceVariant)
                 }
                 inner()
             }

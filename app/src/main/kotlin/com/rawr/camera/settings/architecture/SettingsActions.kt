@@ -67,6 +67,8 @@ data class SetCaptureControlLayout(val layout: CaptureControlLayout) : SettingsA
 data class SetGridMode(val value: GridMode) : SettingsApplicationAction
 
 data class SetViewfinderDivisor(val divisor: Int) : SettingsApplicationAction
+/** Rawr 17U fork: the Video viewfinder's resolution. */
+data class SetVideoViewfinderDivisor(val divisor: Int) : SettingsApplicationAction
 
 data class SetLensBarGrouping(val value: LensBarGrouping) : SettingsApplicationAction
 
@@ -340,6 +342,9 @@ data class SetMultiframeChromaDenoise(val enabled: Boolean) : SettingsApplicatio
 
 data class SetMultiframeRextureNativeRgb(val enabled: Boolean) : SettingsApplicationAction
 data class SetMultiframeRextureDetailRestore(val enabled: Boolean) : SettingsApplicationAction
+data class SetMultiframeRextureGrain(val value: MultiframeRextureGrain) : SettingsApplicationAction
+data class SetMultiframeRextureLongFrame(val enabled: Boolean) : SettingsApplicationAction
+data class SetMultiframeCpuAlign(val value: MultiframeCpuAlign) : SettingsApplicationAction
 
 data class SetMultiframeNumericValue(val parameter: MultiframeNumericParameter, val value: Float) :
     SettingsApplicationAction

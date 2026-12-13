@@ -1,8 +1,8 @@
 #version 450
 #extension GL_GOOGLE_include_directive : enable
 // Rexture frame preparation: the one pass that reads a raw frame (base or companion).
-// One workgroup = a 16 x 16 tile of half-resolution guide positions = a 32 x 32 raw block. From a single 43 x 43
-// normalised raw tile in shared memory it writes
+// At the default workgroup size, 16 x 16 guide positions cover 32 x 32 raw pixels.
+// From a single 44 x 44 normalised raw tile in shared memory the workgroup writes
 //   l3   alignment guide, full resolution: normalised raw -> separable [1 4 6 4 1]/16 (local5, edge clamp)
 //   l2   VALID Gaussian (sigma 1, 9 taps) of l3, decimated by 2
 //   mean / var   3x3 mean and variance (edge clamp) of the linear half-resolution R / mean-G / B guide
@@ -35,11 +35,18 @@ layout(push_constant) uniform P {
 p;
 
 const int PG = RX_PG, NT = RX_PG * RX_PG;
-const int RAW_T = 2 * PG + 11, L3_T = 2 * PG + 7, G_T = PG + 2;   // raw tile (local5 + Gaussian apron), l3 tile, guide tile
-shared float sA[RAW_T * RAW_T];   // normalised raw tile, later the l3 tile (39 x 39)
-shared float sB[RAW_T * L3_T];    // horizontal local5, later the vertical Gaussian pass (PG x L3_T)
-shared vec3 sG[G_T * G_T];        // guide R, G, B at guide positions g0 - 1 .. g0 + 16
-shared float sGrey[G_T * G_T];    // GAT grey at the same positions (base only)
+// Shared vectors hold one 2x2 raster block in row-major order: (00, 10, 01, 11).
+// In each dimension, the 9-tap Gaussian needs four extra L3 blocks and the 5-tap filter needs two more raw blocks.
+const int RAW_BLOCKS = PG + 6, L3_BLOCKS = PG + 4;
+const int G_T = PG + 2;
+shared vec4 sRawL3[RAW_BLOCKS * RAW_BLOCKS];    // raw blocks, then the filtered level-3 blocks
+shared vec4 sFilter[RAW_BLOCKS * L3_BLOCKS];    // horizontal local5, then pairs of vertical Gaussian sums
+shared vec4 sGuide[G_T * G_T];                  // (R, G, B, base-only GAT grey)
+
+float normalizedRaw(ivec2 q, ivec2 size) {
+    q = clamp(q, ivec2(0), size - 1);
+    return p.gain * rxNormFromRaw(float(imageLoad(rawU16, q).x), q, p.black, p.white);
+}
 
 float gat(float x) {
     float a = p.alpha;
@@ -54,72 +61,68 @@ void main() {
     const ivec2 rawSize = ivec2(p.w, p.h);
     const ivec2 rt0 = 2 * g0 - 2;                         // raw coordinate of tile (0, 0)
 
-    // (A) normalised raw tile
-    for (int y = tid2.y; y < RAW_T; y += PG)
-        for (int x = tid2.x; x < RAW_T; x += PG) {
-            ivec2 qc = clamp(rt0 + ivec2(x, y), ivec2(0), rawSize - 1);
-            sA[y * RAW_T + x] = p.gain * rxNormFromRaw(float(imageLoad(rawU16, qc).x), qc, p.black, p.white);
-        }
+    for (int i = tid; i < RAW_BLOCKS * RAW_BLOCKS; i += NT) {
+        ivec2 q = rt0 + 2 * ivec2(i % RAW_BLOCKS, i / RAW_BLOCKS);
+        sRawL3[i] = vec4(normalizedRaw(q, rawSize), normalizedRaw(q + ivec2(1, 0), rawSize),
+                         normalizedRaw(q + ivec2(0, 1), rawSize), normalizedRaw(q + 1, rawSize));
+    }
     barrier();
 
-    // (B) guide planes and grey from the raw tile; horizontal local5 into sB
     const ivec2 red = rxRedOffset(p.cfa);
-    const ivec2 blue = ivec2(1) - red;
-    for (int gy = tid2.y; gy < G_T; gy += PG)
-      for (int gx = tid2.x; gx < G_T; gx += PG) {
-        const int i = gy * G_T + gx;
-        ivec2 gq = clamp(g0 - 1 + ivec2(gx, gy), ivec2(0), gSize - 1);
-        ivec2 t = 2 * gq - rt0;                           // tile coordinate of the quad's (0, 0) sample
-        float r = sA[(t.y + red.y) * RAW_T + t.x + red.x];
-        float b = sA[(t.y + blue.y) * RAW_T + t.x + blue.x];
-        float g1 = sA[(t.y + red.y) * RAW_T + t.x + blue.x];
-        float g2 = sA[(t.y + blue.y) * RAW_T + t.x + red.x];
-        sG[i] = vec3(r, 0.5 * (g1 + g2), b);
-        if (p.isBase != 0) {
-            float s00 = sA[t.y * RAW_T + t.x], s01 = sA[t.y * RAW_T + t.x + 1];
-            float s10 = sA[(t.y + 1) * RAW_T + t.x], s11 = sA[(t.y + 1) * RAW_T + t.x + 1];
-            sGrey[i] = 0.25 * (gat(s00) + gat(s01) + gat(s10) + gat(s11));
-        }
+    const int redIndex = 2 * red.y + red.x;
+    for (int i = tid; i < G_T * G_T; i += NT) {
+        ivec2 origin = g0 - 1;
+        ivec2 g = clamp(origin + ivec2(i % G_T, i / G_T), ivec2(0), gSize - 1) - origin;
+        vec4 raw = sRawL3[g.y * RAW_BLOCKS + g.x];
+        float grey = 0.0;
+        if (p.isBase != 0) grey = 0.25 * (gat(raw.x) + gat(raw.y) + gat(raw.z) + gat(raw.w));
+        // Flipping the column or row bit of the red site selects the two greens. Flipping both selects blue.
+        sGuide[i] = vec4(raw[redIndex], 0.5 * (raw[redIndex ^ 1] + raw[redIndex ^ 2]), raw[redIndex ^ 3], grey);
     }
-    for (int r = tid2.y; r < RAW_T; r += PG)
-        for (int c = tid2.x; c < L3_T; c += PG) {
-            const int o = r * RAW_T + c;
-            sB[r * L3_T + c] = (sA[o] + 4.0 * sA[o + 1] + 6.0 * sA[o + 2] + 4.0 * sA[o + 3] + sA[o + 4]) * 0.0625;
-        }
+    // Apply [1 4 6 4 1]/16 to four pixels at a time, keeping each pixel's tap order.
+    for (int i = tid; i < RAW_BLOCKS * L3_BLOCKS; i += NT) {
+        int src = (i / L3_BLOCKS) * RAW_BLOCKS + i % L3_BLOCKS;
+        vec4 a = sRawL3[src], b = sRawL3[src + 1], c = sRawL3[src + 2];
+        sFilter[i] = (a + 4.0 * vec4(a.y, b.x, a.w, b.z) + 6.0 * b + 4.0 * vec4(b.y, c.x, b.w, c.z) + c) * 0.0625;
+    }
     barrier();
-
-    // (C) vertical local5: the l3 tile (overwrites sA; its last read was above)
-    for (int r = tid2.y; r < L3_T; r += PG)
-        for (int c = tid2.x; c < L3_T; c += PG)
-            sA[r * L3_T + c] = (sB[r * L3_T + c] + 4.0 * sB[(r + 1) * L3_T + c] + 6.0 * sB[(r + 2) * L3_T + c] +
-                                4.0 * sB[(r + 3) * L3_T + c] + sB[(r + 4) * L3_T + c]) * 0.0625;
-    barrier();
-
-    // (D) l3 store (the 32 x 32 block of this tile) and the vertical Gaussian pass of l2
-    for (int dy = 0; dy < 2 * PG; dy += PG)
-        for (int dx = 0; dx < 2 * PG; dx += PG) {
-            ivec2 q = 2 * g0 + tid2 + ivec2(dx, dy);
-            if (q.x < p.w && q.y < p.h) imageStore(l3Out, q, vec4(sA[(tid2.y + dy) * L3_T + tid2.x + dx]));
-        }
-    for (int c = tid2.x; c < L3_T; c += PG) {   // vertical Gaussian pass: one row of the PG x L3_T tile per thread row
-        float acc = 0.0;
-        for (int a = 0; a < 9; ++a) acc += RX_K2[a] * sA[(2 * tid2.y + a) * L3_T + c];
-        sB[tid2.y * L3_T + c] = acc;
+    for (int i = tid; i < L3_BLOCKS * L3_BLOCKS; i += NT) {
+        vec4 a = sFilter[i], b = sFilter[i + L3_BLOCKS], c = sFilter[i + 2 * L3_BLOCKS];
+        sRawL3[i] = (a + 4.0 * vec4(a.zw, b.xy) + 6.0 * b + 4.0 * vec4(b.zw, c.xy) + c) * 0.0625;
     }
     barrier();
 
-    // (E) horizontal Gaussian pass, mean / variance, tensor
     const ivec2 gq = g0 + tid2;
+    if (gq.x < gSize.x && gq.y < gSize.y) {
+        // RAW dimensions are even, so an in-bounds guide position owns all four output pixels.
+        ivec2 q = 2 * gq;
+        vec4 v = sRawL3[tid2.y * L3_BLOCKS + tid2.x];
+        imageStore(l3Out, q, vec4(v.x));
+        imageStore(l3Out, q + ivec2(1, 0), vec4(v.y));
+        imageStore(l3Out, q + ivec2(0, 1), vec4(v.z));
+        imageStore(l3Out, q + 1, vec4(v.w));
+    }
+    // Vertical Gaussian: two adjacent columns share a block. Accumulate all nine taps in order.
+    for (int i = tid; i < PG * L3_BLOCKS; i += NT) {
+        vec2 acc = vec2(0.0);
+        for (int k = 0; k < 9; ++k) {
+            vec4 block = sRawL3[i + (k / 2) * L3_BLOCKS];
+            acc += RX_K2[k] * ((k % 2 == 0) ? block.xy : block.zw);
+        }
+        sFilter[i].xy = acc;
+    }
+    barrier();
     if (gq.x < p.l2w && gq.y < p.l2h) {
+        int start = tid2.y * L3_BLOCKS + tid2.x;
         float acc = 0.0;
-        for (int b = 0; b < 9; ++b) acc += RX_K2[b] * sB[tid2.y * L3_T + 2 * tid2.x + b];
+        for (int k = 0; k < 9; ++k) acc += RX_K2[k] * sFilter[start + k / 2][k % 2];
         imageStore(l2Out, gq, vec4(acc));
     }
     if (gq.x < gSize.x && gq.y < gSize.y) {
         vec3 s = vec3(0.0), ss = vec3(0.0);
         for (int dy = 0; dy < 3; ++dy)
             for (int dx = 0; dx < 3; ++dx) {
-                vec3 v = sG[(tid2.y + dy) * G_T + tid2.x + dx];
+                vec3 v = sGuide[(tid2.y + dy) * G_T + tid2.x + dx].xyz;
                 s += v;
                 ss += v * v;
             }
@@ -134,8 +137,8 @@ void main() {
                 vec3 e = vec3(0.0);
                 if (z.x >= 0 && z.y >= 0 && z.x < gSize.x - 1 && z.y < gSize.y - 1) {
                     ivec2 l = z - (g0 - 1);                  // index into the 18 x 18 grey tile
-                    float A = sGrey[l.y * G_T + l.x], B = sGrey[l.y * G_T + l.x + 1];
-                    float C = sGrey[(l.y + 1) * G_T + l.x], D = sGrey[(l.y + 1) * G_T + l.x + 1];
+                    float A = sGuide[l.y * G_T + l.x].w, B = sGuide[l.y * G_T + l.x + 1].w;
+                    float C = sGuide[(l.y + 1) * G_T + l.x].w, D = sGuide[(l.y + 1) * G_T + l.x + 1].w;
                     float gx = 0.25 * (-A + B - C + D), gy = 0.25 * (-A - B + C + D);
                     e = vec3(gx * gx, gx * gy, gy * gy);
                 }

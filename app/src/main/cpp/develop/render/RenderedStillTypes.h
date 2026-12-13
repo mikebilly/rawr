@@ -6,10 +6,12 @@
 
 #include <array>
 #include <cstdint>
+#include <optional>
 #include <string>
 
 #include "develop/highlight/LensShadingMapSnapshot.h"
 #include "color/DcpProfile.h"
+#include "color/UltraHdrParams.h"
 #include "tonemap/ColorRenderProfile.h"
 
 struct AAssetManager;
@@ -75,6 +77,9 @@ struct RenderedStillContext {
     // Colour thresholds from the noise model (x this factor) with the garrote shrink; 0 = BayesShrink (single-frame).
     float denoiseNoiseThresholdUv = 0.0f;
     bool denoiseGarrote = false;
+    // The render input carries lensShading (multiframe: applied by the merge output's prepare stage), so the denoise
+    // scales its noise model by the shading gain (DenoiseRequest::shadingAwareNoise); multiframe chroma sets it.
+    bool denoiseShadingAware = false;
     // Normalized-domain noise model (green): variance = a*x + b, resolved
     // from the frame SENSOR_NOISE_PROFILE with the demosaic normalization.
     float denoiseNoiseA = 0.0f;
@@ -128,6 +133,7 @@ struct RenderedStillContext {
     // the tonemap/film output (SDR base) in the same command buffer.
     // Disabled by default; preview never allocates map resources.
     bool ultraHdrEnabled = false;
+    std::optional<color::UltraHdrParams> gainMapFitParams;
     gainmap::GainmapParams gainmapParams{};
     // Calibrated camera->linear-sRGB (row-major) for the HDR input. The
     // gainmap default is AP1->sRGB, which only fits an AP1 working space;
@@ -137,7 +143,19 @@ struct RenderedStillContext {
     bool hasGainmapCst = false;
 };
 
+// The Inpaint Opposed SDR tone tap is read only by the Existing render
+// transform's tone input and by film. DCP edits that copy too, but only for
+// those readers. Without them the post-demosaic stage skips the tap, and DCP
+// (seeing one image) skips its second pass.
+inline bool sdrToneTapUnused(const RenderedStillContext& rendered) noexcept {
+    if (rendered.filmEnabled) return false;
+    tonemap::TonemapParams params = rendered.tonemapParams;
+    tonemap_integration::applyRenderProfile(rendered.colorRenderProfile, params);
+    return params.renderTransform != tonemap::RenderTransform::Existing;
+}
+
 struct RenderedStillCompletion {
+    std::optional<color::GainMapFitResult> fittedGainMap;
     uint64_t requestId = 0;
     bool success = false;
     std::string error;

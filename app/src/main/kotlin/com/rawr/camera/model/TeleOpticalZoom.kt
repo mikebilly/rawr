@@ -77,6 +77,16 @@ object TeleOpticalZoom {
             (com.rawr.camera.lofic.LoficLensSwitch.enabled || !com.rawr.camera.lofic.LoficLensSwitch.isLoficLens(it.id))
     }
 
+    /**
+     * Rawr 17U fork: the lens's zoom against the 1x (23 mm), as the stock camera counts it: the name's first word
+     * ("0.6 Normal", "3.2x 50MP"), or the focal length in use on a lens that moves the tele's optics. Null when the
+     * name holds no zoom (the front lenses).
+     */
+    fun zoomBase(lens: LensCapability, mm: Int): Double? =
+        if (supports(lens)) mm / 23.4
+        else (lens.id.substringBefore(' ').removeSuffix("x").toDoubleOrNull()
+            ?: lens.displayName.trim().substringBefore(' ').removeSuffix("x").toDoubleOrNull())?.takeIf { it > 0.0 }
+
     /** "4.3x DCG" shown as "3.6x DCG" at 85 mm on a lens that moves the optics. */
     fun displayName(lens: LensCapability, mm: Int): String =
         if (!supports(lens)) lens.displayName

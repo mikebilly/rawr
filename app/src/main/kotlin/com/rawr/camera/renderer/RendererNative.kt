@@ -15,5 +15,7 @@ internal object RendererNative {
     external fun progress(id: Long): Int
     external fun cancel(id: Long)
     external fun close(id: Long)
+    /** Rawr 17U fork: Linear DNG of the recipe's demosaic into [fd]; "" on success, "cancelled", or the error. */
+    external fun linearDng(id: Long, recipe: String, fd: Int, wallClockMillis: Long, utcOffsetMinutes: Int): String
     external fun materialize(path: String, fd: Int, files: String, library: String, assets: AssetManager)
 }

@@ -34,9 +34,11 @@ inline std::optional<std::array<int32_t, 2>> cameraTargetFpsRange(const CameraCo
     const auto& caps = state.capabilities;
     // Idle video mode above 30 fps runs the viewfinder at the recording rate:
     // the sensor then stays in the same readout mode when recording starts
-    // (no reframe, no restart drops). 30 fps and below keep the AE range.
+    // (no reframe, no restart drops). Rawr 17U fork: at 30 fps and below too: going from the AE range to the
+    // fixed one at the press stopped the 17U's camera for about 270 ms, which an encoder prepared while
+    // framing (DV, APV) recorded as a 7-8 frame gap. The viewfinder then shows the recording's frame rate.
     const auto previewFps = cameraVideoPreviewFps(state);
-    if (state.videoMode && previewFps > 30 &&
+    if (state.videoMode && previewFps > 0 &&
         std::any_of(caps.aeTargetFpsRanges.begin(), caps.aeTargetFpsRanges.end(), [&](const auto& range) {
             return range[0] == previewFps && range[1] == previewFps;
         }))

@@ -28,10 +28,13 @@ class VideoProcessingResources final {
         float defringeStrength = 0.0f;
         // Image area without padded raw edges (lens profile image.cropEdges); empty = whole RAW.
         VideoKeptArea kept{};
+        // Rawr 17U fork: digital zoom of the recording (camera/DigitalZoom.h), frozen at its start; 1 = none; -1 = it
+        // follows the zoom live (camera/DigitalZoom.h videoLiveZoom).
+        float zoom = 1.0f;
         bool operator==(const ProcessingKey& o) const noexcept {
             return width == o.width && height == o.height && rawWidth == o.rawWidth && rawHeight == o.rawHeight &&
                    outputFormat == o.outputFormat && fccSteps == o.fccSteps && defringeStrength == o.defringeStrength &&
-                   kept == o.kept;
+                   kept == o.kept && zoom == o.zoom;
         }
         bool operator!=(const ProcessingKey& o) const noexcept { return !(*this == o); }
         std::string describe() const {
@@ -40,7 +43,8 @@ class VideoProcessingResources final {
                    std::to_string(fccSteps) + " defringe " + std::to_string(defringeStrength) +
                    (kept.valid() ? " kept " + std::to_string(kept.x) + "," + std::to_string(kept.y) + " " +
                                        std::to_string(kept.width) + "x" + std::to_string(kept.height)
-                                 : std::string());
+                                 : std::string()) +
+                   (zoom < 0.0f ? std::string(" zoom live") : zoom > 1.001f ? " zoom " + std::to_string(zoom) : std::string());
         }
     };
     // Processing built ahead of a recording, possibly off the engine lock.
@@ -70,6 +74,10 @@ class VideoProcessingResources final {
     void updateRenderLut(const tonemap::lut::LutChain* renderLut, bool recording);
     bool hasProcessing(const ProcessingKey& key) const noexcept { return tonemap_ && processingKey_ == key; }
     void beginRecording();
+    // Rawr 17U fork, lens switch while recording: rebuilds only the RAW stage for the new lens's RAW size and image
+    // area (same output size, zoom and the rest); a no-op when they match. Throws if the new RAW cannot fill the
+    // output. Idles the GPU first.
+    void switchRaw(uint32_t rawWidth, uint32_t rawHeight, const VideoKeptArea& kept);
     const char* rawStageMethod() const noexcept { return demosaic_ ? demosaic_->method() : "none"; }
     VkImageView monitorView(uint32_t slot) const noexcept { return monitor_[slot].view; }
     VkImage monitorImage(uint32_t slot) const noexcept { return monitor_[slot].image; }
@@ -86,6 +94,7 @@ class VideoProcessingResources final {
     std::unique_ptr<tonemap::TonemapEngine> fastBake_;
     std::unique_ptr<VideoFastPath> fast_;
     bool fastLogged_ = false;
+    bool fastZoomed_ = false;  // Rawr 17U fork: last frame of a zoom-following recording left the fast path for zoom
     std::array<std::unique_ptr<rawr::post::PostDemosaicProcessor>, rawrcam::imaging::kRealtimeFramesInFlight> post_{};
     std::array<std::unique_ptr<develop::rendered::DcpRenderStage>, rawrcam::imaging::kRealtimeFramesInFlight> dcp_{};
     std::array<rawrcam::vulkan::OwnedImage, rawrcam::imaging::kRealtimeFramesInFlight> monitor_{};

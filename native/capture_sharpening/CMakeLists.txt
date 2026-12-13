@@ -23,7 +23,7 @@ file(MAKE_DIRECTORY ${CS_GEN})
 set(CS_SHADERS ${CMAKE_CURRENT_LIST_DIR}/shaders)
 set(SC ${CMAKE_CURRENT_LIST_DIR}/../shader_common/shaders)
 set(CS_HEADERS)
-foreach(NAME cs_radius cs_apron cs_luma_blocks cs_tile_stats cs_select cs_contrast cs_blend_raw cs_iir cs_transpose cs_yold cs_deconv)
+foreach(NAME cs_radius cs_apron cs_luma_blocks cs_tile_stats cs_select cs_contrast cs_blend_raw cs_iir cs_transpose cs_yold cs_deconv cs_rl)
   embed_spirv(${NAME} ${CS_SHADERS}/${NAME}.comp ${NAME}_spv OUTPUT_DIR ${CS_GEN} HEADERS_VAR CS_HEADERS
     FLAGS --target-env=vulkan1.1 -O -I${CS_SHADERS} -I${SC}
     DEPENDS ${CS_SHADERS}/cs_common.glsl ${SC}/cfa_common.glsl)

@@ -43,39 +43,54 @@ internal data class SettingsSearchEntry(
 internal val settingsSearchEntries: List<SettingsSearchEntry> by lazy {
     SettingsSearchIndexData.ENTRIES.mapNotNull { row ->
         val section = SettingsSection.entries.firstOrNull { it.name == row[1] } ?: return@mapNotNull null
+        if (!shownOnThisPhone(row[0])) return@mapNotNull null
         SettingsSearchEntry(title = row[0], section = section, path = row[2], isPage = row[0] == section.title)
     }
 }
 
 /**
+ * Rows the settings pages show only on some phones: the build-time index lists them always, so a search found a row
+ * that was not there and highlighted its neighbour (Follow System Shutter Rule, shown only where the system asks for
+ * the shutter sound).
+ */
+private fun shownOnThisPhone(title: String): Boolean = when (title) {
+    "Follow System Shutter Rule" ->
+        runCatching { com.rawr.camera.integration.CameraSounds.requiredBySystem() }.getOrDefault(true)
+    else -> true
+}
+
+/**
  * Entries whose title and page path hold every word of [query] ("denoise strength" finds Strength on the Denoise
  * page). Matches in the title come first, then titles that start with the query, then pages before options.
+ * Both the English text and its [translate]d form are searched, so a language's own words find a setting too.
  */
-internal fun searchSettings(query: String, entries: List<SettingsSearchEntry> = settingsSearchEntries): List<SettingsSearchEntry> {
+internal fun searchSettings(
+    query: String,
+    entries: List<SettingsSearchEntry> = settingsSearchEntries,
+    translate: (String) -> String = ::tr
+): List<SettingsSearchEntry> {
     val words = query.lowercase(Locale.ROOT).split(' ').filter { it.isNotBlank() }
     if (words.isEmpty()) return emptyList()
     val first = words.first()
-    return entries
-        // The translated title and path match too, so a search works in the chosen language.
-        .filter { entry -> entry.searchText().let { text -> words.all { it in text } } }
+    // Title and path in English and in the current language, lower-case, matched together.
+    class Haystack(val entry: SettingsSearchEntry) {
+        val title = listOf(entry.title, translate(entry.title)).distinct().map { it.lowercase(Locale.ROOT) }
+        val all = (title + listOf(entry.path, translate(entry.path)).map { it.lowercase(Locale.ROOT) }).joinToString("\n")
+    }
+    return entries.map(::Haystack)
+        .filter { t -> words.all { it in t.all } }
         .sortedWith(
-            compareBy<SettingsSearchEntry>(
-                { entry -> entry.titleText().let { title -> if (words.all { it in title }) 0 else 1 } },
-                { entry -> entry.titleText().let { title -> if (title.startsWith(first) || tr(entry.title).lowercase(Locale.ROOT).startsWith(first)) 0 else 1 } },
-                { if (it.isPage) 0 else 1 },
-                { it.title.length }
+            compareBy<Haystack>(
+                { t -> if (t.title.any { title -> words.all { it in title } }) 0 else 1 },
+                { t -> if (t.title.any { it.startsWith(first) }) 0 else 1 },
+                { if (it.entry.isPage) 0 else 1 },
+                { it.entry.title.length }
             )
         )
+        .map { it.entry }
         .distinctBy { it.title.lowercase(Locale.ROOT) to it.section }
         .take(60)
 }
-
-/** The row a search result asked for; rows with this title tint and scroll into view, then it clears. */
-private fun SettingsSearchEntry.titleText(): String =
-    (if (tr(title) == title) title else "$title ${tr(title)}").lowercase(Locale.ROOT)
-
-private fun SettingsSearchEntry.searchText(): String =
-    "${titleText()} $path ${if (tr(path) == path) "" else tr(path)}".lowercase(Locale.ROOT)
 
 internal class SettingsHighlight {
     var title by mutableStateOf<String?>(null)

@@ -1,5 +1,8 @@
 package com.rawr.camera.ui
 
+import androidx.compose.ui.layout.onGloballyPositioned
+import androidx.compose.ui.layout.layout
+
 import com.rawr.camera.i18n.tr
 import android.net.Uri
 import android.util.Size
@@ -28,6 +31,7 @@ import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -94,36 +98,142 @@ internal fun CaptureControls(
     onToggleVideoRecording: () -> Unit = {},
     /** Transparent background for floating over a bleeding viewfinder (16:9 video, 3:2/16:9 photo). */
     overlay: Boolean = false,
+    /**
+     * Rawr 17U fork: smaller gaps around the lens, shutter and mode rows (compact layout), for the layout that keeps
+     * the exposure row under the picture (CaptureLayout, ValuesBelowPicture): 20 dp less in all.
+     */
+    tight: Boolean = false,
+    /** Rawr 17U fork, U5: a FILM / LOOK sheet is open in the lens row's room (PanelPlace): the row gives way. */
+    panelOpen: Boolean = false,
     /** Lens and mode selectors fade out while recording (17U clean recording view). */
-    selectorsAlpha: Float = 1f
+    selectorsAlpha: Float = 1f,
+    /** Rawr 17U fork, U6: video whose picture ends at the panel (Open Gate): the panel holds the recording clock. */
+    openGatePanel: Boolean = false
 ) {
     val isVideo = state.captureMode == CaptureMode.Video
     // Lens switching and mode switching are disabled while a video recording
     // is active; the native session must not bounce mid-record.
     val recordingLock = isVideo && (videoControls.recording || videoControls.busy)
-    if (isVideo || state.captureLayout == CaptureControlLayout.Compact) {
+    // Rawr 17U fork: the lens changes while recording (the file keeps going; ~0.6 s of still picture at the switch),
+    // in HEVC/APV. Not in RAW video; in Open Gate only to lenses whose RAW fills the frame (checked on the tap).
+    val lensSwitchWhileRecording = isVideo && videoControls.recording && !videoControls.busy &&
+        com.rawr.camera.video.VideoCodecSettings.codec != com.rawr.camera.video.VideoCodecSettings.Codec.Raw
+    val lensLock = recordingLock && !lensSwitchWhileRecording
+    // Rawr 17U fork: the front lens in use as the main camera leaves no front camera for the box (FrontPip).
+    val frontMainLens = state.capabilities.lenses.firstOrNull { it.id == state.selectedLensId }?.isFrontLens() == true
+    if (isVideo || DockLayout.effectiveLayout(state.captureLayout) == CaptureControlLayout.Compact) {
         // Shared bottom cluster: identical heights and element positions in
         // both modes. The center swaps photo shutter <-> 70dp record button;
         // video sides stay empty (same row height); the mode strip is always
         // below. No thumbnail, MERGED, or FILM in video mode.
         Column(
             modifier
-                .background(if (overlay) Color.Transparent else CaptureColors.Surface)
-                .padding(horizontal = 12.dp),
-            horizontalAlignment = Alignment.CenterHorizontally
+                // Dock layout: over a 16:9 picture the lens line and the shutter row get the dock's translucent backing
+                // (gone with the controls in a clean recording).
+                .background(
+                    if (!overlay) CaptureColors.Surface
+                    else if (DockLayout.rowActive) Color.Black.copy(alpha = DockLayout.backingAlpha(.55f) * selectorsAlpha)
+                    else Color.Transparent
+                )
+                // U6: the panel beside the picture is narrow; its rows keep 4 dp from its sides.
+                .padding(horizontal = if (PanelPlace.sideways) 4.dp else 12.dp),
+            horizontalAlignment = Alignment.CenterHorizontally,
+            // The row above the picture gone: the lenses, the shutter row and the modes share the room it left.
+            verticalArrangement = if (DockLayout.spreadControls && tight && !PanelPlace.sideways) Arrangement.SpaceEvenly
+                else Arrangement.Top
         ) {
-            LensAndDcpSelector(
-                dcp = dcp,
-                onSelectDcp = onSelectDcp,
-                grouped = true,
-                state = state,
-                dispatch = dispatch,
-                onOpenLensSettings = onOpenLensSettings,
-                enabled = !recordingLock,
-                modifier = Modifier.padding(top = 10.dp).graphicsLayer { alpha = selectorsAlpha }
-            )
+            // Rawr 17U fork, regrouped capture screen: the tape of the value in hand opens here, in place of the lens
+            // row (which keeps its room, hidden), so the picture stays whole.
+            // Dock layout: the tape opens over the picture's foot, above the values row (the lenses stay).
+            androidx.compose.runtime.SideEffect { SliderBar.inControls = tight && !DockLayout.active }
+            val teleTape = tight && SliderBar.spec == null && !TeleZoomSheetState.alwaysOnNow && TeleZoomSheetState.barShown &&
+                TeleZoomSheetState.shownStyle.aboveRow && state.teleZoomAvailable() && !state.whiteBalancePanelOpen &&
+                !LookSheetState.open
+            // Dock layout: the tape opens in the options row instead (CaptureLayout), so the lenses stay on screen.
+            val tape = ((tight && SliderBar.spec != null) || teleTape) && !panelOpen && !DockLayout.active
+            Box(
+                Modifier.fillMaxWidth()
+                    .onGloballyPositioned { if (tight) PanelPlace.lensRowPx = it.size.height }
+                    .padding(top = if (tight) 4.dp else 10.dp),
+                contentAlignment = Alignment.Center
+            ) {
+                LensAndDcpSelector(
+                    dcp = dcp,
+                    onSelectDcp = onSelectDcp,
+                    grouped = true,
+                    state = state,
+                    dispatch = dispatch,
+                    onOpenLensSettings = onOpenLensSettings,
+                    enabled = !lensLock && !tape && !panelOpen,
+                    modifier = Modifier.graphicsLayer { alpha = if (tape || panelOpen) 0f else selectorsAlpha }
+                )
+                if (tape) {
+                    Box(Modifier.matchParentSize().pointerInput(Unit) { detectTapGestures { } }) {
+                        if (teleTape) TeleZoomSheet(state, dispatch, Modifier.fillMaxSize(), inPlace = true)
+                        else SliderBarView(Modifier.fillMaxSize(), inPlace = true)
+                    }
+                }
+            }
+            if (PanelPlace.sideways) {
+                // U6, the narrow panel beside the picture. Photo: multiframe, FILM and LOOK in one row, then the
+                // gallery and the shutter. Open Gate video (Paulo's pick, option B): a large time code with the
+                // recording time left, then the sound meter, the record button and LOOK. The PHOTO / VIDEO strip
+                // sits lower, the spare length around the shutter row.
+                val openGateVideo = isVideo && openGatePanel
+                // Dock: multiframe, FILM and LOOK are cells (the options along the picture's top, and Fn).
+                if (!isVideo && !DockLayout.on) {
+                    Row(
+                        Modifier.fillMaxWidth().padding(top = 6.dp),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.CenterHorizontally),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        PhotoLookToggles(state, dispatch, onOpenFilmSimSettings, onOpenMultiframeSettings)
+                        LookSheetButton(Modifier.graphicsLayer { alpha = selectorsAlpha })
+                    }
+                }
+                Spacer(Modifier.weight(1f))
+                if (openGateVideo) RecordingClock(videoControls)
+                Row(
+                    Modifier.fillMaxWidth().padding(top = 6.dp, bottom = 4.dp),
+                    horizontalArrangement = Arrangement.SpaceEvenly,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    if (isVideo && DockLayout.on && !openGateVideo && recordingLock) {
+                        // Not while recording (as in portrait): its room kept so the shutter stays where it was.
+                        Spacer(Modifier.size(52.dp))
+                    } else if (!isVideo || (DockLayout.on && !openGateVideo)) {
+                        Thumbnail(state = state, imageUri = latestImageUri, onClick = onOpenLatestImage,
+                            onLongClick = onOpenRenderer, modifier = Modifier, size = 52.dp)
+                    } else if (openGateVideo) {
+                        Box(Modifier.width(52.dp).height(100.dp), contentAlignment = Alignment.Center) {
+                            AudioMeter(videoControls.audio, recording = videoControls.recording,
+                                modifier = Modifier.uprightMeter())
+                        }
+                    }
+                    if (isVideo) {
+                        VideoRecordButton(state = videoControls, orientation = state.orientation,
+                            onClick = onToggleVideoRecording, countingDown = state.selfTimerRemainingMs != null)
+                    } else {
+                        Shutter(dispatch = dispatch, modifier = Modifier, countingDown = state.selfTimerRemainingMs != null,
+                            longExposure = state.longExposure)
+                    }
+                    // Dock: Fn as a disc (small beside the shutter, so a press meant for the shutter does not land on it).
+                    if (DockLayout.on) DockFnButton(Modifier.graphicsLayer { alpha = selectorsAlpha })
+                    else if (isVideo) LookSheetButton(Modifier.graphicsLayer { alpha = selectorsAlpha })
+                    else Spacer(Modifier.size(52.dp))
+                    // Rawr 17U fork: the front camera in the video (Settings > Video > Front camera).
+                    if (isVideo && !DockLayout.on) FrontPipButton(locked = recordingLock, frontMain = frontMainLens, modifier = Modifier.graphicsLayer { alpha = selectorsAlpha })
+                }
+                Spacer(Modifier.weight(1f))
+                ModeSelectorStrip(
+                    state = state,
+                    dispatch = dispatch,
+                    enabled = !recordingLock,
+                    modifier = Modifier.padding(bottom = 2.dp).graphicsLayer { alpha = selectorsAlpha }
+                )
+            } else {
             Row(
-                Modifier.fillMaxWidth().padding(top = 12.dp, bottom = 8.dp),
+                Modifier.fillMaxWidth().padding(top = if (tight) 6.dp else 12.dp, bottom = if (tight) 4.dp else 8.dp),
                 verticalAlignment = Alignment.CenterVertically
             ) {
                 Box(Modifier.weight(1f), contentAlignment = Alignment.Center) {
@@ -133,17 +243,20 @@ internal fun CaptureControls(
                         horizontalArrangement = Arrangement.spacedBy(8.dp),
                         verticalAlignment = Alignment.CenterVertically
                     ) {
-                        if (!isVideo) {
+                        // Dock layout: the gallery in VIDEO too (the newest capture, photo or video); not while a
+                        // recording runs (Paulo, Dec 7: it stayed on screen, a tap there only opens the last file).
+                        if (!isVideo || (DockLayout.rowActive && !recordingLock)) {
                             Thumbnail(
                                 state = state,
                                 imageUri = latestImageUri,
                                 onClick = onOpenLatestImage,
                                 onLongClick = onOpenRenderer,
-                                modifier = Modifier,
+                                modifier = Modifier.graphicsLayer { alpha = if (isVideo) selectorsAlpha else 1f },
                                 size = 52.dp
                             )
                         }
-                        LookSheetButton(Modifier.graphicsLayer { alpha = selectorsAlpha })
+                        // Dock layout: the look is a cell of the row above the picture.
+                        if (!DockLayout.rowActive) LookSheetButton(Modifier.graphicsLayer { alpha = selectorsAlpha })
                     }
                 }
                 if (isVideo) {
@@ -162,8 +275,14 @@ internal fun CaptureControls(
                     )
                 }
                 Box(Modifier.weight(1f), contentAlignment = Alignment.Center) {
-                    if (!isVideo) {
+                    if (DockLayout.rowActive) {
+                        // Dock layout: multiframe, FILM and FRONT are cells; Fn opens the rest of the options.
+                        DockFnButton(Modifier.graphicsLayer { alpha = selectorsAlpha })
+                    } else if (!isVideo) {
                         PhotoLookToggles(state, dispatch, onOpenFilmSimSettings, onOpenMultiframeSettings)
+                    } else {
+                        // Rawr 17U fork: the front camera in the video (Settings > Video > Front camera).
+                        FrontPipButton(locked = recordingLock, frontMain = frontMainLens, modifier = Modifier.graphicsLayer { alpha = selectorsAlpha })
                     }
                 }
             }
@@ -171,8 +290,9 @@ internal fun CaptureControls(
                 state = state,
                 dispatch = dispatch,
                 enabled = !recordingLock,
-                modifier = Modifier.padding(bottom = 6.dp).graphicsLayer { alpha = selectorsAlpha }
+                modifier = Modifier.padding(bottom = if (tight) 2.dp else 6.dp).graphicsLayer { alpha = selectorsAlpha }
             )
+            }
         }
         return
     }
@@ -291,16 +411,16 @@ internal fun LensSelector(
                     .then(
                         if (buttons) {
                             Modifier
-                                .background(
+                                .flatPanel(
                                     if (lensSelected) {
                                         CaptureColors.Accent.copy(alpha = if (enabled) 1f else .45f)
                                     } else {
-                                        Color(0xFF141414)
+                                        CaptureFlat.fill(Color(0xFF141414))
                                     },
                                     buttonShape
                                 ).border(
                                     1.dp,
-                                    if (lensSelected) Color.Transparent else Color(0xFF262626),
+                                    if (lensSelected) Color.Transparent else CaptureFlat.outline(Color(0xFF262626)),
                                     buttonShape
                                 )
                         } else {
@@ -405,19 +525,24 @@ internal fun ModeSelectorStrip(
     Row(
         modifier
             .testTag(CaptureTestTags.MODE_SELECTOR)
-            .background(Color(0xFF1A1A1A), RoundedCornerShape(50))
+            // Dock layout: the modes are plain text, the one in use white with a dot under it.
+            .then(if (DockLayout.on) Modifier.dockTrack() else Modifier.flatPanel(CaptureFlat.fill(Color(0xFF1A1A1A)), RoundedCornerShape(50)))
             .padding(3.dp),
         horizontalArrangement = Arrangement.spacedBy(0.dp, Alignment.CenterHorizontally),
         verticalAlignment = Alignment.CenterVertically
     ) {
-        CaptureMode.entries.forEach { mode ->
-            val isSelected = state.captureMode == mode
-            val label = tr(if (mode == CaptureMode.Photo) "PHOTO" else "VIDEO")
+        // Rawr 17U fork: PHOTO, VIDEO, NIGHT (NIGHT is Photo with the Night plan; from apos-fandango's rawr-xiaomi14u).
+        val nightOn by com.rawr.camera.night.NightSettings.modeOn.collectAsState()
+        listOf(CaptureMode.Photo to false, CaptureMode.Video to false, CaptureMode.Photo to true).forEach { (mode, nightTab) ->
+            val isSelected = state.captureMode == mode && (mode == CaptureMode.Video || nightTab == nightOn)
+            val label = tr(if (nightTab) "NIGHT" else if (mode == CaptureMode.Photo) "PHOTO" else "VIDEO")
             Box(
                 Modifier
                     .height(28.dp)
+                    .dockDotInside(isSelected && DockLayout.on)
+                    .then(if (DockLayout.on) Modifier.dockThumb(isSelected, dot = true) else Modifier)
                     .then(
-                        if (isSelected) {
+                        if (isSelected && !DockLayout.on) {
                             Modifier.background(
                                 if (enabled) CaptureColors.Accent else CaptureColors.Accent.copy(alpha = .45f),
                                 RoundedCornerShape(50)
@@ -427,13 +552,14 @@ internal fun ModeSelectorStrip(
                         }
                     )
                     .padding(horizontal = 16.dp)
-                    .testTag(CaptureTestTags.captureMode(mode.name))
+                    .testTag(CaptureTestTags.captureMode(if (nightTab) "Night" else mode.name))
                     .then(
                         if (enabled) {
                             Modifier.captureClickable(shape = CaptureTextRippleShape) {
-                                if (!isSelected) {
+                                if (!isSelected && com.rawr.camera.night.NightRun.run.value == null) {
                                     haptics.selection()
-                                    dispatch(SetCaptureMode(mode))
+                                    com.rawr.camera.night.NightSettings.setMode(nightTab)
+                                    if (state.captureMode != mode) dispatch(SetCaptureMode(mode))
                                 }
                             }
                         } else {
@@ -451,8 +577,12 @@ internal fun ModeSelectorStrip(
             ) {
                 Text(
                     label,
-                    color = if (isSelected) {
-                        Color.White.copy(alpha = if (enabled) 1f else .6f)
+                    // On the accent fill: black on a light accent (MONO), white on a dark one.
+                    color = if (DockLayout.on) {
+                        if (isSelected) (if (DockLayout.relief) Color.White else DockLayout.AccentText).copy(alpha = if (enabled) 1f else .6f)
+                        else Color(0xFF6F7278).copy(alpha = if (enabled) 1f else .5f)
+                    } else if (isSelected) {
+                        CaptureColors.OnAccent.copy(alpha = if (enabled) 1f else .6f)
                     } else {
                         Color.White.copy(alpha = if (enabled) .45f else .18f)
                     },
@@ -474,6 +604,10 @@ internal fun Shutter(
     longExposure: LongExposureUiState = LongExposureUiState()
 ) {
     val haptics = LocalCaptureHaptics.current
+    // Rawr 17U fork, NIGHT (from apos-fandango's rawr-xiaomi14u): the shutter plans and takes the Night shot; during a
+    // run it is a stop square (the frames in are merged).
+    val night by com.rawr.camera.night.NightSettings.modeOn.collectAsState()
+    val nightRun by com.rawr.camera.night.NightRun.run.collectAsState()
     // The ring runs from the press over queue + exposure + readout: the HAL
     // can report capture start a full exposure late, so waiting for it would
     // show a spinner through the whole exposure and flash the ring.
@@ -509,13 +643,17 @@ internal fun Shutter(
                 scaleY = pressScale
                 alpha = pressAlpha
             }
-            .border(2.dp, Color.White.copy(alpha = .86f), CircleShape)
+            // Dock layout, relief: the button sits in a dark recessed ring (was a white outline).
+            .then(
+                if (DockLayout.relief) Modifier.background(Color(0xFF050505), CircleShape).border(1.dp, Color.White.copy(alpha = .10f), CircleShape)
+                else Modifier.border(2.dp, Color.White.copy(alpha = .86f), CircleShape)
+            )
             .semantics {
                 role = Role.Button
                 contentDescription = if (countingDown) "Cancel self timer" else "Shutter"
                 onClick {
                     haptics.capture()
-                    dispatch(TriggerCapture)
+                    dispatch(if (night) com.rawr.camera.night.NightControl.pressAction() else TriggerCapture)
                     true
                 }
             }.pointerInput(Unit) {
@@ -523,7 +661,7 @@ internal fun Shutter(
                     pressed = true
                     try {
                         haptics.capture()
-                        dispatch(TriggerCapture)
+                        dispatch(if (night) com.rawr.camera.night.NightControl.pressAction() else TriggerCapture)
                         tryAwaitRelease()
                     } finally {
                         pressed = false
@@ -532,9 +670,16 @@ internal fun Shutter(
             },
         contentAlignment = Alignment.Center
     ) {
-        Box(
+        if (night && nightRun != null) {
+            Box(Modifier.size(28.dp).background(CaptureColors.Danger, RoundedCornerShape(6.dp)))
+        } else Box(
             Modifier.size(CaptureDimens.ShutterInner)
-                .background(Color(0xFFF5F5F5).copy(alpha = if (exposing) .35f else 1f), CircleShape)
+                .then(
+                    if (DockLayout.relief) Modifier.background(
+                        androidx.compose.ui.graphics.Brush.verticalGradient(listOf(Color(0xFFF6F6F6), Color(0xFFBDBDBD))),
+                        CircleShape, alpha = if (exposing) .35f else 1f
+                    ) else Modifier.background(Color(0xFFF5F5F5).copy(alpha = if (exposing) .35f else 1f), CircleShape)
+                )
         )
         if (exposing) {
             // Pending sensor start and very short waits (full-size switch at the
@@ -646,7 +791,7 @@ internal fun Thumbnail(
     )
 
     Box(
-        modifier.size(size),
+        modifier.size(size).then(if (DockLayout.relief) Modifier.dockFrame(12.dp) else Modifier),
         contentAlignment = Alignment.Center
     ) {
         Box(
@@ -787,4 +932,225 @@ private fun ThumbnailSuccessGlow() {
                 )
             }
     )
+}
+
+
+/**
+ * Rawr 17U fork, U6 (Paulo's option B for Open Gate video): the time code, large, and how long the free storage
+ * lasts at this video's data rate (VideoControlState.dataMbps; RAW has none and shows the free space instead).
+ */
+@Composable
+internal fun RecordingClock(state: com.rawr.camera.model.VideoControlState) {
+    val figures = rememberRecordingFigures()
+    val time = if (state.recording) state.status.removePrefix("REC ").substringBefore(" ·") else "00:00"
+    val left = figures.freeGb?.let { gb ->
+        if (state.dataMbps > 0) {
+            val minutes = (gb * 8000f / state.dataMbps / 60f).toInt()
+            if (minutes >= 60) "~${minutes / 60}h ${minutes % 60}m left" else "~${minutes}m left"
+        } else "%.0f GB free".format(java.util.Locale.ROOT, gb)
+    } ?: ""
+    Column(Modifier.fillMaxWidth(), horizontalAlignment = Alignment.CenterHorizontally) {
+        Text(
+            time,
+            color = if (state.recording) CaptureColors.Danger else Color.White,
+            fontFamily = CaptureMono,
+            fontWeight = FontWeight.Bold,
+            fontSize = 30.sp,
+            maxLines = 1
+        )
+        if (left.isNotEmpty()) {
+            Text(left, color = CaptureColors.Muted, fontSize = 11.sp, maxLines = 1)
+        }
+    }
+}
+
+/** Rawr 17U fork, U6: the horizontal sound meter stood upright (its box turned with it). */
+private fun Modifier.uprightMeter(): Modifier = this.then(
+    Modifier.layout { measurable, _ ->
+        val p = measurable.measure(androidx.compose.ui.unit.Constraints())
+        layout(p.height, p.width) { p.place((p.height - p.width) / 2, (p.width - p.height) / 2) }
+    }.graphicsLayer { rotationZ = -90f }
+)
+
+/** Rawr 17U fork, dock layout: Fn, beside the shutter - opens the options that are not in the row above the picture. */
+@Composable
+internal fun DockFnButton(modifier: Modifier = Modifier) {
+    val haptics = LocalCaptureHaptics.current
+    val lookContext = androidx.compose.ui.platform.LocalContext.current
+    val open = DockLayout.fnOpen
+    val tap: () -> Unit = {
+        haptics.selection()
+        DockLayout.fnOpen = !open
+        if (open) DockLayout.editing = false
+    }
+    if (DockLayout.relief && DockLayout.lookUnderFn) {
+        TurnedFnWithLook(modifier, open, tap)
+        return
+    }
+    if (DockLayout.relief) {
+        // Relief: a capsule - a disc in the tone and the look in use beside it (the disc alone when the phone is
+        // turned with the bottom layout kept: the capsule would not fit across the row).
+        val wide = !PanelPlace.keptLandscape && !PanelPlace.sideways
+        Row(
+            modifier
+                .height(46.dp)
+                .drawBehind {
+                    val r = androidx.compose.ui.geometry.CornerRadius(size.height / 2f, size.height / 2f)
+                    drawRoundRect(Color(0xFF050505), androidx.compose.ui.geometry.Offset(-3.dp.toPx(), -3.dp.toPx()),
+                        androidx.compose.ui.geometry.Size(size.width + 6.dp.toPx(), size.height + 6.dp.toPx()),
+                        androidx.compose.ui.geometry.CornerRadius(size.height / 2f + 3.dp.toPx(), size.height / 2f + 3.dp.toPx()))
+                    drawRoundRect(
+                        androidx.compose.ui.graphics.Brush.verticalGradient(
+                            if (open) listOf(Color(0xFF111113), Color(0xFF1B1B1E)) else listOf(Color(0xFF28292D), Color(0xFF1A1A1D))
+                        ), cornerRadius = r
+                    )
+                    drawRoundRect(Color.White.copy(alpha = .09f), cornerRadius = r,
+                        style = androidx.compose.ui.graphics.drawscope.Stroke(1.dp.toPx()))
+                }
+                .padding(horizontal = 5.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            // Rawr 17U fork: the disc opens Fn; the look beside it is a key of its own (the LOOK / FILM sheet; held:
+            // its settings) - the capsule's only LOOK button (Paulo, Dec 8).
+            Box(
+                Modifier.size(36.dp).background(DockLayout.Accent, CircleShape)
+                    .testTag("dock_fn")
+                    .captureClickable(shape = CircleShape, onClick = tap)
+                    .semantics { contentDescription = if (open) "Fn: close the options" else "Fn: more options" },
+                contentAlignment = Alignment.Center
+            ) {
+                Text("Fn", color = DockLayout.OnAccent, fontFamily = CaptureMono, fontWeight = FontWeight.Bold,
+                    fontSize = 12.sp, modifier = Modifier.uprightWhenKept())
+            }
+            if (wide) Column(
+                Modifier
+                    .captureCombinedClickable(
+                        shape = RoundedCornerShape(10.dp),
+                        onLongClick = {
+                            val section = if (LookSheetState.film) com.rawr.camera.settings.model.SettingsSection.FilmSim
+                                else com.rawr.camera.settings.model.SettingsSection.LookHub
+                            lookContext.startActivity(com.rawr.camera.settings.SettingsActivity.openIntent(lookContext, section))
+                        }
+                    ) {
+                        haptics.selection()
+                        LookSheetState.open = !LookSheetState.open
+                    }
+                    .semantics { contentDescription = "Look" }
+                    .padding(start = 7.dp, end = 8.dp, top = 4.dp, bottom = 4.dp)
+                    .widthIn(max = 62.dp)
+            ) {
+                Text("LOOK", color = if (LookSheetState.open) DockLayout.AccentText else DockLayout.Label, fontFamily = CaptureMono,
+                    fontWeight = FontWeight.SemiBold, fontSize = 7.5.sp, lineHeight = 9.sp, letterSpacing = .8.sp, maxLines = 1)
+                val look = LookSheetState.label.uppercase()
+                Text(look, color = Color(0xFFD5D7DB), fontFamily = CaptureMono, fontWeight = FontWeight.SemiBold,
+                    fontSize = if (look.length > 8) 8.5.sp else 10.5.sp, lineHeight = 13.sp, maxLines = 1, softWrap = false)
+            }
+        }
+        return
+    }
+    Box(
+        modifier
+            .size(52.dp)
+            .border(1.dp, Color.White.copy(alpha = if (open) .6f else .22f), RoundedCornerShape(12.dp))
+            .testTag("dock_fn")
+            .captureClickable(shape = CapturePillRippleShape, onClick = tap)
+            .semantics { contentDescription = if (open) "Fn: close the options" else "Fn: more options" },
+        contentAlignment = Alignment.Center
+    ) {
+        Text("Fn", color = if (open) DockLayout.AccentText else DockLayout.Idle, fontFamily = CaptureMono,
+            fontWeight = FontWeight.SemiBold, fontSize = 13.sp, modifier = Modifier.uprightWhenKept())
+    }
+}
+
+/** The look's name as the turned key shows it: the "RAWR " prefix dropped (NTRL, AGX PUNCHY...). */
+private fun shortLookName(): String = LookSheetState.label.uppercase().removePrefix("RAWR ").trim()
+
+/** The relief capsule's look (as the upright Fn + LOOK key): a dark rim, a soft gradient, a hairline edge. */
+private fun Modifier.reliefCapsule(open: Boolean): Modifier = drawBehind {
+    val rad = minOf(size.width, size.height) / 2f
+    val r = androidx.compose.ui.geometry.CornerRadius(rad, rad)
+    val rim = 3.dp.toPx()
+    drawRoundRect(Color(0xFF050505), androidx.compose.ui.geometry.Offset(-rim, -rim),
+        androidx.compose.ui.geometry.Size(size.width + 2 * rim, size.height + 2 * rim),
+        androidx.compose.ui.geometry.CornerRadius(rad + rim, rad + rim))
+    drawRoundRect(
+        androidx.compose.ui.graphics.Brush.verticalGradient(
+            if (open) listOf(Color(0xFF111113), Color(0xFF1B1B1E)) else listOf(Color(0xFF28292D), Color(0xFF1A1A1D))
+        ), cornerRadius = r
+    )
+    drawRoundRect(Color.White.copy(alpha = .09f), cornerRadius = r,
+        style = androidx.compose.ui.graphics.drawscope.Stroke(1.dp.toPx()))
+}
+
+/**
+ * Rawr 17U fork (Paulo, Dec 8, option A): relief keys with the phone turned. The wide capsule would not fit, so the
+ * disc and the look's name share a capsule laid out as the phone is held: the name under the disc in the panel beside
+ * the picture (sideways, which turns as a whole); with the bottom layout kept (only the labels turn) the name sits
+ * beside the disc on screen, on the side that is "under" as held. A tap on the name opens the LOOK / FILM sheet, a
+ * long press its settings; the disc opens Fn.
+ */
+@Composable
+private fun TurnedFnWithLook(modifier: Modifier, open: Boolean, tap: () -> Unit) {
+    val haptics = LocalCaptureHaptics.current
+    val lookContext = androidx.compose.ui.platform.LocalContext.current
+    val disc: @Composable () -> Unit = {
+        Box(
+            Modifier.size(40.dp)
+                .background(DockLayout.Accent, CircleShape)
+                .testTag("dock_fn")
+                .captureClickable(shape = CircleShape, onClick = tap)
+                .semantics { contentDescription = if (open) "Fn: close the options" else "Fn: more options" },
+            contentAlignment = Alignment.Center
+        ) {
+            Text("Fn", color = DockLayout.OnAccent, fontFamily = CaptureMono, fontWeight = FontWeight.Bold,
+                fontSize = 13.sp, modifier = Modifier.uprightWhenKept())
+        }
+    }
+    val name: @Composable () -> Unit = {
+        Column(horizontalAlignment = Alignment.CenterHorizontally) {
+            Text("LOOK", color = if (LookSheetState.open) DockLayout.AccentText else DockLayout.Label,
+                fontFamily = CaptureMono, fontWeight = FontWeight.SemiBold, fontSize = 7.5.sp, lineHeight = 9.sp,
+                letterSpacing = .8.sp, maxLines = 1)
+            val look = shortLookName()
+            Text(look, color = Color(0xFFD5D7DB), fontFamily = CaptureMono, fontWeight = FontWeight.SemiBold,
+                fontSize = if (look.length > 5) 8.5.sp else 11.sp, lineHeight = 13.sp, maxLines = 1, softWrap = false,
+                overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis, modifier = Modifier.widthIn(max = 40.dp))
+        }
+    }
+    val keyModifier = Modifier
+        .captureCombinedClickable(
+            shape = RoundedCornerShape(10.dp),
+            onLongClick = {
+                val section = if (LookSheetState.film) com.rawr.camera.settings.model.SettingsSection.FilmSim
+                    else com.rawr.camera.settings.model.SettingsSection.LookHub
+                lookContext.startActivity(com.rawr.camera.settings.SettingsActivity.openIntent(lookContext, section))
+            }
+        ) {
+            haptics.selection()
+            LookSheetState.open = !LookSheetState.open
+        }
+        .semantics { contentDescription = "Look" }
+    if (PanelPlace.keptLandscape) {
+        val label: @Composable () -> Unit = {
+            Box(keyModifier.size(width = 48.dp, height = 40.dp), contentAlignment = Alignment.Center) {
+                Box(Modifier.wrapContentSize(unbounded = true).uprightWhenKept()) { name() }
+            }
+        }
+        // A slim oval as held (Paulo, Dec 8): as thick as the disc and its rim, the name's room running on from it.
+        val nameFirst = DeviceLandscapeSide.turnDegrees > 0f
+        Row(modifier.reliefCapsule(open).padding(5.dp), verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(2.dp)) {
+            if (nameFirst) label()
+            disc()
+            if (!nameFirst) label()
+        }
+    } else {
+        // Beside the picture there is room: a longer capsule, so the name is a fair target; only as wide as the disc and
+        // its rim, like the upright capsule (Paulo, Dec 8).
+        Column(modifier.reliefCapsule(open).width(52.dp).padding(5.dp), horizontalAlignment = Alignment.CenterHorizontally,
+            verticalArrangement = Arrangement.spacedBy(2.dp)) {
+            disc()
+            Box(keyModifier.fillMaxWidth().height(50.dp), contentAlignment = Alignment.Center) { name() }
+        }
+    }
 }

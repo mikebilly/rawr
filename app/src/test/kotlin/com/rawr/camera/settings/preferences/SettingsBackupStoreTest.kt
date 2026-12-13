@@ -7,6 +7,13 @@ import androidx.test.core.app.ApplicationProvider
 import com.rawr.camera.settings.BackupExportSelection
 import com.rawr.camera.settings.architecture.SettingsEditor
 import com.rawr.camera.settings.model.*
+import com.rawr.camera.model.CaptureElement
+import com.rawr.camera.model.CaptureMode
+import com.rawr.camera.model.ControlArrangement
+import com.rawr.camera.model.ControlSlot
+import com.rawr.camera.model.DrawerEdge
+import com.rawr.camera.model.DrawerPage
+import com.rawr.camera.model.GlowColor
 import java.io.ByteArrayInputStream
 import java.io.ByteArrayOutputStream
 import java.io.File
@@ -219,6 +226,25 @@ class SettingsBackupStoreTest {
         val contents = staged(defaults.copy(lensProfiles = listOf(builtIn.first().image { copy(dcp = dcp) })), emptyMap())
         File(contents.dcpFiles, dcp.file).writeText("bad")
         assertFailsWith<IllegalArgumentException> { store.prepare(contents, setOf(BackupSection.LensProfiles)) }
+    }
+
+    @Test fun theCaptureControlArrangementIsBackedUpWithSettings() {
+        val arranged = ControlArrangement.Default
+            .assign(CaptureMode.Photo, ControlSlot.ShutterRightBottom, null)
+            .assign(CaptureMode.Video, ControlSlot.CameraRowEnd, CaptureElement.Grid)
+            .movePage(DrawerPage.Tools, DrawerEdge.Bottom)
+            .copy(glow = GlowColor.SignalRed, groupLenses = false, viewfinderControls = true, sliders = false, minimal = true)
+        val uri = export(defaults.copy(controlArrangement = arranged), setOf(BackupSection.Settings))
+        val restored = store.prepare(store.read(uri), setOf(BackupSection.Settings)).merge(defaults)
+        assertEquals(arranged, restored.controlArrangement)
+
+        // A backup of the default arrangement puts a customised one back to the default; other sections leave it.
+        val customised = defaults.copy(controlArrangement = arranged, lensProfiles = builtIn)
+        val plain = export(defaults.copy(lensProfiles = builtIn), BackupSection.entries.toSet())
+        assertEquals(ControlArrangement.Default,
+            store.prepare(store.read(plain), setOf(BackupSection.Settings)).merge(customised).controlArrangement)
+        assertEquals(arranged,
+            store.prepare(store.read(plain), setOf(BackupSection.LensProfiles)).merge(customised).controlArrangement)
     }
 
     @Test fun currentBackupCanImportOnlyOneOfItsSections() {

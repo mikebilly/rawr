@@ -38,6 +38,11 @@ HevcVideoEncoderSpec encoderSpec(const NativeAvRecorder::Settings& settings) noe
     // Rawr 17U fork: an APV recording takes a prepared APV encoder of the same size, rate and bitrate.
     spec.apv = settings.apv;
     if (settings.apv) spec.bitrate = static_cast<int>(settings.apvBitrate);
+    // Rawr 17U fork: Dolby Vision (HLG) or HDR10 static metadata (PQ) on HEVC.
+    if (!settings.apv && settings.log) {
+        if (settings.dolbyVision && isHlgTransfer(settings.transfer.c_str())) spec.hdr = 2;
+        else if (isPqTransfer(settings.transfer.c_str())) spec.hdr = 1;
+    }
     return spec;
 }
 
@@ -106,15 +111,49 @@ void NativeAvRecorder::configureVideo() {
         requireMedia(AMediaCodec_start(videoCodec_), "start APV");
         return;
     }
-    if (AMediaCodec* prepared = VideoEncoderPrewarm::instance().take(spec, &inputWindow_, &videoCodecName_)) {
+    if (spec.hdr == 2) {
+        // Rawr 17U fork: Dolby Vision 8.4. Anything refused (no encoder, configure, surface, start) records the same
+        // HLG picture as plain HEVC instead.
+        // A Dolby Vision encoder prepared while framing (VideoEncoderPrewarm): the shutter press only starts it.
+        if (AMediaCodec* prepared = VideoEncoderPrewarm::instance().take(spec, &inputWindow_, &videoCodecName_)) {
+            videoCodec_ = prepared;
+            dvActive_ = true;
+            encoderPrewarm_ = "dv-reused";
+            __android_log_print(ANDROID_LOG_INFO, kTag, "VIDEO_DV active codec=%s %dx%d@%d prepared", videoCodecName_.c_str(),
+                                settings_.width, settings_.height, settings_.fps);
+            return;
+        }
+        encoderPrewarm_ = "dv";
+        HevcEncoderOpening dv = prepareDolbyVisionEncoder(spec);
+        ANativeWindow* window = nullptr;
+        if (dv.codec && dv.configureStatus == AMEDIA_OK &&
+            AMediaCodec_createInputSurface(dv.codec, &window) == AMEDIA_OK && window &&
+            AMediaCodec_start(dv.codec) == AMEDIA_OK) {
+            videoCodec_ = dv.codec;
+            videoCodecName_ = dv.codecName;
+            inputWindow_ = window;
+            dvActive_ = true;
+            __android_log_print(ANDROID_LOG_INFO, kTag, "VIDEO_DV active codec=%s %dx%d@%d", dv.codecName.c_str(),
+                                settings_.width, settings_.height, settings_.fps);
+            return;
+        }
+        __android_log_print(ANDROID_LOG_WARN, kTag, "VIDEO_DV_FALLBACK codec=%s status=%d surface=%d: HEVC HLG",
+                            dv.codecName.c_str(), int(dv.configureStatus), window ? 1 : 0);
+        if (window) ANativeWindow_release(window);
+        if (dv.codec) (void)AMediaCodec_delete(dv.codec);
+    }
+    HevcVideoEncoderSpec hevcSpec = spec;
+    if (hevcSpec.hdr == 2) hevcSpec.hdr = 0;
+    if (AMediaCodec* prepared = VideoEncoderPrewarm::instance().take(hevcSpec, &inputWindow_, &videoCodecName_)) {
         videoCodec_ = prepared;
         encoderPrewarm_ = "reused";
         return;
     }
     encoderPrewarm_ = VideoEncoderPrewarm::instance().enabled() ? "missed" : "off";
-    const HevcEncoderOpening opening = prepareHevcEncoder(spec);
+    const HevcEncoderOpening opening = prepareHevcEncoder(hevcSpec);
     videoCodec_ = opening.codec;
     videoCodecName_ = opening.codecName;
+    hdr10Active_ = opening.hdr10;
     if (!videoCodec_) throw std::runtime_error("HEVC encoder unavailable");
     if (opening.configureStatus != AMEDIA_OK)
         throw std::runtime_error(std::string("configure HEVC ") + (settings_.bitDepth == 8 ? "Main " : "Main10 ") +
@@ -210,15 +249,17 @@ void NativeAvRecorder::setFailure(const std::string& message) noexcept {
 
 void NativeAvRecorder::setFormat(Track track, AMediaFormat* format) {
     if (!format) throw std::runtime_error("encoder output format missing");
-    if (track == Track::Video && settings_.log && !settings_.apv) {
+    if (track == Track::Video && hevcLogRewrite()) {
         int32_t profile = 0;
-        if (AMediaFormat_getInt32(format, AMEDIAFORMAT_KEY_PROFILE, &profile) && profile != kHevcMain10Profile)
+        // 4096: Main10 HDR10 (PQ with static metadata, Rawr 17U fork).
+        if (AMediaFormat_getInt32(format, AMEDIAFORMAT_KEY_PROFILE, &profile) && profile != kHevcMain10Profile &&
+            profile != 4096)
             throw std::runtime_error("LOG encoder did not produce HEVC Main10");
         void* csd = nullptr;
         size_t size = 0;
         if (!AMediaFormat_getBuffer(format, "csd-0", &csd, &size))
             throw std::runtime_error("LOG encoder output missing HEVC codec configuration");
-        const auto patched = logHevcAccessUnit(static_cast<const uint8_t*>(csd), size, true);
+        const auto patched = logHevcAccessUnit(static_cast<const uint8_t*>(csd), size, true, logColour());
         AMediaFormat_setBuffer(format, "csd-0", patched.data(), patched.size());
     }
     if (track == Track::Video && !settings_.apv) {
@@ -253,11 +294,25 @@ void NativeAvRecorder::setFormat(Track track, AMediaFormat* format) {
         // the SPS to unspecified primaries and transfer with the BT.709 matrix; APV says the same in its colr box.
         video.apv = settings_.apv;
         if (settings_.apv && settings_.log) {
-            if (apvLogConfigInPlace(video.annexBConfig.data(), video.annexBConfig.size()) == 0)
+            const LogColour colour = logColour();
+            if (apvLogConfigInPlace(video.annexBConfig.data(), video.annexBConfig.size(), colour.primaries,
+                                    colour.transfer, colour.matrix) == 0)
                 __android_log_print(ANDROID_LOG_WARN, kTag, "VIDEO_APV_LOG_COLOR config record not rewritten");
-            video.colorStandard = MovMuxer::kColorUnspecifiedBt709Matrix;
-            video.colorTransfer = 0;
+            const bool hlg = colour.transfer == kHlgColour.transfer;
+            const bool pq = colour.transfer == kPqColour.transfer;
+            video.colorStandard = hlg || pq ? 6 : MovMuxer::kColorUnspecifiedBt709Matrix;  // 6: BT.2020 (matrix too)
+            video.colorTransfer = hlg ? 7 : pq ? 6 : 0;  // 7: HLG, 6: ST 2084
         }
+        // Rawr 17U fork: Dolby Vision 8.4 ('dvvC' next to 'hvcC'; colr from the encoder's BT.2020/HLG keys) and the
+        // HDR10 static metadata boxes for PQ.
+        video.dolbyVision = dvActive_;
+        if (dvActive_ || hdr10Active_) {
+            // As configured: BT.2020 (primaries and matrix), HLG (Dolby Vision) or ST 2084 (HDR10), limited range.
+            video.colorStandard = 6;
+            video.colorTransfer = dvActive_ ? 7 : 6;
+            video.colorRange = 2;
+        }
+        video.hdr10Static = !settings_.apv && settings_.log && isPqTransfer(settings_.transfer.c_str());
         muxer_->setVideo(video);
     } else {
         if (muxer_->hasAudio()) throw std::runtime_error("duplicate encoder output format");
@@ -278,21 +333,25 @@ void NativeAvRecorder::writeSample(Track track, const uint8_t* data, size_t capa
     AMediaCodecBufferInfo sample = info;
     sample.presentationTimeUs = std::max<int64_t>(0, presentationTimeUs - originBootUs_);
     std::vector<uint8_t> patched;
-    if (track == Track::Video && settings_.log && !settings_.apv) {
-        patched = logHevcAccessUnit(data + info.offset, static_cast<size_t>(info.size));
+    if (track == Track::Video && hevcLogRewrite()) {
+        patched = logHevcAccessUnit(data + info.offset, static_cast<size_t>(info.size), false, logColour());
         if (patched.size() > INT32_MAX) throw std::runtime_error("LOG sample too large");
         data = patched.data();
         sample.offset = 0;
         sample.size = static_cast<int32_t>(patched.size());
     }
     if (track == Track::Video && settings_.log && settings_.apv) {
-        // Rawr 17U fork: APV LOG frames say unspecified primaries/transfer, as the HEVC SPS rewrite does.
-        // In place in the encoder's output buffer (4 bytes; no copy of a ~4 MB frame).
-        if (apvLogAccessUnitInPlace(const_cast<uint8_t*>(data) + info.offset, static_cast<size_t>(info.size)) == 0 &&
-            !apvLogWarned_) {
+        // Rawr 17U fork: APV LOG frames say unspecified primaries/transfer, as the HEVC SPS rewrite does. On a copy:
+        // the encoder's output buffer can be mapped read-only (vivo X300 Ultra: writing it in place was a SIGSEGV,
+        // SEGV_ACCERR, on the first LOG frame). One reused buffer; a ~4 MB memcpy per frame.
+        apvScratch_.assign(data + info.offset, data + info.offset + info.size);
+        if (apvLogAccessUnitInPlace(apvScratch_.data(), apvScratch_.size(), logColour().primaries,
+                                    logColour().transfer, logColour().matrix) == 0 && !apvLogWarned_) {
             apvLogWarned_ = true;
             __android_log_print(ANDROID_LOG_WARN, kTag, "VIDEO_APV_LOG_COLOR not rewritten (no frame header found)");
         }
+        data = apvScratch_.data();
+        sample.offset = 0;
     }
     std::lock_guard<std::mutex> lock(muxerMutex_);
     // Each encoder reports its output format before its first sample.
@@ -326,7 +385,18 @@ void NativeAvRecorder::drainVideo() noexcept {
                 continue;
             }
             if (index == AMEDIACODEC_INFO_TRY_AGAIN_LATER || index == AMEDIACODEC_INFO_OUTPUT_BUFFERS_CHANGED) {
-                if (stopRequested_.load() && ++idleAfterStop > 500) throw std::runtime_error("HEVC EOS timeout");
+                if (stopRequested_.load() && ++idleAfterStop > 500) {
+                    // Rawr 17U fork: the encoder went quiet after stop without its end-of-stream buffer (seen once
+                    // on the 17U, 4K60 10-bit). Every frame it returned is in the file, so finish the MP4 and keep
+                    // the clip instead of failing it (the clip used to stay hidden as .pending in DCIM).
+                    std::lock_guard<std::mutex> lock(statsMutex_);
+                    eosTimedOut_ = true;
+                    __android_log_print(ANDROID_LOG_WARN, kTag,
+                                        "HEVC_EOS_TIMEOUT kept encoded=%llu bitDepth=%d fps=%d lastPtsUs=%lld waitedMs=%d",
+                                        static_cast<unsigned long long>(encodedFrames_), settings_.bitDepth,
+                                        settings_.fps, static_cast<long long>(lastVideoPtsUs_), idleAfterStop * 20);
+                    break;
+                }
                 continue;
             }
             if (index < 0) throw std::runtime_error("HEVC dequeue failed: " + std::to_string(index));
@@ -445,6 +515,16 @@ void NativeAvRecorder::drainAudio(bool untilEos) {
 
 void NativeAvRecorder::onAudioBlock(const AudioInput::Block& block) {
     if (!audioRunning_.load()) return;
+    // Audio stops where the user stopped (markStop): the stabiliser look-ahead drain keeps the recorder running a
+    // little longer to finish the video's last frames, and that tail must not outlast the video.
+    int frames = block.frames;
+    // (Not before any audio was written: a clip stopped that early would then have no audio track and fail.)
+    const int64_t cutoffNs = audioCutoffBootNs_.load(std::memory_order_relaxed);
+    if (cutoffNs > 0 && encodedAudioPacketsAtomic_.load(std::memory_order_relaxed)) {
+        const int64_t allowed = (cutoffNs - block.firstFrameBootNs) * kSampleRate / 1'000'000'000LL;
+        frames = static_cast<int>(std::clamp<int64_t>(allowed, 0, block.frames));
+        if (frames <= 0) return;
+    }
     try {
         const int inputChannels = audioInput_->channels();
         const int channels = actualAudioChannels_;
@@ -457,8 +537,8 @@ void NativeAvRecorder::onAudioBlock(const AudioInput::Block& block) {
         std::array<uint8_t, AudioInput::kReadFrames * kMaxAudioChannels * 3> packed{};
         long double squares = 0;
         int32_t peak = 0;
-        const int64_t totalSamples = static_cast<int64_t>(block.frames) * channels;
-        for (int frame = 0; frame < block.frames; ++frame) {
+        const int64_t totalSamples = static_cast<int64_t>(frames) * channels;
+        for (int frame = 0; frame < frames; ++frame) {
             for (int c = 0; c < channels; ++c) {
                 const float x = sampleAt(frame, c);
                 const size_t i = static_cast<size_t>(frame * channels + c);
@@ -495,10 +575,11 @@ void NativeAvRecorder::onAudioBlock(const AudioInput::Block& block) {
             if (firstAudioPtsUs_ < 0) firstAudioPtsUs_ = block.firstFrameBootNs / 1'000;
             lastAudioPtsUs_ = block.firstFrameBootNs / 1'000;
             ++encodedAudioPackets_;
+            encodedAudioPacketsAtomic_.store(true, std::memory_order_relaxed);
             return;
         }
         int consumed = 0;
-        while (consumed < block.frames && audioRunning_.load()) {
+        while (consumed < frames && audioRunning_.load()) {
             const ssize_t index = AMediaCodec_dequeueInputBuffer(audioCodec_, 10'000);
             if (index == AMEDIACODEC_INFO_TRY_AGAIN_LATER) {
                 drainAudio(false);
@@ -508,7 +589,7 @@ void NativeAvRecorder::onAudioBlock(const AudioInput::Block& block) {
             size_t capacity = 0;
             uint8_t* input = AMediaCodec_getInputBuffer(audioCodec_, static_cast<size_t>(index), &capacity);
             const int part = std::min<int>(
-                block.frames - consumed, static_cast<int>(capacity / (sizeof(int16_t) * static_cast<size_t>(channels))));
+                frames - consumed, static_cast<int>(capacity / (sizeof(int16_t) * static_cast<size_t>(channels))));
             if (!input || part <= 0) throw std::runtime_error("AAC input buffer unavailable");
             std::memcpy(input, pcm16.data() + static_cast<size_t>(consumed) * static_cast<size_t>(channels),
                         static_cast<size_t>(part) * static_cast<size_t>(channels) * sizeof(int16_t));
@@ -519,6 +600,7 @@ void NativeAvRecorder::onAudioBlock(const AudioInput::Block& block) {
                              static_cast<uint64_t>(std::max<int64_t>(0, ptsUs)), 0),
                          "queue AAC PCM");
             consumed += part;
+            encodedAudioPacketsAtomic_.store(true, std::memory_order_relaxed);
             audioEndUs_ = (block.firstFrameBootNs + consumed * 1'000'000'000LL / kSampleRate) / 1'000;
             drainAudio(false);
         }
@@ -582,8 +664,9 @@ bool NativeAvRecorder::stop() noexcept {
         std::string error;
         const bool patched = patchMp4DeviceMetadata(
             outputFd_, {settings_.deviceMake, settings_.deviceModel, settings_.software, settings_.renderProfile,
-                        settings_.gamut, settings_.transfer, std::to_string(settings_.bitDepth), settings_.log}, &error);
-        if (!patched && settings_.log) setFailure("LOG metadata finalization failed: " + error);
+                        settings_.gamut, settings_.transfer, std::to_string(settings_.bitDepth),
+                        hevcLogRewrite() || (settings_.log && settings_.apv)}, &error);
+        if (!patched && (hevcLogRewrite() || (settings_.log && settings_.apv))) setFailure("LOG metadata finalization failed: " + error);
         std::lock_guard<std::mutex> lock(statsMutex_);
         metadataStatus_ = patched ? "written" : "failed: " + error;
         if (!patched) __android_log_print(ANDROID_LOG_WARN, kTag, "MP4_METADATA_SKIPPED %s", error.c_str());
@@ -697,7 +780,8 @@ std::string NativeAvRecorder::statsJson() const {
            ",\"lastAudioPtsUs\":" + std::to_string(lastAudioPtsUs_) +
            ",\"audioRmsDbfs\":" + std::to_string(audioRmsDbfs) + ",\"audioPeak\":" + std::to_string(audioPeak_) +
            ",\"audioXruns\":" + std::to_string(audioXruns_) + ",\"metadata\":\"" + escaped(metadataStatus_) +
-           "\",\"failure\":\"" + escaped(failure_) + "\"}";
+           "\",\"eosTimeout\":" + std::string(eosTimedOut_ ? "true" : "false") +
+           ",\"failure\":\"" + escaped(failure_) + "\"}";
 }
 
 }  // namespace rawrcam::video

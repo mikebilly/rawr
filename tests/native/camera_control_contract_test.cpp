@@ -7,6 +7,7 @@ int main() {
     s.capabilities.generation = 7;
     s.capabilities.cameraId = "5";
     s.capabilities.lensId = "tele";
+    s.capabilities.profileLenses = {{"tele", "D85", "5", "", ""}, {"crop", "Z170", "0", "5", ""}};
     s.capabilities.sensitivityMin = 50;
     s.capabilities.sensitivityMax = 6400;
     s.capabilities.exposureTimeMinNs = 100000;
@@ -28,6 +29,8 @@ int main() {
     const std::string json = rawrcam::camera::serializeCameraControlState(s);
     assert(json.find("\"generation\":7") != std::string::npos);
     assert(json.find("\"cameraId\":\"5\"") != std::string::npos);
+    assert(json.find(R"({"id":"tele","label":"D85","cameraId":"5","physicalCameraId":"","group":""})") != std::string::npos);
+    assert(json.find(R"({"id":"crop","label":"Z170","cameraId":"0","physicalCameraId":"5","group":""})") != std::string::npos);
     assert(json.find("\"appliedSensitivity\":196") != std::string::npos);
     assert(json.find("\"appliedPostRawSensitivityBoost\":150") != std::string::npos);
     assert(json.find("\"appliedRawFps\":30") != std::string::npos);

@@ -88,13 +88,14 @@ struct Buffer {
     VkDeviceSize size = 0;
 };
 
-Buffer makeBuffer(VkPhysicalDevice physical, VkDevice device, VkDeviceSize size) {
+Buffer makeBuffer(VkPhysicalDevice physical, VkDevice device, VkDeviceSize size,
+                  VkBufferUsageFlags usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT) {
     Buffer b{};
     b.size = size;
     VkBufferCreateInfo ci{};
     ci.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
     ci.size = size;
-    ci.usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT;
+    ci.usage = usage;
     ci.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
     check(vkCreateBuffer(device, &ci, nullptr, &b.buffer), "denoise buffer");
     VkMemoryRequirements mr{};
@@ -152,6 +153,8 @@ struct DenoisePipeline::Impl {
     TileImage fine{}, coarseA{}, coarseB{}, accum{};
     uint32_t scratchExtent = 0;
     Buffer partials{}, thrsBuf{};
+    // Lens-shading gains (DenoiseParams::shadingGains), written in the command buffer; grow-once, never empty.
+    Buffer shading{};
     // Descriptor sets are written once per record(), before any dispatch uses
     // them: updating a set already bound in the recording command buffer is
     // undefined, so each a-trous scale owns its own set.
@@ -301,15 +304,16 @@ DenoisePipeline::DenoisePipeline(VkPhysicalDevice physical, VkDevice device, Den
     const auto STORAGE_IMAGE = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
     const auto STORAGE_BUFFER = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
     // Push sizes mirror the .comp layouts (mat3 = 48B, 16-aligned).
-    im.preLayout = makeLayout(device, {{0, STORAGE_IMAGE}, {1, STORAGE_IMAGE}}, 96,
+    im.preLayout = makeLayout(device, {{0, STORAGE_IMAGE}, {1, STORAGE_IMAGE}, {2, STORAGE_BUFFER}}, 112,  // Rawr 17U fork: + b2, threshold, padding
                               &im.prePipeLayout);
     im.atrLayout = makeLayout(device, {{0, STORAGE_IMAGE}, {1, STORAGE_IMAGE}, {2, STORAGE_IMAGE},
                                        {3, STORAGE_BUFFER}, {4, STORAGE_BUFFER}, {5, STORAGE_IMAGE}},
                               44, &im.atrPipeLayout);
     im.thrLayout = makeLayout(device, {{0, STORAGE_BUFFER}, {1, STORAGE_BUFFER}}, 32,
                               &im.thrPipeLayout);
-    im.backLayout = makeLayout(device, {{0, STORAGE_IMAGE}, {1, STORAGE_IMAGE}, {2, STORAGE_IMAGE}},
-                               100, &im.backPipeLayout);
+    im.backLayout = makeLayout(device, {{0, STORAGE_IMAGE}, {1, STORAGE_IMAGE}, {2, STORAGE_IMAGE},
+                                        {3, STORAGE_BUFFER}},
+                               116, &im.backPipeLayout);  // Rawr 17U fork: + threshold (two-part noise model)
     im.prePipe = makePipe(device, im.pre, im.prePipeLayout);
     im.atrPipe = makePipe(device, im.atr, im.atrPipeLayout);
     im.thrPipe = makePipe(device, im.thr, im.thrPipeLayout);
@@ -319,7 +323,7 @@ DenoisePipeline::DenoisePipeline(VkPhysicalDevice physical, VkDevice device, Den
     ps.descriptorCount = 2 + 4 * 7 + 3;
     VkDescriptorPoolSize ps2{};
     ps2.type = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
-    ps2.descriptorCount = 2 * 7 + 2;
+    ps2.descriptorCount = 2 * 7 + 2 + 2;
     VkDescriptorPoolSize sizes[2] = {ps, ps2};
     VkDescriptorPoolCreateInfo pi{};
     pi.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO;
@@ -352,6 +356,7 @@ DenoisePipeline::~DenoisePipeline() {
         freeTileImage(device, im.accum);
         freeBuffer(device, im.partials);
         freeBuffer(device, im.thrsBuf);
+        freeBuffer(device, im.shading);
     }
     delete impl_;
 }
@@ -457,8 +462,31 @@ void DenoisePipeline::record(VkCommandBuffer command, VkImageView srcView, VkIma
         im.thrsBuf = makeBuffer(im.physical, device, 8u * 16u);
         im.scratchExtent = extent;
     }
+    // Lens-shading gains (or a 1-cell placeholder: the binding must stay valid), written in the command buffer after
+    // every earlier read of the buffer.
+    const bool shaded = params.shadingGains && params.shadingWidth >= 2u && params.shadingHeight >= 2u;
+    const uint32_t lscW = shaded ? params.shadingWidth : 0u, lscH = shaded ? params.shadingHeight : 0u;
+    {
+        const VkDeviceSize bytes = shaded ? VkDeviceSize(lscW) * lscH * 16u : 16u;
+        if (im.shading.size < bytes) {
+            freeBuffer(device, im.shading);
+            im.shading = makeBuffer(im.physical, device, bytes,
+                                    VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT);
+        }
+        barrier(command);
+        if (shaded) {
+            const auto* src = reinterpret_cast<const uint8_t*>(params.shadingGains);
+            for (VkDeviceSize off = 0; off < bytes; off += 65536u)   // vkCmdUpdateBuffer's limit per call
+                vkCmdUpdateBuffer(command, im.shading.buffer, off, std::min<VkDeviceSize>(65536u, bytes - off), src + off);
+        } else {
+            vkCmdFillBuffer(command, im.shading.buffer, 0, 16u, 0u);
+        }
+        barrier(command);
+    }
     // Rebind tile views (scratch may have been reallocated).
     writeImageSet(device, im.preSet, 0, srcView);
+    writeBufferSet(device, im.preSet, 2, im.shading.buffer, im.shading.size);
+    writeBufferSet(device, im.backSet, 3, im.shading.buffer, im.shading.size);
     writeImageSet(device, im.preSet, 1, im.fine.view);
     writeBufferSet(device, im.thrSet, 0, im.partials.buffer, im.partials.size);
     writeBufferSet(device, im.thrSet, 1, im.thrsBuf.buffer, im.thrsBuf.size);
@@ -515,7 +543,9 @@ void DenoisePipeline::record(VkCommandBuffer command, VkImageView srcView, VkIma
                     uint32_t srcW, srcH;
                     int32_t ox, oy;
                     uint32_t tileE;
-                    float a, p0, p1, p2, b, b2, threshold;
+                    float a, p0, p1, p2, b, b2, threshold;  // Rawr 17U fork: b2, threshold (two-part noise model)
+                    uint32_t lscW, lscH;   // lens-shading map size (0: none)
+                    uint32_t pad0, pad1;   // the shader's mat3 starts at 64
                     float m[12];
                 } pp{};
                 pp.srcW = width;
@@ -530,6 +560,8 @@ void DenoisePipeline::record(VkCommandBuffer command, VkImageView srcView, VkIma
                 pp.b = b;
                 pp.b2 = b2;
                 pp.threshold = threshold;
+                pp.lscW = lscW;
+                pp.lscH = lscH;
                 // GLSL mat3 is column-major: column c must hold column c of
                 // the row-major yuvM, i.e. upload the transpose.
                 for (int col = 0; col < 3; col++)
@@ -574,7 +606,8 @@ void DenoisePipeline::record(VkCommandBuffer command, VkImageView srcView, VkIma
                     uint32_t tileW, tileH, outX, outY, halo;
                     float a, p0, p1, p2, b, bias, b2;
                     float m[12];
-                    float threshold;
+                    float threshold;  // Rawr 17U fork (two-part noise model)
+                    uint32_t imgW, imgH, lscW, lscH;   // full image size, lens-shading map size (0: none)
                 } pb{};
                 pb.tileW = tw;
                 pb.tileH = th;
@@ -589,6 +622,10 @@ void DenoisePipeline::record(VkCommandBuffer command, VkImageView srcView, VkIma
                 pb.bias = 0.0f;
                 pb.b2 = b2;
                 pb.threshold = threshold;
+                pb.imgW = width;
+                pb.imgH = height;
+                pb.lscW = lscW;
+                pb.lscH = lscH;
                 for (int col = 0; col < 3; col++)
                     for (int row = 0; row < 3; row++) pb.m[col * 4 + row] = rgbM[row * 3 + col];
                 dispatch(im.backPipe, im.backPipeLayout, im.backSet, &pb, sizeof(pb),

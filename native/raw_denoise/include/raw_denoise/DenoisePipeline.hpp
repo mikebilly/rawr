@@ -70,6 +70,14 @@ struct DenoiseParams {
     // Shrink rule of the kept detail: false = soft threshold (darktable, d - t), true = non-negative garrote
     // (d - t^2 / d): detail well above the threshold passes almost whole, so object colour is not drained.
     bool garrote = false;
+    // Lens-shading gains the input already carries (Camera2 layout: R, G_even, G_odd, B per map cell, row-major; the map
+    // spans the whole image, sampled bilinearly as the multiframe output's prepare stage applies it). Non-null: each
+    // pixel's noise model is scaled by its gain (the input is divided by the gain before the variance-stabilising
+    // transform and multiplied back after), so shaded corners, whose noise is the gain times higher, are denoised as
+    // much as the centre. Null: no shading (the shipped single-frame behaviour, bit-identical).
+    const float* shadingGains = nullptr;
+    uint32_t shadingWidth = 0;
+    uint32_t shadingHeight = 0;
     // Inner tile extent; extended buffers are (tile+2H)^2.
     uint32_t tileSize = 1536;
 };

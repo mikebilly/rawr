@@ -123,7 +123,7 @@ class RenderProfileSelectionTest {
         val log = defaults.copy(captureModeId = "video", videoLogEnabled = true)
         val quick = log.toRenderProfileQuickState()
         assertTrue(quick.log)
-        assertEquals(5, quick.options.size)
+        assertEquals(VideoLogProfile.entries.size, quick.options.size)  // 5 LOG + 4 HDR (Rawr 17U fork)
         assertEquals(RenderProfileSelection.Log(VideoLogProfile.LogC3), quick.selectedId)
         val selected = log.withRenderProfile(RenderProfileSelection.Log(VideoLogProfile.SLog3))
         assertEquals(VideoLogProfile.SLog3, selected.copy(videoLogEnabled = false).videoLogProfile)

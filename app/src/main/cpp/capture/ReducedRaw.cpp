@@ -135,15 +135,18 @@ void ReducedRaw::submitUploaded(uint32_t index, const metadata::FrameMetadataSna
     record(s, index, m, s.source.buffer, width_ * 2, false);
 }
 bool ReducedRaw::submitImported(uint32_t index, AHardwareBuffer* ahb, uint32_t rowStrideBytes,
-                                const metadata::FrameMetadataSnapshot& m, std::string* error) {
+                                const metadata::FrameMetadataSnapshot& m, std::string* error, bool raw10) {
     diagnostics::CaptureStageTimer timing("reduced_import_and_submit", m.timestampNs, index);
     auto& s = slots_.at(index);
     try {
-        // RAW10 codes never exceed 1023, below both limits.
-        if (1023.0f > sourceCodeLimit(s, m)) throw std::runtime_error("reduced_raw_source_code_out_of_range");
-        // The Bayer bin and the strip transfer read RAW16 only: those frames take the CPU paths.
-        if (!remosaic_ || binner_) throw std::runtime_error("reduced_raw_import_mode");
-        if (!ahb || rowStrideBytes < width_ / 4 * 5) throw std::runtime_error("reduced_raw_import_layout");
+        // RAW10 codes never exceed 1023, below both limits. A RAW16 code is not checked: the Bayer bin works in
+        // float and clamps its result to the white level, so a stray high code cannot overflow anything.
+        const float limit = sourceCodeLimit(s, m);
+        if (raw10 && 1023.0f > limit) throw std::runtime_error("reduced_raw_source_code_out_of_range");
+        // RAW10 goes to the 4x4 remosaic reduction, RAW16 to the Bayer bin; the other pairing takes the CPU paths.
+        if (raw10 ? !readsRaw10InPlace() : !readsRaw16InPlace()) throw std::runtime_error("reduced_raw_import_mode");
+        if (!ahb || rowStrideBytes < (raw10 ? width_ / 4 * 5 : width_ * 2) || (!raw10 && (rowStrideBytes & 1u)))
+            throw std::runtime_error("reduced_raw_import_layout");
         const auto getProperties = vk_.getAhbProperties();
         if (!getProperties) throw std::runtime_error("reduced_raw_import_unsupported");
         VkAndroidHardwareBufferFormatPropertiesANDROID fp{};
@@ -179,7 +182,7 @@ bool ReducedRaw::submitImported(uint32_t index, AHardwareBuffer* ahb, uint32_t r
         ma.memoryTypeIndex = vulkan::findImportMemoryType(vk_.physicalDevice(), hp.memoryTypeBits, 0);
         check(vkAllocateMemory(vk_.device(), &ma, nullptr, &s.importedMemory));
         check(vkBindBufferMemory(vk_.device(), s.imported, s.importedMemory, 0));
-        record(s, index, m, s.imported, rowStrideBytes, true);
+        record(s, index, m, s.imported, rowStrideBytes, raw10);
         return true;
     } catch (const std::exception& e) {
         if (!s.pending) releaseImport(s);

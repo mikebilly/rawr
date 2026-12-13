@@ -63,10 +63,17 @@ internal fun scaleAround(labels: List<String>, index: Int, radius: Int = 3): Pai
 
 /** Translucent rounded backing for a viewfinder control; red outline while it is being scrubbed. */
 internal fun Modifier.viewfinderChip(active: Boolean = false): Modifier {
+    // Dock layout, relief: every chip of the sheets (LOOK, FILM, VIEW, WB, TELE) is a key; the one in use sinks.
+    if (DockLayout.relief) return this.dockChip(active)
     val shape = CapturePalette.shape()
     // Ornaments off: an inactive control is just its (shadowed) text; the active one keeps its outline.
     if (!CapturePalette.valueBackgrounds) {
         return if (active) this.border(1.dp, CaptureColors.Accent, shape) else this
+    }
+    // Rawr 17U fork, flat controls (CaptureFlat): one dark fill, an outline only on the control in hand.
+    if (CaptureFlat.on) {
+        return this.flatPanel(CaptureFlat.Fill, shape, overPicture = true)
+            .border(1.dp, if (active) CaptureColors.Accent else Color.Transparent, shape)
     }
     return this
         .background(Color.Black.copy(alpha = .55f), shape)

@@ -141,6 +141,8 @@ class SingleFrameCoordinator::Impl {
     uint64_t requestRawStillCapture(encoding::dng::DngCaptureContext dng, rawrcam::capture::JpegCaptureRequest jpeg) {
         // Bound acquisition memory independently of processing speed. Never replace an
         // accepted job. A rejected request still closes the transferred descriptors.
+        // The armed wait belongs to this request only: take it first so a rejection cannot leak it to the next one.
+        const auto optimizedWait = takeOptimizedWait();
         auto reservation = persistence::reserve(filesDir_, uint64_t(width_) * height_ * 2, true);
         if (disabled_ || stopped_ || !reservation) {
             if (diagnostic_)
@@ -158,6 +160,10 @@ class SingleFrameCoordinator::Impl {
         entry->shot->setAssetManager(assetManager_);
         entry->id = entry->shot->requestRawStillCapture(std::move(dng), std::move(jpeg));
         if (!entry->id) return 0;
+        if (optimizedWait) {
+            entry->optimized = true;
+            entry->optimizedWait = *optimizedWait;
+        }
         diagnostics::RuntimeTraceRecorder::instance().record(diagnostics::RuntimeTraceStage::StillAccepted, 0,
                                                              entry->id);
         prepare(entry);
@@ -191,6 +197,18 @@ class SingleFrameCoordinator::Impl {
                                                              entry->id, -1, 0, 0, multiframe ? 1u : 0u);
         changed_.notify_one();
         return entry->id;
+    }
+    std::optional<std::chrono::milliseconds> nextOptimizedWait_;
+    std::mutex optimizedWaitMutex_;
+    std::optional<std::chrono::milliseconds> takeOptimizedWait() {
+        std::lock_guard<std::mutex> lock(optimizedWaitMutex_);
+        auto wait = nextOptimizedWait_;
+        nextOptimizedWait_.reset();
+        return wait;
+    }
+    void expectOptimizedFrameForNextRequest(std::chrono::milliseconds extraWait) {
+        std::lock_guard<std::mutex> lock(optimizedWaitMutex_);
+        nextOptimizedWait_ = extraWait;
     }
     void expectOptimizedFrame(uint64_t id, std::chrono::milliseconds extraWait) {
         for (const auto& entry : entries())
@@ -253,6 +271,13 @@ class SingleFrameCoordinator::Impl {
             // photo is taken from a later moment than the press.
             if (!entry->prepared.load()) waitPrepared(*entry, kPreparationWait);
             if (!entry->prepared.load() || !entry->shot->captureRequested()) continue;
+            // From apos-fandango's rawr-xiaomi14u (565b087a): advance() above skipped this entry while its RAW destination was still allocating, so a long
+            // exposure's "wait for my own frame" was never applied and the next viewfinder frame was taken
+            // (1/5 s at raised ISO instead of the honoured long frame). Apply it now, before claiming.
+            if (entry->optimized && !entry->optimizedApplied) {
+                entry->shot->expectOptimizedFrame(entry->id, entry->optimizedWait);
+                entry->optimizedApplied = true;
+            }
             const bool claimed = entry->shot->deferSubmittedFrame(metadata, color, tone, gain, filmEnabled, filmLook);
             if (!claimed && !entry->shot->captureRequested()) {
                 if (!entry->shot->hasDngCompletion()) entry->shot->failLensShadingTimeout("raw_snapshot_failed");
@@ -489,6 +514,9 @@ void SingleFrameCoordinator::disableRawSnapshot(const std::string& reason) { imp
 bool SingleFrameCoordinator::rawSnapshotConfigured() const noexcept { return impl_->rawSnapshotConfigured(); }
 uint64_t SingleFrameCoordinator::rawSnapshotBytes() const noexcept { return impl_->rawSnapshotBytes(); }
 bool SingleFrameCoordinator::captureRequested() const noexcept { return impl_->captureRequested(); }
+void SingleFrameCoordinator::expectOptimizedFrameForNextRequest(std::chrono::milliseconds extraWait) {
+    impl_->expectOptimizedFrameForNextRequest(extraWait);
+}
 uint64_t SingleFrameCoordinator::requestRawStillCapture(encoding::dng::DngCaptureContext dngContext,
                                                         rawrcam::capture::JpegCaptureRequest jpegContext) {
     return impl_->requestRawStillCapture(std::move(dngContext), std::move(jpegContext));

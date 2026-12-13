@@ -46,7 +46,7 @@ inline void delBuf(VkDevice d,Buf&x){if(x.b)vkDestroyBuffer(d,x.b,nullptr);if(x.
 struct Img{VkImage i{};VkDeviceMemory m{};VkImageView v{};};
 inline Img mkImg(VkPhysicalDevice pd,VkDevice d,uint32_t w,uint32_t h,VkFormat f,VkImageUsageFlags u){Img x{};VkImageCreateInfo ci{}; ci.sType=VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO;ci.imageType=VK_IMAGE_TYPE_2D;ci.format=f;ci.extent={w,h,1};ci.mipLevels=1;ci.arrayLayers=1;ci.samples=VK_SAMPLE_COUNT_1_BIT;ci.tiling=VK_IMAGE_TILING_OPTIMAL;ci.usage=u;ci.sharingMode=VK_SHARING_MODE_EXCLUSIVE;ci.initialLayout=VK_IMAGE_LAYOUT_UNDEFINED;ck(vkCreateImage(d,&ci,nullptr,&x.i),"image");VkMemoryRequirements mr{};vkGetImageMemoryRequirements(d,x.i,&mr);VkMemoryAllocateInfo ai{}; ai.sType=VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;ai.allocationSize=mr.size;ai.memoryTypeIndex=memType(pd,mr.memoryTypeBits,VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);ck(vkAllocateMemory(d,&ai,nullptr,&x.m),"img mem");ck(vkBindImageMemory(d,x.i,x.m,0),"img bind");VkImageViewCreateInfo vi{}; vi.sType=VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO;vi.image=x.i;vi.viewType=VK_IMAGE_VIEW_TYPE_2D;vi.format=f;vi.subresourceRange={VK_IMAGE_ASPECT_COLOR_BIT,0,1,0,1};ck(vkCreateImageView(d,&vi,nullptr,&x.v),"view");return x;}
 inline void delImg(VkDevice d,Img&x){if(x.v)vkDestroyImageView(d,x.v,nullptr);if(x.i)vkDestroyImage(d,x.i,nullptr);if(x.m)vkFreeMemory(d,x.m,nullptr);x={};}
-struct Ctx{VkInstance inst{};VkPhysicalDevice pd{};VkDevice dev{};VkQueue q{};uint32_t qf{};VkPhysicalDeviceProperties prop{};};
+struct Ctx{VkInstance inst{};VkPhysicalDevice pd{};VkDevice dev{};VkQueue q{};uint32_t qf{};VkPhysicalDeviceProperties prop{};bool float16Storage{};};
 inline Ctx ctx(){Ctx c{};VkApplicationInfo a{}; a.sType=VK_STRUCTURE_TYPE_APPLICATION_INFO;a.pApplicationName="rawr_vk_test";a.apiVersion=VK_API_VERSION_1_1;VkInstanceCreateInfo ii{}; ii.sType=VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO;ii.pApplicationInfo=&a;
 #ifdef __APPLE__
 ii.flags|=VK_INSTANCE_CREATE_ENUMERATE_PORTABILITY_BIT_KHR;const char*ie[]={"VK_KHR_portability_enumeration"};ii.enabledExtensionCount=1;ii.ppEnabledExtensionNames=ie;
@@ -55,6 +55,13 @@ ck(vkCreateInstance(&ii,nullptr,&c.inst),"instance");uint32_t n=0;ck(vkEnumerate
 #ifdef __APPLE__
 const char*de[]={"VK_KHR_portability_subset"};di.enabledExtensionCount=1;di.ppEnabledExtensionNames=de;
 #endif
+VkPhysicalDevice16BitStorageFeatures f16s{};f16s.sType=VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_16BIT_STORAGE_FEATURES;
+VkPhysicalDeviceShaderFloat16Int8Features f16a{};f16a.sType=VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_FLOAT16_INT8_FEATURES;f16s.pNext=&f16a;
+VkPhysicalDeviceFeatures2 pf2{};pf2.sType=VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;pf2.pNext=&f16s;vkGetPhysicalDeviceFeatures2(c.pd,&pf2);
+c.float16Storage=f16s.storageBuffer16BitAccess&&f16a.shaderFloat16;
+VkPhysicalDevice16BitStorageFeatures e16s{};e16s.sType=VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_16BIT_STORAGE_FEATURES;e16s.storageBuffer16BitAccess=VK_TRUE;
+VkPhysicalDeviceShaderFloat16Int8Features e16a{};e16a.sType=VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_FLOAT16_INT8_FEATURES;e16a.shaderFloat16=VK_TRUE;e16s.pNext=&e16a;
+if(c.float16Storage)di.pNext=&e16s;
 ck(vkCreateDevice(c.pd,&di,nullptr,&c.dev),"device");vkGetDeviceQueue(c.dev,c.qf,0,&c.q);return c;}
 inline void delCtx(Ctx&c){if(c.dev){vkDeviceWaitIdle(c.dev);vkDestroyDevice(c.dev,nullptr);}if(c.inst)vkDestroyInstance(c.inst,nullptr);c={};}
 inline float halfToFloat(uint16_t h){uint32_t s=(uint32_t(h&0x8000u))<<16,e=(h>>10)&31u,m=h&1023u,f;if(e==0){if(m==0)f=s;else{int ee=-14;while((m&1024u)==0){m<<=1;--ee;}m&=1023u;f=s|(uint32_t(ee+127)<<23)|(m<<13);}}else if(e==31)f=s|0x7f800000u|(m<<13);else f=s|((e-15+127)<<23)|(m<<13);float o;std::memcpy(&o,&f,4);return o;}

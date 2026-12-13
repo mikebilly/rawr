@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <sstream>
 #include <string>
+#include <time.h>
 
 #include "encoding/jpeg/JpegCaptureContext.h"
 #include "encoding/jpeg/JpegTimingsFormat.h"
@@ -26,6 +27,19 @@ inline std::string setupBreakdown(const JpegCaptureContext& c) {
 // projection lines, which single-frame and Renderer outputs do not have.
 // TOTAL is the exact sum of the printed stages; UltraHDR mux, file write and
 // fsync complete after EXIF assembly and stay in the device log.
+// Milliseconds since a CLOCK_BOOTTIME timestamp (Android elapsedRealtimeNanos); negative when unknown.
+inline double msSinceBoottimeNs(int64_t boottimeNs) {
+    if (boottimeNs <= 0) return -1.0;
+    timespec now{};
+#ifdef CLOCK_BOOTTIME
+    clock_gettime(CLOCK_BOOTTIME, &now);
+#else
+    clock_gettime(CLOCK_MONOTONIC, &now);
+#endif
+    const int64_t nowNs = int64_t(now.tv_sec) * 1'000'000'000 + now.tv_nsec;
+    return nowNs >= boottimeNs ? double(nowNs - boottimeNs) / 1e6 : -1.0;
+}
+
 inline std::string appendProcessingTimes(const JpegCaptureContext& c, double jpegEncodingMs,
                                          double gainmapEncodeMs = 0.0, bool ultraHdr = false) {
     std::ostringstream out;
@@ -49,6 +63,10 @@ inline std::string appendProcessingTimes(const JpegCaptureContext& c, double jpe
     out << "\nTIMINGS: " << formatMs1(total)
         << (ultraHdr ? " ms (sum of stages below; mux + final sync in device log)\n"
                      : " ms (sum of stages below; final sync in device log)\n")
+        << (msSinceBoottimeNs(c.pressedAtBoottimeNs) >= 0.0
+                ? "Elapsed since shutter press: " + formatMs1(msSinceBoottimeNs(c.pressedAtBoottimeNs)) +
+                      " ms (also counts the burst capture and saving its frames; gallery publish in device log)\n"
+                : std::string())
         << (c.acceptedAt != std::chrono::steady_clock::time_point{}
                 ? "Elapsed since capture accepted: " +
                       formatMs1(std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - c.acceptedAt)

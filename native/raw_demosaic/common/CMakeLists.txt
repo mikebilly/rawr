@@ -21,13 +21,19 @@ endmacro()
 # under amaze/shaders/spv (regenerate with amaze/tools/build_spv.sh).
 set(AMAZE_SH ${DM}/amaze/shaders)
 set(DM_EMBED_BINARY ${CMAKE_CURRENT_LIST_DIR}/../../vk_common/cmake/EmbedBinary.cmake)
-foreach(NAME amaze_import amaze_export)
+foreach(NAME amaze_import)
   dm_embed(${NAME} ${AMAZE_SH}/${NAME}.comp FLAGS --target-env=vulkan1.1 -O -I${AMAZE_SH}
     DEPENDS ${AMAZE_SH}/amaze_tile.glsl)
 endforeach()
-foreach(NAME amaze_gradients amaze_candidates amaze_choose amaze_cddiff amaze_weights amaze_nyquist
-             amaze_nyquist_vote amaze_area amaze_hvwt_seq amaze_green amaze_refine amaze_diagonal amaze_pmwt_seq
-             amaze_rbint amaze_correct amaze_chroma amaze_finish)
+# Each pass has a float32-scratch module and an _h float16-scratch module (used when 16-bit storage is enabled).
+set(AMAZE_PASSES amaze_gradients amaze_candidates amaze_choose amaze_weights amaze_nyquist
+    amaze_nyquist_vote amaze_area amaze_hvwt_seq amaze_green amaze_refine amaze_diagonal amaze_pmwt_seq
+    amaze_rbint amaze_correct amaze_chroma amaze_finish)
+set(AMAZE_MODULES)
+foreach(P IN LISTS AMAZE_PASSES)
+  list(APPEND AMAZE_MODULES ${P} ${P}_h)
+endforeach()
+foreach(NAME IN LISTS AMAZE_MODULES)
   add_custom_command(OUTPUT ${DM_GEN}/${NAME}.h
     COMMAND ${CMAKE_COMMAND} -DINPUT=${AMAZE_SH}/spv/${NAME}.spv -DOUTPUT=${DM_GEN}/${NAME}.h -DSYMBOL=${NAME}_spv
             -P ${DM_EMBED_BINARY}
@@ -35,6 +41,13 @@ foreach(NAME amaze_gradients amaze_candidates amaze_choose amaze_cddiff amaze_we
     VERBATIM)
   list(APPEND DM_HEADERS ${DM_GEN}/${NAME}.h)
 endforeach()
+
+# Fast AMaZE passes (amaze/shaders/fast, derived from PhotonCamera). gradcd has a float-buffer and a packed-image input variant.
+foreach(NAME amazef_bound amazef_hvwt amazef_nyq2 amazef_area amazef_green amazef_nyqref amazef_rbpm amazef_pmrbint
+             amazef_gcorr amazef_chroma amazef_final amazef_gradcd)
+  dm_embed(${NAME} ${AMAZE_SH}/fast/${NAME}.comp FLAGS --target-env=vulkan1.1 -O)
+endforeach()
+dm_embed(amazef_gradcd_packed ${AMAZE_SH}/fast/amazef_gradcd.comp FLAGS --target-env=vulkan1.1 -O -DAMAZE_PACKED_INPUT)
 
 set(RCD_SH ${DM}/rcd/shaders)
 foreach(SPEC "rcd_direction;4;32" "rcd_green;4;32" "rcd_diagonal;32;8" "rcd_green_sites;8;32" "rcd_export;4;32")

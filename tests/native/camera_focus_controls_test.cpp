@@ -113,7 +113,8 @@ void tapSequenceAndExpiry() {
     assert(focus.finishTrigger() && focus.request(std::nullopt).trigger == CameraFocusTrigger::Idle);
     assert(!focus.expireTap(state, 6999));
     assert(focus.expireTap(state, 7000));
-    assert(!state.tapAfActive && !focus.request(std::nullopt).afRegion);
+    // The dwell keeps the tapped area for continuous AF.
+    assert(!state.tapAfActive && focus.request(std::nullopt).afRegion == retap->region);
     assert(focus.request(std::nullopt).trigger == CameraFocusTrigger::Cancel);
     assert(!focus.expireTap(state, 8000));
     const auto afterCancel = focus.planTap(state, geometry(), {0.5f, 0.5f});
@@ -164,6 +165,10 @@ void tapLeavesManualFocus() {
     assert(state.focusMode == FocusControlMode::Continuous && state.tapAfActive);
     assert(focus.request(std::nullopt).afRegion == tap->region);
     assert(focus.expireTap(state, 4100) && !state.tapAfActive);
+    // The kept area is published (the app shows it and watches the framing) until it is released.
+    assert(state.tapKept);
+    focus.clearTap(state);
+    assert(!state.tapKept);
 }
 
 // vivo-gated routes: leaving a tap for MF or AF-C neither cancels AF nor drops
@@ -208,6 +213,10 @@ void faceHysteresisAndTapOwnership() {
     assert(focus.steerFaces(state, &g, true) == FaceFocusChange::None);
     assert(focus.request(std::nullopt).afRegion == tap->region);
     focus.expireTap(state, 4100);
+    // The expired tap keeps its area: a face does not take it over until the tap is released.
+    assert(focus.steerFaces(state, &g, true) == FaceFocusChange::None);
+    assert(focus.request(std::nullopt).afRegion == tap->region);
+    focus.clearTap(state);
     assert(focus.steerFaces(state, &g, true) == FaceFocusChange::Updated);
     assert(focus.requestMode(state, FocusControlMode::Manual, 1));
     assert(focus.steerFaces(state, &g, true) == FaceFocusChange::None);
@@ -366,7 +375,8 @@ void sensorModeFpsCeilingHoldsVideoCadence() {
     state.capabilities.sensorModeFpsCeiling = 30;
     assert(cameraVideoPreviewFps(state) == 30);
     assert(state.videoPreviewFps == 60);
-    assert(cameraTargetFpsRange(state, false) == (std::array<int32_t, 2>{15, 30}));
+    // Rawr 17U fork: idle video at 30 fps and below holds the fixed rate too (no range change at the press).
+    assert(cameraTargetFpsRange(state, false) == (std::array<int32_t, 2>{30, 30}));
     state.videoPreviewFps = 24;
     assert(cameraVideoPreviewFps(state) == 24);
     state.capabilities.sensorModeFpsCeiling = 120;

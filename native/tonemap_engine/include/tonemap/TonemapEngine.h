@@ -51,6 +51,12 @@ struct TonemapCreateInfo {
     // queue during creation; it must belong to lutUploadQueueFamily.
     VkQueue lutUploadQueue = VK_NULL_HANDLE;
     uint32_t lutUploadQueueFamily = 0;
+    // record() binds a pipeline specialized to the render path its params
+    // select, so the compiler drops the other paths (NTRL stills on Adreno 840
+    // 10.6 -> 4.3 ms, same output). Each path's pipeline is built on its first
+    // dispatch. Needs a shader built with RAWR_TONEMAP_RENDER_PATH=1. Off: one
+    // generic pipeline, as before. RGB record() only; recordRaw() stays generic.
+    bool specializeRenderPath = false;
 };
 
 struct TonemapRawFrame {

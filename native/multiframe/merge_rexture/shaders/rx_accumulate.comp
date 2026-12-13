@@ -6,6 +6,7 @@
 //   exp(-1/2 d^T Q d) * robustness,    d = q - (m - 1/2),   Q = inverse base covariance at o (red / blue samples use Q / 1.2^2)
 // where robustness is the frame's half-resolution weight at o / 2. Per pixel and colour the burst keeps sum(w x), sum(w),
 // and sum over frames of (sum of the frame's w)^2 (effective frame count); debug builds also sum w^2 (variance factor).
+// Shadow companions scale these variance sums by their noise relative to the base.
 // Packed state: A = (s.rgb, w.r), B = (w.g, w.b), C = (sq.rgb) in fp16. Reads the raw frame directly.
 // Companions of a different exposure are scaled to the base (gain0 / gain1). Starts from accumulate.comp.
 // Detail fit (rx_fit.comp): the green samples whose bilinear footprint covers o (|d| < 1 on both axes, weight
@@ -41,10 +42,15 @@ layout(push_constant) uniform P {
     int frames;              // 1 or 2: frames added by this pass (state is read and written once per pass)
     float gain0, gain1;      // reference exposure / frame exposure of the pass's frames (1 for equal exposures)
     int fit;                 // 1: also keep the detail fit sums
+    int shadowMask;          // bit per companion: apply same-ISO shadow weighting
+    float alpha, beta;
 } p;
 
 // RX_LEAN (production build without Rexturation): the detail fit and verification paths are compiled out. Uniformly off they
 // still held registers, and the shader ran ~30% slower on Adreno 840 (fewer pixels in flight); same arithmetic otherwise.
+#ifdef RX_FIT_UNIFORM_BLACK
+#define RX_LEAN_FIT 1
+#endif
 #ifdef RX_LEAN
 #define FIT_ON false
 #define DEBUG_ON false
@@ -71,102 +77,177 @@ float loadEr(int f, ivec2 q) { return f == 0 ? imageLoad(erI, q).x : imageLoad(e
 float frameGain(int f) { return f == 0 ? p.gain0 : p.gain1; }
 float loadFitW(int f, ivec2 q) { return f == 0 ? imageLoad(fitWI, q).x : imageLoad(fitWB, q).x; }
 
+#ifdef RX_SHADOW
+float quadUsability(int f, ivec2 q) {
+    const ivec2 topLeft = q & ~ivec2(1);
+    const ivec2 lastSite = ivec2(p.w - 1, p.h - 1);
+    float peak = 0.0;
+    for (int y = 0; y < 2; ++y)
+        for (int x = 0; x < 2; ++x) {
+            const ivec2 site = min(topLeft + ivec2(x, y), lastSite);
+            peak = max(peak, rxNormFromRaw(float(loadRaw(f, site)), site, p.black, p.white));
+        }
+    // All four sites leave the merge together before any one channel clips.
+    return 1.0 - smoothstep(0.90 * RX_CLIP_NORM, 0.98 * RX_CLIP_NORM, peak);
+}
+#endif
+
+struct PixelAccumulation {
+    vec3 sumS, sumW, sumSq, sumF2;
+    vec4 fitSum;
+    vec2 fitSum2;
+    bool haveQ;
+    vec3 qi;
+};
+
+void accumulateFrame(int f, ivec2 o, float fitBase, inout PixelAccumulation acc) {
+    const ivec2 rawSize = ivec2(p.w, p.h);
+    const ivec2 tn = imageSize(flowI);
+    // bilinear flow at o (tile size 16)
+    vec2 g = (vec2(o) + 0.5) / 16.0 - 0.5;
+    vec2 b = floor(g), fr = g - b;
+    vec2 facc = vec2(0.0);
+    float tot = 0.0;
+    for (int j = 0; j < 2; ++j)
+        for (int i = 0; i < 2; ++i) {
+            ivec2 tq = clamp(ivec2(b) + ivec2(i, j), ivec2(0), tn - 1);
+            float wgt = (i == 1 ? fr.x : 1.0 - fr.x) * (j == 1 ? fr.y : 1.0 - fr.y);
+            facc += wgt * loadFlow(f, tq);
+            tot += wgt;
+        }
+    bool ok = tot > 1e-8;
+    vec2 fl = ok ? facc / tot : vec2(0.0);
+    vec2 mv = vec2(o) + 0.5 + fl;
+    bool inb = ok && mv.x >= 0.0 && mv.y >= 0.0 && mv.x < float(p.w) && mv.y < float(p.h);
+    float r = loadEr(f, clamp(o / 2, ivec2(0), imageSize(erI) - 1));
+    if (!(inb && r > 0.0)) return;
+    if (!acc.haveQ) {
+        vec3 ca, cb, cc4, cd;
+        vec2 cf;
+        RX_COV_NEIGHBOURS(covI, o, ca, cb, cc4, cd, cf);
+        acc.qi = rxCovInverse(ca, cb, cc4, cd, cf);
+        acc.haveQ = true;
+    }
+    const ivec2 c0 = ivec2(floor(mv));
+    const vec2 e = mv - 0.5;
+    // A frame exposed longer than the base is scaled down to it; its clipped samples would then read below the base's
+    // clip and pull highlights towards a wrong colour, so they are left out (a shorter frame keeps them: scaled up they
+    // stay at or above the base's clip, which the output stage clamps and flags).
+    const float eg = frameGain(f);
+    const bool dropClipped = eg < 1.0 - 1e-3;
+    vec3 fs = vec3(0.0), fw = vec3(0.0), f2 = vec3(0.0);
+#ifdef RX_SHADOW
+    const bool shadow = (p.shadowMask & (1 << f)) != 0;
+    vec3 kernelWeight = vec3(0.0), noiseWeightSum = vec3(0.0);
+#endif
+    vec4 fs4 = vec4(0.0);   // detail fit: the frame's footprint greens: (b (y - base), b^2, b bE, b bS)
+    vec2 fs2 = vec2(0.0);   //   (b bSE, b bSW)
+    for (int dy = -1; dy <= 1; ++dy)
+        for (int dx = -1; dx <= 1; ++dx) {
+            ivec2 q = c0 + ivec2(dx, dy);
+            if (any(lessThan(q, ivec2(0))) || any(greaterThanEqual(q, rawSize))) continue;
+            int cc = rxChannel(q, p.cfa);
+            float s = cc == 1 ? 1.0 : 1.0 / (RB_WIDEN * RB_WIDEN);
+            vec2 d = vec2(q) - e;
+            float z = max(0.0, s * (acc.qi.x * d.x * d.x + 2.0 * acc.qi.y * d.x * d.y + acc.qi.z * d.y * d.y));
+#ifdef RX_FIT_UNIFORM_BLACK
+            // rxNormFromRaw with one black level shared by all four Bayer sites.
+            float xn = (float(loadRaw(f, q)) - p.black.x) / max(1.0, p.white - p.black.x);
+#else
+            float xn = rxNormFromRaw(float(loadRaw(f, q)), q, p.black, p.white);
+#endif
+            const float x = eg * xn;
+            float sampleWeight = 1.0;
+#ifdef RX_SHADOW
+            float relativeVariance = 1.0;
+            if (shadow) {
+                relativeVariance = rxShadowVarianceRatio(x, eg, p.alpha, p.beta);
+                // The fit sees the same clipped and noise-weighted observations as the merge. Otherwise the fit
+                // residual is dominated by the normal frames' noise and can add that noise back after the merge.
+                sampleWeight = quadUsability(f, q) * rxShadowNoiseWeight(relativeVariance);
+            }
+#endif
+            if (FIT_ON && cc == 1 && xn < RX_CLIP_NORM && abs(d.x) < 1.0 && abs(d.y) < 1.0) {
+                // the sample sits at o + d: its footprint covers o (weight bw) and the neighbours towards d
+                const float ax = abs(d.x), ay = abs(d.y), bw = (1.0 - ax) * (1.0 - ay);
+                const float fitWeight = bw * sampleWeight;
+                fs4 += fitWeight * vec4(x - fitBase, bw, d.x > 0.0 ? ax * (1.0 - ay) : 0.0, d.y > 0.0 ? (1.0 - ax) * ay : 0.0);
+                if (d.y > 0.0) fs2 += fitWeight * ax * ay * vec2(d.x > 0.0 ? 1.0 : 0.0, d.x < 0.0 ? 1.0 : 0.0);
+            }
+            const float kernel = exp(-0.5 * z) * r * p.frameWeight;
+            float ww = kernel;
+#ifdef RX_SHADOW
+            if (shadow) {
+                ww *= sampleWeight;
+                kernelWeight[cc] += kernel;
+                noiseWeightSum[cc] += ww * sqrt(relativeVariance);
+                f2[cc] += ww * ww * relativeVariance;
+            } else
+#endif
+            {
+                if (dropClipped && xn >= RX_CLIP_NORM) continue;
+                f2[cc] += ww * ww;
+            }
+            fs[cc] += ww * x;
+            fw[cc] += ww;
+        }
+    vec3 normalizationWeight = fw;
+#ifdef RX_SHADOW
+    if (shadow) normalizationWeight = kernelWeight;
+#endif
+    vec3 sc;
+    {
+        const float rw = max(r * p.frameWeight, 1e-30);
+        sc = pow(vec3(1.0) / max(normalizationWeight / rw, vec3(FRAME_NORM_FLOOR)), vec3(FRAME_NORM_GAMMA));
+        fs *= sc;
+        fw *= sc;
+        f2 *= sc * sc;
+    }
+    if (FIT_ON && fs4.y > 0.0) {
+        const float wf = r * loadFitW(f, clamp(o / 2, ivec2(0), imageSize(fitWI) - 1));
+        acc.fitSum += wf * fs4;
+        acc.fitSum2 += wf * fs2;
+    }
+    acc.sumS += fs;
+    acc.sumW += fw;
+#ifdef RX_SHADOW
+    // The existing variance estimate treats taps from one frame as correlated. Scale their summed weight by that
+    // frame's noise SD relative to the base before squaring, so a cleaner frame does not look like low coverage.
+    const vec3 varianceWeight = shadow ? noiseWeightSum * sc : fw;
+#else
+    const vec3 varianceWeight = fw;
+#endif
+    acc.sumSq += varianceWeight * varianceWeight;
+    acc.sumF2 += f2;
+}
+
 void main() {
     const ivec2 o = ivec2(gl_GlobalInvocationID.xy);
     if (o.x >= p.w || o.y >= p.h) return;
-    const ivec2 rawSize = ivec2(p.w, p.h);
-    const ivec2 tn = imageSize(flowI);
-    vec3 qi = vec3(0.0);
-    bool haveQ = false;
-    vec3 sumS = vec3(0.0), sumW = vec3(0.0), sumSq = vec3(0.0), sumF2 = vec3(0.0);
-    vec4 fitSum = vec4(0.0);
-    vec2 fitSum2 = vec2(0.0);
+    PixelAccumulation acc = PixelAccumulation(vec3(0), vec3(0), vec3(0), vec3(0), vec4(0), vec2(0), false, vec3(0));
     const float fitBase = FIT_ON ? imageLoad(fitBgI, clamp(o, ivec2(0), imageSize(fitBgI) - 1)).x : 0.0;
-    for (int f = 0; f < p.frames; ++f) {
-        // bilinear flow at o (tile size 16)
-        vec2 g = (vec2(o) + 0.5) / 16.0 - 0.5;
-        vec2 b = floor(g), fr = g - b;
-        vec2 facc = vec2(0.0);
-        float tot = 0.0;
-        for (int j = 0; j < 2; ++j)
-            for (int i = 0; i < 2; ++i) {
-                ivec2 tq = clamp(ivec2(b) + ivec2(i, j), ivec2(0), tn - 1);
-                float wgt = (i == 1 ? fr.x : 1.0 - fr.x) * (j == 1 ? fr.y : 1.0 - fr.y);
-                facc += wgt * loadFlow(f, tq);
-                tot += wgt;
-            }
-        bool ok = tot > 1e-8;
-        vec2 fl = ok ? facc / tot : vec2(0.0);
-        vec2 mv = vec2(o) + 0.5 + fl;
-        bool inb = ok && mv.x >= 0.0 && mv.y >= 0.0 && mv.x < float(p.w) && mv.y < float(p.h);
-        float r = loadEr(f, clamp(o / 2, ivec2(0), imageSize(erI) - 1));
-        if (!(inb && r > 0.0)) continue;
-        if (!haveQ) {
-            vec3 ca, cb, cc4, cd;
-            vec2 cf;
-            RX_COV_NEIGHBOURS(covI, o, ca, cb, cc4, cd, cf);
-            qi = rxCovInverse(ca, cb, cc4, cd, cf);
-            haveQ = true;
-        }
-        const ivec2 c0 = ivec2(floor(mv));
-        const vec2 e = mv - 0.5;
-        // A frame exposed longer than the base is scaled down to it; its clipped samples would then read below the base's
-        // clip and pull highlights towards a wrong colour, so they are left out (a shorter frame keeps them: scaled up they
-        // stay at or above the base's clip, which the output stage clamps and flags).
-        const float eg = frameGain(f);
-        const bool dropClipped = eg < 1.0 - 1e-3;
-        vec3 fs = vec3(0.0), fw = vec3(0.0), f2 = vec3(0.0);
-        vec4 fs4 = vec4(0.0);   // detail fit: the frame's footprint greens: (b (y - base), b^2, b bE, b bS)
-        vec2 fs2 = vec2(0.0);   //   (b bSE, b bSW)
-        for (int dy = -1; dy <= 1; ++dy)
-            for (int dx = -1; dx <= 1; ++dx) {
-                ivec2 q = c0 + ivec2(dx, dy);
-                if (any(lessThan(q, ivec2(0))) || any(greaterThanEqual(q, rawSize))) continue;
-                int cc = rxChannel(q, p.cfa);
-                float s = cc == 1 ? 1.0 : 1.0 / (RB_WIDEN * RB_WIDEN);
-                vec2 d = vec2(q) - e;
-                float z = max(0.0, s * (qi.x * d.x * d.x + 2.0 * qi.y * d.x * d.y + qi.z * d.y * d.y));
-                float xn = rxNormFromRaw(float(loadRaw(f, q)), q, p.black, p.white);
-                if (FIT_ON && cc == 1 && xn < RX_CLIP_NORM && abs(d.x) < 1.0 && abs(d.y) < 1.0) {
-                    // the sample sits at o + d: its footprint covers o (weight bw) and the neighbours towards d
-                    const float ax = abs(d.x), ay = abs(d.y), bw = (1.0 - ax) * (1.0 - ay);
-                    fs4 += bw * vec4(eg * xn - fitBase, bw, d.x > 0.0 ? ax * (1.0 - ay) : 0.0, d.y > 0.0 ? (1.0 - ax) * ay : 0.0);
-                    if (d.y > 0.0) fs2 += bw * ax * ay * vec2(d.x > 0.0 ? 1.0 : 0.0, d.x < 0.0 ? 1.0 : 0.0);
-                }
-                if (dropClipped && xn >= RX_CLIP_NORM) continue;
-                float ww = exp(-0.5 * z) * r * p.frameWeight;
-                float x = eg * xn;
-                fs[cc] += ww * x;
-                fw[cc] += ww;
-                f2[cc] += ww * ww;
-            }
-        {
-            const float rw = max(r * p.frameWeight, 1e-30);
-            const vec3 sc = pow(vec3(1.0) / max(fw / rw, vec3(FRAME_NORM_FLOOR)), vec3(FRAME_NORM_GAMMA));
-            fs *= sc;
-            fw *= sc;
-            f2 *= sc * sc;
-        }
-        if (FIT_ON && fs4.y > 0.0) {
-            const float wf = r * loadFitW(f, clamp(o / 2, ivec2(0), imageSize(fitWI) - 1));
-            fitSum += wf * fs4;
-            fitSum2 += wf * fs2;
-        }
-        sumS += fs;
-        sumW += fw;
-        sumSq += fw * fw;
-        sumF2 += f2;
-    }
-    if (!haveQ) return;
-    if (fitSum.y > 0.0) {
-        imageStore(fitAccI, o, imageLoad(fitAccI, o) + fitSum);
-        imageStore(fitAcc2I, o, vec4(imageLoad(fitAcc2I, o).xy + fitSum2, 0.0, 0.0));
-    }
+#if defined(RX_LEAN_FIT) || defined(RX_LEAN)
+    // Constant frame indices let the compiler resolve the RAW, flow and weight images for each gather. Without
+    // Rexturation this took accumulate from 370 to 290 ms on Adreno 840 (30 frames, 12 MP, slow clock). Hoisting the
+    // covariance or the frame setup loads and masking taps instead of returning made the fit variant 10-20% slower
+    // there (tmp/rxacc), so the lazy order stays.
+    accumulateFrame(0, o, fitBase, acc);
+    if (p.frames == 2) accumulateFrame(1, o, fitBase, acc);
+#else
+    for (int f = 0; f < p.frames; ++f) accumulateFrame(f, o, fitBase, acc);
+#endif
+    if (!acc.haveQ) return;
     vec4 a = imageLoad(accA, o);
-    vec2 bb = imageLoad(accB, o).xy;
-    vec3 sq = imageLoad(accC, o).xyz + sumSq;
-    imageStore(accA, o, vec4(a.xyz + sumS, a.w + sumW.x));
-    imageStore(accB, o, vec4(bb + sumW.yz, 0.0, 0.0));
-    imageStore(accC, o, vec4(sq, 0.0));
-    if (DEBUG_ON) imageStore(accSs2, o, vec4(imageLoad(accSs2, o).xyz + sumF2, 0.0));
+    vec2 b = imageLoad(accB, o).xy;
+    vec3 sq = imageLoad(accC, o).xyz;
+    if (acc.fitSum.y > 0.0) {
+        vec4 fit = imageLoad(fitAccI, o);
+        vec2 fit2 = imageLoad(fitAcc2I, o).xy;
+        imageStore(fitAccI, o, fit + acc.fitSum);
+        imageStore(fitAcc2I, o, vec4(fit2 + acc.fitSum2, 0.0, 0.0));
+    }
+    imageStore(accA, o, a + vec4(acc.sumS, acc.sumW.x));
+    imageStore(accB, o, vec4(b + acc.sumW.yz, 0.0, 0.0));
+    imageStore(accC, o, vec4(sq + acc.sumSq, 0.0));
+    if (DEBUG_ON) imageStore(accSs2, o, vec4(imageLoad(accSs2, o).xyz + acc.sumF2, 0.0));
 }

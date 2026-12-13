@@ -147,7 +147,7 @@ bool readMdta(const Bytes& file, const Box& meta, MdtaEntries& out) {
 // Rebuild only the HEVC sample-description ancestors. Media data and its
 // chunk offsets never move. CSD and any in-band SPSs are also patched before
 // muxing; rechecking hvcC here prevents a muxer from restoring SDR signalling.
-Bytes logHvcc(const uint8_t* data, size_t size) {
+Bytes logHvcc(const uint8_t* data, size_t size, LogColour colour) {
     if (size < 23 || data[0] != 1) throw std::runtime_error("malformed hvcC");
     Bytes out(data, data + 23);
     size_t pos = 23;
@@ -164,7 +164,7 @@ Bytes logHvcc(const uint8_t* data, size_t size) {
             pos += 2;
             if (n < 2 || n > size - pos) throw std::runtime_error("truncated hvcC NAL");
             if (type == 33) {
-                const Bytes nal = logHevcSps(data + pos, n);
+                const Bytes nal = logHevcSps(data + pos, n, colour);
                 if (nal.size() > 65535) throw std::runtime_error("SPS too large");
                 put16(out, uint32_t(nal.size()));
                 putBytes(out, nal);
@@ -179,7 +179,8 @@ Bytes logHvcc(const uint8_t* data, size_t size) {
     if (pos != size || !sps) throw std::runtime_error("hvcC missing SPS or trailing data");
     return out;
 }
-Bytes logSampleDescriptions(const Bytes& data, const Box& parent, unsigned& descriptions, unsigned depth = 0) {
+Bytes logSampleDescriptions(const Bytes& data, const Box& parent, unsigned& descriptions, LogColour colour,
+                            unsigned depth = 0) {
     if (depth > 8) throw std::runtime_error("sample description nesting too deep");
     const bool video = std::memcmp(parent.type, "hvc1", 4) == 0 || std::memcmp(parent.type, "hev1", 4) == 0;
     const bool stsd = std::memcmp(parent.type, "stsd", 4) == 0;
@@ -202,12 +203,12 @@ Bytes logSampleDescriptions(const Bytes& data, const Box& parent, unsigned& desc
             continue;
         }
         if (video && std::memcmp(child.type, "hvcC", 4) == 0) {
-            putBytes(body, box("hvcC", logHvcc(p + child.header, size_t(child.size - child.header))));
+            putBytes(body, box("hvcC", logHvcc(p + child.header, size_t(child.size - child.header), colour)));
             ++hvcc;
         } else if (std::memcmp(child.type, "mdia", 4) == 0 || std::memcmp(child.type, "minf", 4) == 0 ||
                    std::memcmp(child.type, "stbl", 4) == 0 || std::memcmp(child.type, "stsd", 4) == 0 ||
                    (stsd && (std::memcmp(child.type, "hvc1", 4) == 0 || std::memcmp(child.type, "hev1", 4) == 0))) {
-            putBytes(body, logSampleDescriptions(data, child, descriptions, depth + 1));
+            putBytes(body, logSampleDescriptions(data, child, descriptions, colour, depth + 1));
         } else
             body.insert(body.end(), p, p + child.size);
     }
@@ -215,9 +216,9 @@ Bytes logSampleDescriptions(const Bytes& data, const Box& parent, unsigned& desc
         if (hvcc != 1) throw std::runtime_error("HEVC sample description missing unique hvcC");
         Bytes color;
         putType(color, "nclx");
-        put16(color, 2);     // unspecified primaries
-        put16(color, 2);     // unspecified transfer
-        put16(color, 1);     // BT.709 matrix
+        put16(color, colour.primaries);  // unspecified (LOG) or BT.2020 (HLG)
+        put16(color, colour.transfer);   // unspecified (LOG) or HLG
+        put16(color, colour.matrix);  // BT.709 (LOG) or BT.2020 (HLG/PQ) matrix
         color.push_back(0);  // limited range + reserved bits
         putBytes(body, box("colr", color));
         ++descriptions;
@@ -310,7 +311,8 @@ bool patchMp4DeviceMetadata(int fd, const Mp4DeviceMetadata& metadata, std::stri
         const uint8_t* start = old.data() + child.offset;
         if (metadata.log && std::memcmp(child.type, "trak", 4) == 0) {
             try {
-                putBytes(body, logSampleDescriptions(old, child, logDescriptions));
+                putBytes(body, logSampleDescriptions(old, child, logDescriptions,
+                                                     logColourFor(metadata.transfer.c_str())));
             } catch (const std::exception& e) {
                 return fail(error, e.what());
             }

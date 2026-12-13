@@ -88,7 +88,19 @@ class MultiframeOutputAdapter final {
     // Optional caller-owned pipeline cache for every pipeline this adapter creates (set before initialize; kept across
     // reset). The app needs none: its Vulkan dispatch routes VK_NULL_HANDLE to its shared disk-backed cache.
     void setPipelineCache(VkPipelineCache cache) noexcept { pipelineCache_ = cache; }
+    // CPU-cached readback memory (set before initialize; kept across reset). The CPU copies every read-back frame out
+    // of this buffer; from uncached memory that copy runs at about 1 GB/s. Falls back to coherent memory where no
+    // cached type exists. Output bytes are the same either way.
+    void setPreferCachedReadback(bool prefer) noexcept { preferCachedReadback_ = prefer; }
+    [[nodiscard]] bool readbackCached() const noexcept { return readbackCached_; }
     PackedRaw16 readBase(VkImage rawR16Uint);
+    // The same readback into the caller's buffer (resized to the frame), for a caller that reads many frames and
+    // reuses its buffers.
+    void readBaseInto(VkImage rawR16Uint, std::vector<std::uint8_t>& pixels);
+    // The same readback left in the adapter's own mapped memory: slot 0 or 1 (the second buffer is made on first
+    // use), so a caller can read the next frame into one slot while it still consumes the other. The pointer holds
+    // width * height packed RAW16 and stays valid until that slot is read into again or the adapter is reset.
+    const std::uint8_t* readBaseToSlot(VkImage rawR16Uint, unsigned slot);
     // mergedView: the RGBA16F merge output, or (parameters.sourceIsCfaR32f) a
     // normalized R32F CFA plane of the same extent.
     PackedRaw16 projectMerged(VkImage mergedImage, VkImageView mergedView, const CfaProjectionParameters& parameters);
@@ -125,9 +137,13 @@ class MultiframeOutputAdapter final {
 
    private:
     std::uint32_t memoryType(std::uint32_t bits, VkMemoryPropertyFlags flags) const;
-    void recordReadback(VkImage source, bool sourceIsProjection);
+    void recordReadback(VkImage source, bool sourceIsProjection, VkBuffer destination = VK_NULL_HANDLE);
+    void allocateReadback(VkBuffer& buffer, VkDeviceMemory& memory, void*& mapped);
+    void releaseReadbackAlt() noexcept;
     void runProjection(VkImage mergedImage, VkImageView mergedView, const CfaProjectionParameters& parameters);
     PackedRaw16 copyMapped() const;
+    void invalidateMapped(VkDeviceMemory memory = VK_NULL_HANDLE) const;
+    void runBaseReadback(VkImage rawR16Uint, VkBuffer destination);
     void prepare(VkImageView mergedView, std::uint32_t lscWidth, std::uint32_t lscHeight,
                  const std::vector<float>& lscGains, const SensorClipParams& sensorClip, bool packedCfa,
                  const SiteChromaParams& siteChroma);
@@ -146,6 +162,12 @@ class MultiframeOutputAdapter final {
     VkDeviceMemory readbackMemory_ = VK_NULL_HANDLE;
     void* mapped_ = nullptr;
     VkDeviceSize readbackBytes_ = 0;
+    VkBuffer readbackAlt_ = VK_NULL_HANDLE;  // readBaseToSlot slot 1
+    VkDeviceMemory readbackAltMemory_ = VK_NULL_HANDLE;
+    void* mappedAlt_ = nullptr;
+    bool preferCachedReadback_ = true;
+    bool readbackCached_ = false;
+    bool readbackCoherent_ = true;
     VkDescriptorSetLayout descriptorLayout_ = VK_NULL_HANDLE;
     VkPipelineLayout pipelineLayout_ = VK_NULL_HANDLE;
     VkPipeline pipeline_ = VK_NULL_HANDLE;

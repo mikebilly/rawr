@@ -48,6 +48,13 @@ void MultiframeCaptureCoordinator::recordFrame(VkCommandBuffer command, VkImage 
                                                const color::FrameColorTransform& color) {
     if (multiframeFrameRing_) multiframeFrameRing_->observeSubmit(command, rawCopy, timestampNs, metadata, color);
 }
+void MultiframeCaptureCoordinator::recordFrameFromBuffer(VkCommandBuffer command, VkBuffer rawBuffer,
+                                                         uint32_t rowLengthPixels, uint64_t timestampNs,
+                                                         const metadata::FrameMetadataSnapshot& metadata,
+                                                         const color::FrameColorTransform& color) {
+    if (multiframeFrameRing_)
+        multiframeFrameRing_->observeSubmitFromBuffer(command, rawBuffer, rowLengthPixels, timestampNs, metadata, color);
+}
 void MultiframeCaptureCoordinator::configureFullSize(uint32_t width, uint32_t height, uint32_t cfa) {
     config_ = {width, height, cfa};
     configured_ = true;
@@ -62,8 +69,11 @@ void MultiframeCaptureCoordinator::configureFullSize(uint32_t width, uint32_t he
 void MultiframeCaptureCoordinator::configure(uint32_t width, uint32_t height, uint32_t cfa) {
     config_ = {width, height, cfa};
     configured_ = true;
-    fullSizeOnly_ = false;
+    fullSizeOnly_ = fullSizeExpected_;
     resetZsl();
+    // A capture-stream route is sized by configureFullSize right after (a failed capture window fails the whole
+    // camera start): the viewfinder-size ring (~0.8 GB at 12.5 MP) and warm arena would only be built to be torn down.
+    if (fullSizeExpected_) return;
     initializeZslIfNeeded();
     mfsrService_->configure(config_, experimentalMultiframeEnabled_);
 }
@@ -128,8 +138,8 @@ void MultiframeCaptureCoordinator::retireFrame(uint64_t timestampNs) noexcept {
         LOGI("MULTIFRAME_BRACKET_FRAME request=%llu accepted=%d exposureNs=%lld iso=%d",
              static_cast<unsigned long long>(activeBracket_->requestId()), accepted ? 1 : 0,
              static_cast<long long>(metadata->exposureTimeNs), metadata->sensitivity);
-        // Full, or closed by the spool worker's deadline.
-        if (!accepted || activeBracket_->full()) activeBracket_.reset();
+        // A frame that could not be pinned must not close the collector for later frames.
+        if ((frame && !accepted) || activeBracket_->full()) activeBracket_.reset();
     } catch (const std::exception& e) {
         LOGE("MULTIFRAME_BRACKET_FRAME_FAIL %s", e.what());
     }
@@ -145,8 +155,11 @@ void MultiframeCaptureCoordinator::abandonBracket(std::uint64_t bracketRequestId
 }
 
 std::shared_ptr<BracketCollector> MultiframeCaptureCoordinator::armLongExposureBurst(std::uint32_t maxFrames) noexcept {
-    if (!experimentalMultiframeEnabled_ || !multiframeFrameRing_ || pendingMultiframeCapture_ || config_.cfa > 3u)
+    if (!experimentalMultiframeEnabled_ || !multiframeFrameRing_ || pendingMultiframeCapture_ || config_.cfa > 3u) {
+        LOGW("MULTIFRAME_LONG_BURST_REFUSED enabled=%d ring=%d pending=%d cfa=%u", experimentalMultiframeEnabled_ ? 1 : 0,
+             multiframeFrameRing_ ? 1 : 0, pendingMultiframeCapture_ ? 1 : 0, config_.cfa);
         return nullptr;
+    }
     // Pinned long frames share the ring with the preview frames in flight.
     const std::size_t capacity = multiframeRingFrames(config_.rawWidth, config_.rawHeight);
     const std::size_t free = capacity > rawrcam::imaging::kRealtimeFramesInFlight + 1u
@@ -169,6 +182,69 @@ std::shared_ptr<BracketCollector> MultiframeCaptureCoordinator::armLongExposureB
     } catch (...) {
         activeBracket_.reset();
         return nullptr;
+    }
+}
+
+std::shared_ptr<BracketCollector> MultiframeCaptureCoordinator::armRextureLongFrames(std::uint32_t maxFrames) noexcept {
+    if (!pendingMultiframeCapture_ || !multiframeFrameRing_) return nullptr;
+    const auto capacity = multiframeRingFrames(config_.rawWidth, config_.rawHeight);
+    const auto reserved = pendingMultiframeCapture_->frames.size() + rawrcam::imaging::kRealtimeFramesInFlight;
+    const auto freeSlots = capacity > reserved ? static_cast<std::uint32_t>(capacity - reserved) : 0u;
+    const auto count = rextureLongFrameBudget(maxFrames, freeSlots);
+    if (count == 0u) return nullptr;
+    try {
+        abandonActiveBracket();
+        activeBracket_ = std::make_shared<BracketCollector>(
+            nextBracketRequestId_++, count, [hold = bracketHold_] { hold->done.fetch_add(1, std::memory_order_acq_rel); });
+        bracketHold_->opened.fetch_add(1, std::memory_order_acq_rel);
+        return activeBracket_;
+    } catch (...) {
+        return nullptr;
+    }
+}
+
+bool MultiframeCaptureCoordinator::appendRextureLongFrame(FrozenBurst frame, std::uint32_t maxFrames) noexcept {
+    auto* burst = pendingMultiframeCapture_.get();
+    if (!burst || !burst->snapshot ||
+        burst->rextureLongFrameCount >= rextureLongFrameBudget(maxFrames, kMaxRextureLongFrames) ||
+        frame.frames.size() != 1u || frame.refs.size() != 1u || frame.metadata.size() != 1u ||
+        frame.colors.size() != 1u || !frame.snapshot)
+        return false;
+    const auto& base = burst->referenceMetadata;
+    const auto& longer = frame.metadata.front();
+    if (!base.cameraContext || !longer.cameraContext ||
+        base.cameraContext->cameraContextGeneration != longer.cameraContext->cameraContextGeneration ||
+        frame.refs.front().width != burst->refs.front().width || frame.refs.front().height != burst->refs.front().height ||
+        !usableRextureLongFrame(base, longer))
+        return false;
+    try {
+        const bool replace = burst->frames.size() >= maxFrames;
+        const auto count = burst->frames.size() + (replace ? 0u : 1u);
+        burst->extraSnapshots.reserve(burst->extraSnapshots.size() + 1u);
+        burst->refs.reserve(count);
+        burst->frames.reserve(count);
+        burst->metadata.reserve(count);
+        burst->colors.reserve(count);
+        if (replace) {
+            // The maximum includes the long frames. Keep the frozen reference and the newest normal candidates.
+            const std::uint32_t oldest = burst->referenceIndex == 0u ? 1u : 0u;
+            burst->snapshot->release(burst->refs[oldest].frameId);
+            burst->refs.erase(burst->refs.begin() + oldest);
+            burst->frames.erase(burst->frames.begin() + oldest);
+            burst->metadata.erase(burst->metadata.begin() + oldest);
+            burst->colors.erase(burst->colors.begin() + oldest);
+            if (burst->referenceIndex > oldest) --burst->referenceIndex;
+        }
+        burst->extraSnapshots.push_back(std::move(frame.snapshot));
+        burst->refs.push_back(frame.refs.front());
+        burst->frames.push_back(frame.frames.front());
+        burst->metadata.push_back(std::move(frame.metadata.front()));
+        burst->colors.push_back(std::move(frame.colors.front()));
+        ++burst->rextureLongFrameCount;
+        return true;
+    } catch (const std::exception& e) {
+        LOGW("MULTIFRAME_REXTURE_LONG_FRAME_APPEND_FAIL %s", e.what());
+        return false;
     }
 }
 
@@ -220,7 +296,10 @@ uint32_t MultiframeCaptureCoordinator::prepareExperimentalMultiframeOnShutter(ui
     }
 }
 
-void MultiframeCaptureCoordinator::cancelPreparedMultiframeCapture() noexcept { pendingMultiframeCapture_.reset(); }
+void MultiframeCaptureCoordinator::cancelPreparedMultiframeCapture() noexcept {
+    abandonActiveBracket();
+    pendingMultiframeCapture_.reset();
+}
 bool MultiframeCaptureCoordinator::adoptPreparedCapture(std::unique_ptr<PendingMultiframeCapture> capture) noexcept {
     if (!capture || capture->frames.size() < 2 || pendingMultiframeCapture_) return false;
     pendingMultiframeCapture_ = std::move(capture);
@@ -317,6 +396,8 @@ uint64_t MultiframeCaptureCoordinator::startPreparedMultiframeCapture(
         const bool captureFilmEnabled = baseDng.captureFilm ? baseDng.captureFilmEnabled : filmEnabled;
         const auto captureFilm = baseDng.captureFilm ? *baseDng.captureFilm : filmLook;
         auto capture = std::move(pendingMultiframeCapture_);
+        // Rawr 17U fork: only Rexture owns this slot; HDR+ Bracketed keeps its bracketCapture flag in it.
+        if (tuning.mergeAlgorithm == kMergeAlgorithmRexture) tuning.rextureLongFrameCount = capture->rextureLongFrameCount;
         const uint64_t requestId =
             mfsrService_->start(std::move(capture), std::move(baseDng), std::move(mergedDng), std::move(mergedJpeg),
                                 dumpRzslRequested, frozenTonemap, tuning, baseFrameMode, captureFilmEnabled, captureFilm);

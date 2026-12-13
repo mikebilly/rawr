@@ -1,6 +1,7 @@
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
     xmlns:tools="http://schemas.android.com/tools">
     <uses-permission android:name="android.permission.CAMERA" />
+    <uses-permission android:name="android.permission.HIGH_SAMPLING_RATE_SENSORS" />
     <uses-permission android:name="android.permission.ACCESS_COARSE_LOCATION" />
     <uses-permission android:name="android.permission.ACCESS_FINE_LOCATION" />
     <uses-permission android:name="android.permission.VIBRATE" />
@@ -78,6 +79,8 @@
             </intent-filter>
         </activity-alias>
         <service android:name=".renderer.library.DngConvertService" android:exported="false" android:foregroundServiceType="dataSync|mediaProcessing" />
+        <!-- Rawr 17U fork: RAW video to CinemaDNG. -->
+        <service android:name=".video.RawVideoConvertService" android:exported="false" android:foregroundServiceType="dataSync|mediaProcessing" />
         <service android:name=".renderer.RendererService" android:exported="false" android:foregroundServiceType="dataSync|mediaProcessing" />
         <service
             android:name=".storage.StillProcessingService"
@@ -93,6 +96,14 @@
             android:name=".lofic.LoficActivity"
             android:exported="false"
             android:label="Rawr LOFIC"
+            android:screenOrientation="portrait"
+            android:theme="@android:style/Theme.DeviceDefault.NoActionBar"
+            tools:ignore="LockedOrientationActivity,DiscouragedApi" />
+        <!-- Rawr 17U fork: multi-lens camera (test), the 17U's three rear lenses at once (idea: Tadi Channel). -->
+        <activity
+            android:name=".multi.MultiLensActivity"
+            android:exported="true"
+            android:label="Rawr Multi"
             android:screenOrientation="portrait"
             android:theme="@android:style/Theme.DeviceDefault.NoActionBar"
             tools:ignore="LockedOrientationActivity,DiscouragedApi" />

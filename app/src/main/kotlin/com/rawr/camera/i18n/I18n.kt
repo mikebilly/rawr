@@ -75,7 +75,10 @@ object I18n {
 
     /** The codes the Language row offers: system, English, the bundled ones and an imported file if there is one. */
     fun choices(context: Context): List<String> =
-        listOf(SYSTEM, ENGLISH) + bundled.map { it.code } + (if (customFile(context.applicationContext).isFile) listOf(CUSTOM) else emptyList())
+        // System first, then English and the bundled languages by their own names in alphabetical order (Paulo, Dec 9).
+        listOf(SYSTEM) + (listOf(Language(ENGLISH, "English")) + bundled)
+            .sortedWith(compareBy(java.text.Collator.getInstance(Locale.ROOT)) { it.name }).map { it.code } +
+            (if (customFile(context.applicationContext).isFile) listOf(CUSTOM) else emptyList())
 
     fun tr(text: String): String {
         val t = table

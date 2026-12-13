@@ -83,7 +83,9 @@ list(APPEND RAWR_MF_SHADER_SOURCES
   ${RAWR_MF_DIR}/merge_rexture/shaders/rx_even.comp
   ${RAWR_MF_DIR}/merge_rexture/shaders/rx_fb_flags.comp
   ${RAWR_MF_DIR}/merge_rexture/shaders/rx_fit.comp
-  ${RAWR_MF_DIR}/merge_rexture/shaders/rx_moving.comp)
+  ${RAWR_MF_DIR}/merge_rexture/shaders/rx_moving.comp
+  ${RAWR_MF_DIR}/merge_rexture/shaders/rx_hot_detect.comp
+  ${RAWR_MF_DIR}/merge_rexture/shaders/rx_hot_conceal.comp)
 # Guide positions per workgroup edge of rx_frame_prep (shader RX_PG and the recorder's dispatch must agree).
 set(RAWR_RX_PREP_PG 16 CACHE STRING "rx_frame_prep workgroup tile edge")
 set(RAWR_MF_SPV_OUTPUTS)
@@ -122,7 +124,11 @@ endforeach()
 set(RAWR_MF_VARIANTS
   rx_accumulate:rx_accumulate_lean:RX_LEAN=1
   rx_accumulate:rx_accumulate_lean_fit:RX_LEAN_FIT=1
+  rx_accumulate:rx_accumulate_fit_uniform_black:RX_FIT_UNIFORM_BLACK=1
+  rx_accumulate:rx_accumulate_shadow:RX_SHADOW=1
+  rx_robust:rx_robust_shadow:RX_SHADOW=1
   rx_cand_select:rx_cand_select_lean:RX_LEAN=1
+  rx_lk:rx_lk_fine:RX_LK_FINE=1
   rx_fit:rx_fit_motion:RX_FIT_OP=3
   rx_finalize:rx_merged_cfa:RX_MERGED_CFA=1)
 file(GLOB RAWR_RX_GLSL_ALL ${RAWR_MF_DIR}/merge_rexture/shaders/*.glsl)

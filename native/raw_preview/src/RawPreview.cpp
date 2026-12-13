@@ -12,6 +12,8 @@
 
 namespace raw_preview {
 namespace {
+// Output tile of raw_preview_cfa_state.comp (its RAWR_PREVIEW_TILE).
+constexpr uint32_t kCfaStateTile = 16u;
 std::vector<uint32_t> readSpirv(const std::string& p) {
     std::ifstream f(p, std::ios::binary | std::ios::ate);
     if (!f) throw std::runtime_error("Cannot open SPIR-V: " + p);
@@ -600,7 +602,9 @@ RawPreviewRecordResult RawPreview::record(const RawPreviewRecordInfo& recordInfo
     vkCmdBindDescriptorSets(recordInfo.commandBuffer, VK_PIPELINE_BIND_POINT_COMPUTE, pipelineLayout, 0, 1,
                             &descriptorSet, 0, nullptr);
     vkCmdPushConstants(recordInfo.commandBuffer, pipelineLayout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(push), &push);
-    vkCmdDispatch(recordInfo.commandBuffer, (outputWidth + 7) / 8, (outputHeight + 7) / 8, 1);
+    // The CFA-state shader works on 16x16-output tiles (RAWR_PREVIEW_TILE); the plain preview shader on 8x8.
+    const uint32_t tile = writeCfaState ? kCfaStateTile : 8u;
+    vkCmdDispatch(recordInfo.commandBuffer, (outputWidth + tile - 1) / tile, (outputHeight + tile - 1) / tile, 1);
     if (recordInfo.cfaTimingPool != VK_NULL_HANDLE)
         vkCmdWriteTimestamp(recordInfo.commandBuffer, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
                             recordInfo.cfaTimingPool, recordInfo.cfaTimingQuery);

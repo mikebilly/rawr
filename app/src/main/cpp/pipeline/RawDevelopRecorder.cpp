@@ -1,6 +1,7 @@
 #include "pipeline/RawDevelopRecorder.h"
 
 #include "video/ContextKeptArea.h"
+#include "camera/DigitalZoom.h"
 #include "video/VideoResamplePolicy.h"
 
 #include <vulkan/vulkan.h>
@@ -9,6 +10,7 @@
 #include <cmath>
 #include <cstddef>
 #include <cstring>
+#include <ctime>
 #include <utility>
 
 #include "color/ColorMath.h"
@@ -19,6 +21,9 @@
 #include "diagnostics/probes/RawIntegrityProbePolicy.h"
 #include "geometry/LensDistortion.h"
 #include "geometry/OrientationTransform.h"
+#include "geometry/Stabilizer.h"
+#include "geometry/StabilizerTuning.h"
+#include "geometry/ImagePath.h"
 #include "monitoring/ImageScopesProcessor.h"
 #include "monitoring/MonitoringOverlayProcessor.h"
 #include "pipeline/RawCpuUploadPool.h"
@@ -124,6 +129,141 @@ void recordCenterCropBlit(VkCommandBuffer command, VkImage src, uint32_t srcWidt
 // (enlargerScale), so grain, halation and diffusion are sized for that print.
 constexpr float kLoupePhotoLongEdge = 4096.0f;
 
+// Rawr 17U fork: the idle video viewfinder's gyro stabilisation, the way VideoRecorder::computeStabilizerWarp
+// does it for the recording (same engine, record window, crop zoom and limits; causal, as nothing is recorded to
+// look ahead for). `full` is the record window in RAW pixels. Render thread only. False: show it unstabilised.
+bool idleStabilizerWarp(uint32_t rawWidth, uint32_t rawHeight, const rawrcam::video::VideoKeptArea& keptArea,
+                        const rawrcam::video::VideoSourceRect& full, uint32_t outWidth, uint32_t outHeight,
+                        rawrcam::geometry::PresentStabilizerWarp& out, bool ownsEngine) {
+    using namespace rawrcam::geometry;
+    struct State {
+        float lambda = 1.0f, roomX = 0.0f, roomY = 0.0f, roomRoll = 0.0f;
+        int64_t envNs = 0;
+        StabilizerFrameMotion last{};
+        int64_t lastNs = 0;
+        int32_t even[2] = {0, 0};
+        int64_t evenNs = 0;
+        float horizonScale = 1.0f;
+        int64_t horizonNs = 0;
+    };
+    static State st;
+    auto& engine = stabilizerEngine();
+    const auto timing = stabilizerLiveFrame().load();
+    if (!engine.enabled() || !(timing.focalPx > 0.0f) || full.width == 0 || full.height == 0 || full.resample ||
+        rawWidth == 0 || rawHeight == 0) {
+        st = {};
+        return false;
+    }
+    const auto kept = keptArea.valid() ? keptArea : rawrcam::video::VideoKeptArea{0, 0, rawWidth, rawHeight};
+    const auto tuning = stabilizerTuning();
+    StabilizerGeometryInput geom{};
+    geom.rawWidth = rawWidth;
+    geom.rawHeight = rawHeight;
+    geom.keptX = kept.x;
+    geom.keptY = kept.y;
+    geom.keptWidth = kept.width;
+    geom.keptHeight = kept.height;
+    geom.cropX = full.x;
+    geom.cropY = full.y;
+    geom.sourceWidth = full.width;
+    geom.sourceHeight = full.height;
+    geom.outputWidth = outWidth;
+    geom.outputHeight = outHeight;
+    geom.sensorScale = full.reduceCfa ? 2u : 1u;
+    geom.warpShaderAvailable = true;  // the present shader takes any homography
+    geom.turnShaderAvailable = true;
+    geom.levelHorizon = engine.levelHorizon();
+    geom.focalPx = timing.focalPx;
+    geom.stabZoom = engine.stabZoom();
+    geom.wideRoll = tuning.wideRoll;
+
+    constexpr int32_t kApron = 8;
+    const int32_t left = int32_t(geom.cropX) - int32_t(kept.x) - kApron;
+    const int32_t right = int32_t(kept.x + kept.width) - int32_t(geom.cropX + geom.sourceWidth) - kApron;
+    const int32_t top = int32_t(geom.cropY) - int32_t(kept.y) - kApron;
+    const int32_t bottom = int32_t(kept.y + kept.height) - int32_t(geom.cropY + geom.sourceHeight) - kApron;
+    const float marginX = float(std::max(0, std::min(left, right)));
+    const float marginY = float(std::max(0, std::min(top, bottom)));
+
+    auto query = timing.cropQuery(geom.cropY, geom.sourceHeight, geom.rawHeight, geom.levelHorizon);
+    const int64_t gyroOffsetNs = int64_t(tuning.gyroOffsetUs) * 1000;
+    if (gyroOffsetNs != 0 && query.midTimeNs > 0) {
+        query.midTimeNs += gyroOffsetNs;
+        query.rowStartTimeNs += gyroOffsetNs;
+        query.rowEndTimeNs += gyroOffsetNs;
+    }
+    if (geom.levelHorizon) {
+        if (query.midTimeNs - st.horizonNs > 500'000'000 || query.midTimeNs < st.horizonNs)
+            st.horizonScale = computeHorizonLevelScale(geom.sourceWidth, geom.sourceHeight, marginX, marginY);
+        st.horizonNs = query.midTimeNs;
+    }
+    auto motion = engine.sampleFrame(query, 0);
+    // Optical + image stabilisation (geometry/ImagePath.h): OIS stays on and the picture's motion is measured ~20
+    // frames late, too late for the screen: the viewfinder shows the OIS alone (as the stock camera's does), with the
+    // recording's zoom.
+    if (imageStabSettings().on) {
+        motion = {};
+        st.last = {};  // no held correction either
+    }
+    bool held = false;
+    if (motion.valid) {
+        st.last = motion;
+        st.lastNs = query.midTimeNs;
+    } else if (st.last.valid && query.midTimeNs >= st.lastNs && query.midTimeNs - st.lastNs < 300'000'000) {
+        motion = st.last;
+        held = true;
+    }
+    if (query.midTimeNs - st.envNs > 500'000'000 || query.midTimeNs < st.envNs) {
+        st.lambda = 1.0f;
+        st.roomX = st.roomY = st.roomRoll = 0.0f;
+        st.envNs = query.midTimeNs;
+    }
+    const float envDt = std::clamp(float(query.midTimeNs - st.envNs) * 1.0e-9f, 0.0f, 0.1f);
+    st.envNs = query.midTimeNs;
+    const float envRecover = 1.0f - std::exp(-envDt / 0.25f);
+    const float maxLambda = held ? st.lambda * std::exp(-envDt / 0.3f)
+                                 : std::min(1.0f, st.lambda + (1.0f - st.lambda) * envRecover);
+    float roomX = 0.0f, roomY = 0.0f, roomRoll = 0.0f;
+    const auto plan = solveStabilizerWarp(geom, motion, st.horizonScale, roomX, roomY, roomRoll, maxLambda);
+    st.lambda = plan.dampingLambda;
+    st.roomX = (st.roomX <= 0.0f || roomX < st.roomX) ? roomX : st.roomX + (roomX - st.roomX) * envRecover;
+    st.roomY = (st.roomY <= 0.0f || roomY < st.roomY) ? roomY : st.roomY + (roomY - st.roomY) * envRecover;
+    st.roomRoll = (st.roomRoll <= 0.0f || roomRoll < st.roomRoll) ? roomRoll
+                                                                  : st.roomRoll + (roomRoll - st.roomRoll) * envRecover;
+    if (ownsEngine) engine.setRoom(st.roomX, st.roomY, st.roomRoll);  // a recording sets its own
+    if (!plan.active) return false;
+
+    out = {};
+    out.active = true;
+    out.cu = plan.centerX / float(rawWidth);
+    out.cv = plan.centerY / float(rawHeight);
+    out.fu = plan.focalPx / float(rawWidth);
+    out.fv = plan.focalPx / float(rawHeight);
+    if (plan.subpixel) {
+        // The middle slice: the screen has no rolling-shutter rows to correct one by one.
+        constexpr std::size_t mid = (kStabilizerSlices / 2) * 3;
+        for (std::size_t r = 0; r < 3; ++r)
+            for (std::size_t c = 0; c < 3; ++c) out.rows[r * 3 + c] = plan.warpRows[mid + r][c];
+    } else {
+        // Even-pixel crop shifts with the recorder's 1.5 px hysteresis (1080p from the 2x Bayer reduction).
+        if (query.midTimeNs - st.evenNs > 500'000'000 || query.midTimeNs < st.evenNs) st.even[0] = st.even[1] = 0;
+        st.evenNs = query.midTimeNs;
+        const float want[2] = {plan.midShiftX, plan.midShiftY};
+        const int32_t target[2] = {plan.evenShiftX, plan.evenShiftY};
+        for (int i = 0; i < 2; ++i)
+            if (std::fabs(want[i] - float(st.even[i])) > 1.5f) st.even[i] = target[i];
+        out.rows = {1.0f, 0.0f, float(st.even[0]) / plan.focalPx, 0.0f, 1.0f, float(st.even[1]) / plan.focalPx,
+                    0.0f, 0.0f, 1.0f};
+    }
+    // The lens OIS goes off now, before the press, not 0.3 s into the clip (NativeStabilizer.applied).
+    if (ownsEngine) {
+        timespec now{};
+        clock_gettime(CLOCK_MONOTONIC, &now);
+        stabilizerAppliedNs().store(int64_t(now.tv_sec) * 1'000'000'000 + now.tv_nsec, std::memory_order_relaxed);
+    }
+    return true;
+}
+
 }  // namespace
 
 RawDevelopRecorder::RawDevelopRecorder(raw_preview::RawPreview& rawPreview, tonemap::TonemapEngine& tonemap,
@@ -186,6 +326,7 @@ RawDevelopRecordResult RawDevelopRecorder::record(const RawDevelopRecordInput& i
         separateTransferReference ? VK_ACCESS_SHADER_READ_BIT
                                   : (rawTransferCopy ? VK_ACCESS_TRANSFER_READ_BIT : VK_ACCESS_SHADER_READ_BIT);
 
+    bool multiframePushed = false;
     acquireRawInputImage(slot.command, in.raw, in.queueFamily, rawReadStage, rawReadAccess);
     if (separateTransferReference) {
         rawrcam::vulkan::acquireForeignImage(slot.command, in.raw.referenceTransferImage, in.queueFamily,
@@ -225,7 +366,7 @@ RawDevelopRecordResult RawDevelopRecorder::record(const RawDevelopRecordInput& i
         performance_.markOverlayDone(slot.command, in.slotIndex);
         performance_.markPresentationDone(slot.command, in.slotIndex);
         performance_.markFrameDone(slot.command, in.slotIndex);
-        return {rawReadStage};
+        return {rawReadStage, multiframePushed};
     }
 
     VkImageView rawPreviewInputView = in.raw.view;
@@ -249,6 +390,8 @@ RawDevelopRecordResult RawDevelopRecorder::record(const RawDevelopRecordInput& i
     // AHB row stride: the R16 image import can bind yet sample with the
     // driver's own pitch (e.g. 4096 for 4080-px rows), striping the ring.
     const bool bridgeFromBuffer = in.diagnosticMode == 0u && useBufferDirect;
+    // The ring can read the import buffer itself: no bridge copy at all (the bridge exists only to feed the ring here).
+    const bool ringFromBuffer = bridgeFromBuffer && in.multiframeEnabled && static_cast<bool>(in.pushMultiframeFromBuffer);
     if (useBufferDirect) {
         // Imported camera memory was written externally; make it visible to
         // the bridge copy and the compute stages that read it below. Covers
@@ -283,7 +426,15 @@ RawDevelopRecordResult RawDevelopRecorder::record(const RawDevelopRecordInput& i
         }
         if (in.diagnosticMode == 15u && in.raw.copyBufferAvailable)
             integrityProbe_.beginProductionRawBenchmark(slot.command, in.slotIndex);
-        if (skipBridgeCopy || bridgeMissingPreviewOnly) {
+        if (ringFromBuffer) {
+            in.pushMultiframeFromBuffer(in.raw.importBuffer, in.raw.importBufferStridePixels);
+            multiframePushed = true;
+            if (auditSubmitCount < 3u && audit_) {
+                audit_("MULTIFRAME_RING_FROM_BUFFER generation=" + std::to_string(in.generation) +
+                       " timestampNs=" + std::to_string(in.timestampNs) +
+                       " stridePixels=" + std::to_string(in.raw.importBufferStridePixels) + " bridgeSkipped=true");
+            }
+        } else if (skipBridgeCopy || bridgeMissingPreviewOnly) {
             if (auditSubmitCount < 3u && audit_) {
                 if (bridgeMissingPreviewOnly) {
                     audit_("MULTIFRAME_BRIDGE_MISSING generation=" + std::to_string(in.generation) +
@@ -338,7 +489,8 @@ RawDevelopRecordResult RawDevelopRecorder::record(const RawDevelopRecordInput& i
         }
         // Without the bridge the owned copy is stale; point image consumers
         // at the fresh import (compute stages read the buffer instead).
-        rawPreviewInputView = (skipBridgeCopy || bridgeMissingPreviewOnly) ? in.raw.view : slot.rawCopy.view;
+        rawPreviewInputView =
+            (skipBridgeCopy || bridgeMissingPreviewOnly || ringFromBuffer) ? in.raw.view : slot.rawCopy.view;
     }
     if (bufferImportParity && in.raw.importBufferAvailable) {
         integrityProbe_.recordBufferImportParity(slot.command, slot.rawCopy.view, in.raw.importBuffer,
@@ -367,7 +519,7 @@ RawDevelopRecordResult RawDevelopRecorder::record(const RawDevelopRecordInput& i
         performance_.markOverlayDone(slot.command, in.slotIndex);
         performance_.markPresentationDone(slot.command, in.slotIndex);
         performance_.markFrameDone(slot.command, in.slotIndex);
-        return {rawReadStage};
+        return {rawReadStage, multiframePushed};
     }
 
     raw_preview::RawFrameParameters params{};
@@ -478,7 +630,7 @@ RawDevelopRecordResult RawDevelopRecorder::record(const RawDevelopRecordInput& i
     if (in.sceneExposureEnabled && in.diagnosticMode == 0u) {
         recordSceneExposure(slot.command, in.slotIndex, slot.linear.view, in.previewWidth, in.previewHeight,
                             in.sensorToLinearSrgb, in.whiteBalance, in.sceneSpot, in.sceneWeighting, in.sceneFocus,
-                            in.sceneSample);
+                            in.sceneSample, in.meterScale);
     }
 
     if (in.diagnosticMode == 0u && in.metadata.cameraContext && in.metadata.cameraContext->dcpProfile) {
@@ -546,6 +698,10 @@ RawDevelopRecordResult RawDevelopRecorder::record(const RawDevelopRecordInput& i
         filmRecord.frameSlot = in.slotIndex;
         filmRecord.look = in.filmLook;
         filmRecord.timeSec = static_cast<double>(in.timestampNs) / 1e9;
+        // Realtime only: diffusion components move to the reduced-resolution
+        // blur 4x sooner (-27% frame time on the heavy look, <=2/255 change).
+        // Stills keep the exact path (bias 1).
+        filmRecord.diffusionDownsampleBias = 4.0f;
         filmRecord.look.filmExposureEv = rawrcam::color::filmExposureEv(in.filmLook, in.tonemapParams.aePostGain,
                                                                 in.tonemapParams.exposureEV);
         filmRecord.adaptiveTone = {in.tonemapParams.adaptiveTone.liftEv, in.tonemapParams.adaptiveTone.keyEv,
@@ -681,6 +837,9 @@ RawDevelopRecordResult RawDevelopRecorder::record(const RawDevelopRecordInput& i
                 }
             }
         }
+        // Peaking reads the look image, which ran at 1/lookDivisor and was upscaled: tell it how much
+        // (from apos-fandango's rawr-xiaomi14u 13ca6b92).
+        scopeFrame.focusDetailScale = static_cast<float>(lookDivisor);
         monitor_.recordOverlays(scopeFrame);
     }
 
@@ -744,6 +903,8 @@ RawDevelopRecordResult RawDevelopRecorder::record(const RawDevelopRecordInput& i
     // will write and focus/face mapping can track it. Diagnostic
     // visualizations always show the full frame.
     rawrcam::video::VideoSourceRect previewCrop{};
+    rawrcam::video::VideoSourceRect recordWindow{};  // RAW pixels (idle stabilisation)
+    rawrcam::video::VideoKeptArea recordKept{};
     if (in.diagnosticMode == 0u && in.videoCropOutWidth != 0 && in.videoCropOutHeight != 0) {
         // Centred on the image area, like the recorder: padded raw edges stay out.
         const auto* context = in.metadata.cameraContext.get();
@@ -755,6 +916,8 @@ RawDevelopRecordResult RawDevelopRecorder::record(const RawDevelopRecordInput& i
         if (full.width != 0) {
             previewCrop = rawrcam::video::scaleVideoSourceRect(full, in.rawWidth, in.rawHeight, in.previewWidth,
                                                                in.previewHeight);
+            recordWindow = full;
+            recordKept = kept;
         }
     }
     // Padded raw edges (lens profile image.cropEdges, and image.cropEdgesHighFps
@@ -769,6 +932,26 @@ RawDevelopRecordResult RawDevelopRecorder::record(const RawDevelopRecordInput& i
             const rawrcam::video::VideoSourceRect rect{kept.x, kept.y, kept.width, kept.height, false};
             previewCrop = rawrcam::video::scaleVideoSourceRect(rect, in.rawWidth, in.rawHeight, in.previewWidth,
                                                                in.previewHeight);
+        }
+    }
+    // Rawr 17U fork: digital zoom (camera/DigitalZoom.h): the centre 1/zoom of whatever the screen would show.
+    if (in.diagnosticMode == 0u && in.previewWidth >= 2 && in.previewHeight >= 2) {
+        const float zoom = rawrcam::camera::currentDigitalZoom();
+        if (zoom > 1.0f) {
+            auto base = previewCrop;
+            if (base.width == 0) {
+                base.x = 0;
+                base.y = 0;
+                base.width = uint32_t(in.previewWidth);
+                base.height = uint32_t(in.previewHeight);
+            }
+            const uint32_t w = std::max(2u, uint32_t(float(base.width) / zoom) & ~1u);
+            const uint32_t h = std::max(2u, uint32_t(float(base.height) / zoom) & ~1u);
+            base.x += ((base.width - w) / 2u) & ~1u;
+            base.y += ((base.height - h) / 2u) & ~1u;
+            base.width = w;
+            base.height = h;
+            previewCrop = base;
         }
     }
     // Framing matches the undistorted photo or recording (Kotlin sends the
@@ -798,10 +981,21 @@ RawDevelopRecordResult RawDevelopRecorder::record(const RawDevelopRecordInput& i
         previewCrop, in.previewWidth, in.previewHeight,
         (presented.lensMirror & rawrcam::geometry::kLensMirrorHorizontal) != 0u,
         (presented.lensMirror & rawrcam::geometry::kLensMirrorVertical) != 0u);
+    // Rawr 17U fork: the idle video viewfinder is gyro-stabilised and zoomed like the recording (present.frag
+    // stabSource), so OIS is off before the press and the screen does not change when it is pressed. Only where the
+    // recording is stabilised the same way: its window at 1x, no lens undistort or mirror (VideoRecorder fast path).
+    auto& stab = rawrcam::geometry::presentStabilizerWarp();
+    stab.active = false;
+    if (in.idleVideoStabilize && recordWindow.width != 0 && !presented.lensWarp &&
+        presented.lensMirror == 0u && !(rawrcam::camera::currentDigitalZoom() > 1.0f)) {
+        (void)idleStabilizerWarp(in.rawWidth, in.rawHeight, recordKept, recordWindow, in.videoCropOutWidth,
+                                 in.videoCropOutHeight, stab, in.stabilizeOwnsEngine);
+    }
     monitor_.present(presented, previewCrop.x, previewCrop.y, previewCrop.width, previewCrop.height);
+    stab.active = false;
     performance_.markPresentationDone(slot.command, in.slotIndex);
     performance_.markFrameDone(slot.command, in.slotIndex);
-    return {rawReadStage};
+    return {rawReadStage, multiframePushed};
 }
 
 std::array<float, 9> RawDevelopRecorder::composeCameraToAp1(const std::array<float, 9>& matrix) {
@@ -814,7 +1008,7 @@ void RawDevelopRecorder::recordSceneExposure(VkCommandBuffer command, uint32_t f
                                              const std::array<float, 4>& wb,
                                              const std::array<float, 4>& spot, uint32_t weighting,
                                              const std::array<float, 4>& focus,
-                                             const std::array<float, 4>& sample) const {
+                                             const std::array<float, 4>& sample, float inputScale) const {
     // Luma row = AP1 luma . camera->AP1 (column-major), the same working
     // space the render applies its gain in. White is the WB ceiling.
     constexpr std::array<float, 3> ap1Luma{0.2722287168f, 0.6740817658f, 0.0536895174f};
@@ -826,7 +1020,7 @@ void RawDevelopRecorder::recordSceneExposure(VkCommandBuffer command, uint32_t f
     float whiteLuma = 0.0f;
     for (size_t c = 0; c < 3; ++c) whiteLuma += lumaRow[c] * ceilings[c];
     monitor_.recordSceneExposure(command, frameSlot, view, width, height, lumaRow, 0.9f * whiteLuma, spot, weighting,
-                                 ceilings, focus, sample);
+                                 ceilings, focus, sample, inputScale);
 }
 
 void RawDevelopRecorder::recordVideoScopes(VkCommandBuffer command, uint32_t slot, VkImageView view, VkImage image,

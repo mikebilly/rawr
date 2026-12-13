@@ -4,9 +4,11 @@
 #include <rawr/zsl_ring/RawImageRing.h>
 #include <vulkan/vulkan.h>
 
+#include <chrono>
 #include <cstdint>
 #include <cstring>
 #include <deque>
+#include <functional>
 #include <mutex>
 #include <stdexcept>
 #include <string>
@@ -39,6 +41,10 @@ class RawBurstUpload final {
     // is published only once it is fully built (a deque keeps references stable).
     std::deque<Image> images;
     std::mutex imagesMutex;
+    // Totals over every add (guarded by imagesMutex): writing staging, and GPU copy from submit to fence
+    // (that wait includes whatever else the queue is running, e.g. the merge).
+    double fillMs = 0.0, gpuMs = 0.0;
+    unsigned uploads = 0;
     // Destroys the image add() created for this view (its ref.frameId - 1 slot is
     // reused by nothing; the list keeps indices stable).
     void release(const rawr::zsl_ring::GpuRawImageView& view) {
@@ -114,6 +120,14 @@ class RawBurstUpload final {
     // Packed RAW16 (width * 2 bytes per row) into a new device-local R16 image.
     rawr::zsl_ring::GpuRawImageView add(const vulkan::VulkanContext& vk, std::mutex& mutex, uint32_t width,
                                         uint32_t height, uint64_t timestamp, const uint8_t* raw, size_t rawBytes) {
+        return addFilled(vk, mutex, width, height, timestamp,
+                         [raw, rawBytes](uint8_t* staging) { std::memcpy(staging, raw, rawBytes); });
+    }
+    // Same, with the caller writing the packed RAW16 (width * 2 bytes per row) straight into the staging memory,
+    // e.g. reading it from the journal file: no intermediate buffer.
+    rawr::zsl_ring::GpuRawImageView addFilled(const vulkan::VulkanContext& vk, std::mutex& mutex, uint32_t width,
+                                              uint32_t height, uint64_t timestamp,
+                                              const std::function<void(uint8_t*)>& fill) {
         uint64_t frameId = 0;
         {
             std::lock_guard<std::mutex> lock(imagesMutex);
@@ -156,7 +170,9 @@ class RawBurstUpload final {
         vi.format = VK_FORMAT_R16_UINT;
         vi.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
         raw_burst_upload_detail::check(vkCreateImageView(device, &vi, nullptr, &i.view));
-        std::memcpy(mapped, raw, rawBytes);
+        const auto fillBegin = std::chrono::steady_clock::now();
+        fill(static_cast<uint8_t*>(mapped));
+        const auto gpuBegin = std::chrono::steady_clock::now();
         raw_burst_upload_detail::check(vkResetCommandBuffer(command, 0));
         raw_burst_upload_detail::check(vkResetFences(device, 1, &fence));
         VkCommandBufferBeginInfo begin{};
@@ -195,6 +211,12 @@ class RawBurstUpload final {
             raw_burst_upload_detail::check(vkQueueSubmit(vk.queue(), 1, &submit, fence));
         }
         raw_burst_upload_detail::check(vkWaitForFences(device, 1, &fence, VK_TRUE, UINT64_MAX));
+        {
+            std::lock_guard<std::mutex> lock(imagesMutex);
+            fillMs += std::chrono::duration<double, std::milli>(gpuBegin - fillBegin).count();
+            gpuMs += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - gpuBegin).count();
+            ++uploads;
+        }
         return {{frameId, timestamp, width, height}, i.image, i.view, VK_FORMAT_R16_UINT, req.size};
     }
 };

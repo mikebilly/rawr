@@ -87,6 +87,10 @@ struct DenoiseRequest {
     // (raw_denoise::DenoiseParams::noiseThresholdUv / garrote). 0 / false: shipped single-frame behaviour.
     float noiseThresholdUv = 0.0f;
     bool garrote = false;
+    // The source carries the lens shading of record()'s shading map (applied over the whole image, as the multiframe
+    // output's prepare stage does): the noise model is scaled by each pixel's gain
+    // (raw_denoise::DenoiseParams::shadingGains), so shaded corners are denoised like the centre. Off: shipped behaviour.
+    bool shadingAwareNoise = false;
 };
 class PostDemosaicProcessor final {
    public:

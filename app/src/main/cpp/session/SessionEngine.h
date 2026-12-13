@@ -52,6 +52,10 @@ class SessionEngine {
     // Camera-domain surface used by the C-API forwards. All locking and
     // cross-domain sequencing stay inside the called methods.
     [[nodiscard]] rawrcam::camera::CameraControlSurface& cameraControls() noexcept { return cameraControls_; }
+    // Rawr 17U fork, lens switch while recording: whether the lens's RAW fills the recording's frame (always when
+    // not recording, or when its size is not known), and the start of a switch (its pause is not counted as drops).
+    bool videoLensFits(const std::string& lensId);
+    void noteLensSwitch(const std::string& lensId);
     // Demotes a RAW reader that never delivered a frame to CPU-only usage and
     // restarts the session. Call on the serial lane before tickSession().
     void tickRawReaderUsage();
@@ -65,6 +69,8 @@ class SessionEngine {
     // [halve]: 2x smaller after the aspect crop (1080p with the phone upright).
     // Video mode above 30 fps: frame inside the high-fps sensor mode's image area.
     void setVideoHighFps(bool high);
+    /** Rawr 17U fork: the RAW codec is chosen (its monitor is set): the viewfinder shows the whole image area. */
+    void setVideoRawFrame(bool raw);
     void setVideoPreviewCropOut(uint32_t width, uint32_t height, uint32_t aspectNum = 0, uint32_t aspectDen = 0,
                                 bool halve = false);
     // Keeps the recording processing for this size (0x0 = full RAW, Open
@@ -104,9 +110,12 @@ class SessionEngine {
     // Face detections in display-normalized coordinates for the viewfinder
     // overlay, as a JSON array [[x,y,w,h,score],...]. Empty array when none.
     std::string faceDetectionsDisplaySnapshot();
-    // Rawr 17U fork: not on the LOFIC lens, whose packed RAW14 Long is always read on the CPU (by design, not a fallback).
+    // Rawr 17U fork: not on the LOFIC lens, whose packed RAW14 Long is always read on the CPU (by design, not a fallback),
+    // nor on a RAW16 geometry the device cannot import at all (pipeline/Raw16CpuCompatPolicy.h):
+    // nothing the user can do about it, so it is a validated decision, not a notice.
     [[nodiscard]] bool rawCpuIngressActive() const noexcept {
-        return realtime_.coordinator().cpuIngressActive() && !realtime_.coordinator().packed14Active();
+        const auto& coordinator = realtime_.coordinator();
+        return coordinator.cpuIngressActive() && !coordinator.packed14Active() && !coordinator.raw16CpuCompatRequired();
     }
     [[nodiscard]] capture::multiframe::MultiframeCaptureCoordinator::BracketHold bracketHold() const noexcept {
         return capture_.multiframe().bracketHold();
@@ -146,7 +155,12 @@ class SessionEngine {
     void setPersistentEngineEnabled(bool enabled);
     // longFrames: HDR+ Bracketed post-shutter frames planned after these
     // maxFrames burst frames; frozen as burst frames when they would be skipped.
-    uint32_t prepareExperimentalMultiframe(uint32_t maxFrames, uint32_t longFrames = 0u);
+    // rextureLongFrame: Rexture's post-shutter long frames (Ed's #180).
+    uint32_t prepareExperimentalMultiframe(uint32_t maxFrames, uint32_t longFrames = 0u, bool rextureLongFrame = false);
+    // From apos-fandango's rawr-xiaomi14u (flash, Dec 5): 0 off, 1 auto, 2 on, 3 torch.
+    void setFlashMode(int mode);
+    // From apos-fandango's rawr-xiaomi14u (Night): ends a long-exposure burst now; the frames already in are merged.
+    bool stopLongExposureBurst();
     uint64_t startPreparedMultiframeCapture(rawrcam::encoding::dng::DngCaptureContext baseDng,
                                             rawrcam::encoding::dng::DngCaptureContext mergedDng,
                                             rawrcam::capture::JpegCaptureRequest mergedJpeg, bool dumpRzslRequested,
@@ -239,6 +253,10 @@ class SessionEngine {
     // spot-AE, and face-box mapping. Call with mu_ held. Identity (disabled)
     // unless video mode armed with a valid in-sensor output size.
     rawrcam::geometry::SourceCropRect previewVideoCropRectLocked() const;
+    // Rawr 17U fork: frame (RAW buffer) minus camera (active array) position, normalized: a 60 fps mode fills only
+    // part of the buffer (image.cropEdgesHighFps) with the centre of the sensor, while faces and AF regions are in
+    // full active-array coordinates.
+    rawrcam::geometry::NormalizedPoint frameFromActiveShiftLocked() const;
     void shutdown();
     bool setPresentationSurface(JNIEnv* env, jobject surfaceObj, int displayRotationDegrees);
     uint64_t cameraSetupGeneration_ = 0;
@@ -274,6 +292,15 @@ class SessionEngine {
             consumeIngress(std::move(event), drops);
         }};
     std::atomic<uint64_t> videoIngressDrops_{0};
+    // Rawr 17U fork, lens switch while recording: frames lost while the camera reopens are the switch's pause, not
+    // drops. From the old lens's reader going away until shortly after the new lens is configured they are set
+    // aside (mu_).
+    uint64_t lensSwitchDrops_ = 0;
+    uint32_t lensSwitches_ = 0;
+    std::optional<uint64_t> lensSwitchDropBase_;
+    int64_t lensSwitchUntilMs_ = 0;
+    uint64_t videoDropTotalLocked();
+    void settleLensSwitchDropsLocked();
     uint64_t ingressSlowReports_ = 0;
     std::string filesDir_;
 
@@ -316,6 +343,7 @@ class SessionEngine {
     uint32_t videoAspectDen_ = 0;
     bool videoCropHalve_ = false;
     bool videoHighFps_ = false;  // mu_
+    bool videoRawFrame_ = false;  // mu_
     void applyVideoCropLocked();
     // Base frame (0x0 = the image area) with the aspect crop applied.
     void videoFrameLocked(uint32_t& width, uint32_t& height) const;
@@ -390,9 +418,18 @@ class SessionEngine {
     // Merged mode on a capture-stream lens: requests a burst of full-size
     // stills, waits for them, uploads them and prepares the merge. Frames, or 0.
     uint32_t prepareFullSizeBurst(uint32_t maxFrames);
+    // Rawr 17U fork: the same for a lens whose photo stream returns its frame in the buffer's top-left corner
+    // (photoKeepsCorner): each frame keeps that corner. Kept apart from Ed's burst (session/SessionCornerBurst.cpp).
+    uint32_t prepareCornerBurst(uint32_t maxFrames);
     // Long shutter on a viewfinder-stream lens: a burst of post-shutter
     // frames at that shutter, adopted as the prepared merge (0: none).
+    std::mutex longBurstMu_;
+    std::weak_ptr<rawrcam::capture::multiframe::BracketCollector> longBurstCollector_;
     uint32_t prepareLongExposureBurst(uint32_t maxFrames, int64_t exposureTimeNs);
+    uint32_t prepareFlashBurst(uint32_t maxFrames);
+    uint32_t adoptCollectedBurst(const std::shared_ptr<rawrcam::capture::multiframe::BracketCollector>& collector,
+                                 std::chrono::steady_clock::time_point deadline, const char* label,
+                                 std::chrono::milliseconds idle = std::chrono::milliseconds(0));
     uint64_t nextFullSizeBurstTag_ = 1ull << 62;  // apart from photo request ids
     // A capture-stream lens: photos come only from its full-size stills, never a binned viewfinder frame.
     bool fullSizeStillsOnly();

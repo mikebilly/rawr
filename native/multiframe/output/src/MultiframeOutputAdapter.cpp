@@ -1,6 +1,7 @@
 #include <rawr/raw_multiframe_output/MultiframeOutputAdapter.h>
 
 #include <chrono>
+#include <cstdint>
 #include <cstring>
 #include <algorithm>
 #include <cmath>
@@ -73,6 +74,51 @@ std::uint32_t MultiframeOutputAdapter::memoryType(std::uint32_t bits, VkMemoryPr
     throw std::runtime_error("multiframe output: no matching memory type");
 }
 
+void MultiframeOutputAdapter::allocateReadback(VkBuffer& buffer, VkDeviceMemory& memory, void*& mapped) {
+    VkBufferCreateInfo bufferInfo{};
+    bufferInfo.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
+    bufferInfo.size = readbackBytes_;
+    bufferInfo.usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT;
+    bufferInfo.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+    check(vkCreateBuffer(device_, &bufferInfo, nullptr, &buffer), "multiframe output create readback buffer");
+    VkMemoryRequirements bufferRequirements{};
+    vkGetBufferMemoryRequirements(device_, buffer, &bufferRequirements);
+    VkMemoryAllocateInfo bufferAllocation{};
+    bufferAllocation.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
+    bufferAllocation.allocationSize = bufferRequirements.size;
+    readbackCached_ = false;
+    readbackCoherent_ = true;
+    bufferAllocation.memoryTypeIndex = UINT32_MAX;
+    if (preferCachedReadback_) {
+        // Cached and coherent first, then cached alone (reads then need an invalidate).
+        VkPhysicalDeviceMemoryProperties properties{};
+        vkGetPhysicalDeviceMemoryProperties(physical_, &properties);
+        constexpr VkMemoryPropertyFlags cached = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_CACHED_BIT;
+        for (const bool wantCoherent : {true, false}) {
+            for (std::uint32_t i = 0; i < properties.memoryTypeCount && bufferAllocation.memoryTypeIndex == UINT32_MAX;
+                 ++i) {
+                const VkMemoryPropertyFlags flags = properties.memoryTypes[i].propertyFlags;
+                const bool coherent = (flags & VK_MEMORY_PROPERTY_HOST_COHERENT_BIT) != 0;
+                if ((bufferRequirements.memoryTypeBits & (1u << i)) && (flags & cached) == cached &&
+                    coherent == wantCoherent) {
+                    bufferAllocation.memoryTypeIndex = i;
+                    readbackCached_ = true;
+                    readbackCoherent_ = coherent;
+                }
+            }
+        }
+    }
+    if (bufferAllocation.memoryTypeIndex == UINT32_MAX) {
+        bufferAllocation.memoryTypeIndex = memoryType(
+            bufferRequirements.memoryTypeBits, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
+    }
+    check(vkAllocateMemory(device_, &bufferAllocation, nullptr, &memory),
+          "multiframe output allocate readback buffer");
+    check(vkBindBufferMemory(device_, buffer, memory, 0), "multiframe output bind readback buffer");
+    check(vkMapMemory(device_, memory, 0, readbackBytes_, 0, &mapped),
+          "multiframe output map readback buffer");
+}
+
 void MultiframeOutputAdapter::initialize(VkPhysicalDevice physical, VkDevice device, std::uint32_t queueFamily,
                                          Submit submit, std::uint32_t width, std::uint32_t height) {
     reset();
@@ -123,24 +169,7 @@ void MultiframeOutputAdapter::initialize(VkPhysicalDevice physical, VkDevice dev
     viewInfo.subresourceRange.layerCount = 1;
     check(vkCreateImageView(device_, &viewInfo, nullptr, &projectionView_), "multiframe output create projection view");
 
-    VkBufferCreateInfo bufferInfo{};
-    bufferInfo.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
-    bufferInfo.size = readbackBytes_;
-    bufferInfo.usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT;
-    bufferInfo.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
-    check(vkCreateBuffer(device_, &bufferInfo, nullptr, &readback_), "multiframe output create readback buffer");
-    VkMemoryRequirements bufferRequirements{};
-    vkGetBufferMemoryRequirements(device_, readback_, &bufferRequirements);
-    VkMemoryAllocateInfo bufferAllocation{};
-    bufferAllocation.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
-    bufferAllocation.allocationSize = bufferRequirements.size;
-    bufferAllocation.memoryTypeIndex = memoryType(
-        bufferRequirements.memoryTypeBits, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
-    check(vkAllocateMemory(device_, &bufferAllocation, nullptr, &readbackMemory_),
-          "multiframe output allocate readback buffer");
-    check(vkBindBufferMemory(device_, readback_, readbackMemory_, 0), "multiframe output bind readback buffer");
-    check(vkMapMemory(device_, readbackMemory_, 0, readbackBytes_, 0, &mapped_),
-          "multiframe output map readback buffer");
+    allocateReadback(readback_, readbackMemory_, mapped_);
 
     VkDescriptorSetLayoutBinding bindings[6]{};
     for (std::uint32_t i = 0; i < 6; ++i) {
@@ -220,7 +249,8 @@ void MultiframeOutputAdapter::initialize(VkPhysicalDevice physical, VkDevice dev
     check(vkCreateFence(device_, &fenceInfo, nullptr, &fence_), "multiframe output fence");
 }
 
-void MultiframeOutputAdapter::recordReadback(VkImage source, bool sourceIsProjection) {
+void MultiframeOutputAdapter::recordReadback(VkImage source, bool sourceIsProjection, VkBuffer destination) {
+    if (!destination) destination = readback_;
     VkImageMemoryBarrier toTransfer{};
     toTransfer.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
     toTransfer.srcAccessMask = sourceIsProjection ? VK_ACCESS_SHADER_WRITE_BIT : VK_ACCESS_SHADER_READ_BIT;
@@ -239,14 +269,14 @@ void MultiframeOutputAdapter::recordReadback(VkImage source, bool sourceIsProjec
     copy.imageSubresource.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
     copy.imageSubresource.layerCount = 1;
     copy.imageExtent = {width_, height_, 1};
-    vkCmdCopyImageToBuffer(command_, source, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, readback_, 1, &copy);
+    vkCmdCopyImageToBuffer(command_, source, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, destination, 1, &copy);
     VkBufferMemoryBarrier hostBarrier{};
     hostBarrier.sType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER;
     hostBarrier.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
     hostBarrier.dstAccessMask = VK_ACCESS_HOST_READ_BIT;
     hostBarrier.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
     hostBarrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-    hostBarrier.buffer = readback_;
+    hostBarrier.buffer = destination;
     hostBarrier.size = readbackBytes_;
     VkImageMemoryBarrier toGeneral = toTransfer;
     toGeneral.srcAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
@@ -258,7 +288,18 @@ void MultiframeOutputAdapter::recordReadback(VkImage source, bool sourceIsProjec
                          &hostBarrier, 1, &toGeneral);
 }
 
+void MultiframeOutputAdapter::invalidateMapped(VkDeviceMemory memory) const {
+    if (readbackCoherent_) return;
+    VkMappedMemoryRange range{};
+    range.sType = VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE;
+    range.memory = memory ? memory : readbackMemory_;
+    range.offset = 0;
+    range.size = VK_WHOLE_SIZE;
+    check(vkInvalidateMappedMemoryRanges(device_, 1, &range), "multiframe output invalidate readback");
+}
+
 PackedRaw16 MultiframeOutputAdapter::copyMapped() const {
+    invalidateMapped();
     PackedRaw16 out{};
     out.width = width_;
     out.height = height_;
@@ -269,6 +310,26 @@ PackedRaw16 MultiframeOutputAdapter::copyMapped() const {
 }
 
 PackedRaw16 MultiframeOutputAdapter::readBase(VkImage rawR16Uint) {
+    runBaseReadback(rawR16Uint, readback_);
+    return copyMapped();
+}
+
+void MultiframeOutputAdapter::readBaseInto(VkImage rawR16Uint, std::vector<std::uint8_t>& pixels) {
+    runBaseReadback(rawR16Uint, readback_);
+    invalidateMapped();
+    pixels.resize(static_cast<std::size_t>(readbackBytes_));
+    std::memcpy(pixels.data(), mapped_, pixels.size());
+}
+
+const std::uint8_t* MultiframeOutputAdapter::readBaseToSlot(VkImage rawR16Uint, unsigned slot) {
+    if (slot > 1u) throw std::invalid_argument("multiframe output: readback slot");
+    if (slot == 1u && !readbackAlt_) allocateReadback(readbackAlt_, readbackAltMemory_, mappedAlt_);
+    runBaseReadback(rawR16Uint, slot == 1u ? readbackAlt_ : readback_);
+    invalidateMapped(slot == 1u ? readbackAltMemory_ : readbackMemory_);
+    return static_cast<const std::uint8_t*>(slot == 1u ? mappedAlt_ : mapped_);
+}
+
+void MultiframeOutputAdapter::runBaseReadback(VkImage rawR16Uint, VkBuffer destination) {
     if (!device_ || !rawR16Uint) {
         throw std::invalid_argument("multiframe output: invalid base image");
     }
@@ -279,7 +340,7 @@ PackedRaw16 MultiframeOutputAdapter::readBase(VkImage rawR16Uint) {
     begin.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
     begin.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
     check(vkBeginCommandBuffer(command_, &begin), "multiframe output begin base");
-    recordReadback(rawR16Uint, false);
+    recordReadback(rawR16Uint, false, destination);
     check(vkEndCommandBuffer(command_), "multiframe output end base");
     VkSubmitInfo submitInfo{};
     submitInfo.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
@@ -287,7 +348,6 @@ PackedRaw16 MultiframeOutputAdapter::readBase(VkImage rawR16Uint) {
     submitInfo.pCommandBuffers = &command_;
     submit_(submitInfo, fence_);
     check(vkWaitForFences(device_, 1, &fence_, VK_TRUE, UINT64_MAX), "multiframe output base fence");
-    return copyMapped();
 }
 
 PackedRaw16 MultiframeOutputAdapter::projectMerged(VkImage mergedImage, VkImageView mergedView,
@@ -567,7 +627,17 @@ void MultiframeOutputAdapter::prepare(VkImageView mergedView, std::uint32_t lscW
     sensorClipOrApplied_ = useSensorClip;
 }
 
+void MultiframeOutputAdapter::releaseReadbackAlt() noexcept {
+    if (device_ && mappedAlt_) vkUnmapMemory(device_, readbackAltMemory_);
+    if (device_ && readbackAlt_) vkDestroyBuffer(device_, readbackAlt_, nullptr);
+    if (device_ && readbackAltMemory_) vkFreeMemory(device_, readbackAltMemory_, nullptr);
+    mappedAlt_ = nullptr;
+    readbackAlt_ = VK_NULL_HANDLE;
+    readbackAltMemory_ = VK_NULL_HANDLE;
+}
+
 void MultiframeOutputAdapter::releaseDngResources() noexcept {
+    releaseReadbackAlt();
     if (device_ && mapped_) vkUnmapMemory(device_, readbackMemory_);
     if (device_ && readback_) vkDestroyBuffer(device_, readback_, nullptr);
     if (device_ && readbackMemory_) vkFreeMemory(device_, readbackMemory_, nullptr);
@@ -606,6 +676,7 @@ void MultiframeOutputAdapter::reset() noexcept {
     if (device_ && pipelineF32_) vkDestroyPipeline(device_, pipelineF32_, nullptr);
     if (device_ && pipelineLayout_) vkDestroyPipelineLayout(device_, pipelineLayout_, nullptr);
     if (device_ && descriptorLayout_) vkDestroyDescriptorSetLayout(device_, descriptorLayout_, nullptr);
+    releaseReadbackAlt();
     if (device_ && readback_) vkDestroyBuffer(device_, readback_, nullptr);
     if (device_ && readbackMemory_) vkFreeMemory(device_, readbackMemory_, nullptr);
     if (device_ && projectionView_) vkDestroyImageView(device_, projectionView_, nullptr);

@@ -157,6 +157,11 @@ void applySingleFrameCaptureMetadata(encoding::jpeg::JpegCaptureContext& output,
     output.exifOrientation = turns == 1u ? 6u : (turns == 2u ? 3u : (turns == 3u ? 8u : 1u));
     output.exposureTimeNs = captured.metadata.exposureTimeNs;
     output.sensitivity = captured.metadata.sensitivity;
+    if (captured.metadata.flashState >= 0)
+        // EXIF Flash: 1 fired; the torch isn't a flash (0).
+        output.exifFlash = std::uint16_t((captured.metadata.flashState == 3 /* FIRED */ ||
+                                          captured.metadata.flashState == 4 /* PARTIAL */) &&
+                                         captured.metadata.flashMode != 2 /* TORCH */ ? 1 : 0);
     output.aperture = captured.metadata.aperture;
     output.focalLengthMm = captured.metadata.focalLengthMm;
     output.digitalZoomRatio = encoding::jpeg::captureDigitalZoomRatio(camera.geometry.activeArray,

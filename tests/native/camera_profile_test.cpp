@@ -516,9 +516,9 @@ void testProfileJson() {
         const auto cfa = parseCameraProfile(R"({"lenses":[{"id":"q","cameraId":"5","cfa":{"block":4,"order":"GRBG","live":"fast","photo":"standard"}},
             {"id":"o","cameraId":"0","cfa":{"order":"BGGR"}}]})");
         assert(cfa && cfa->lenses[0].sensorLayoutBlock == 4 && cfa->lenses[0].colourOrder == 1u);
-        assert(cfa->lenses[0].liveRemosaic == 0u && cfa->lenses[0].photoRemosaic == 1u);
+        assert(cfa->lenses[0].liveRemosaic == 0u && cfa->lenses[0].photoRemosaic == 3u);  // "standard" reads as Detail
         assert(cfa->lenses[1].sensorLayoutBlock == 1 && cfa->lenses[1].colourOrder == 3u);
-        assert(cfa->lenses[1].liveRemosaic == 1u && cfa->lenses[1].photoRemosaic == 2u);  // defaults
+        assert(cfa->lenses[1].liveRemosaic == 1u && cfa->lenses[1].photoRemosaic == 3u);  // defaults
         assert(serializeCameraProfile(*parseCameraProfile(serializeCameraProfile(*cfa))) == serializeCameraProfile(*cfa));
         // Detail remosaic (live GPU and single-photo CPU) round-trips.
         const auto detail = parseCameraProfile(
@@ -526,6 +526,12 @@ void testProfileJson() {
         assert(detail && detail->lenses[0].liveRemosaic == 3u && detail->lenses[0].photoRemosaic == 3u);
         assert(serializeCameraProfile(*parseCameraProfile(serializeCameraProfile(*detail))) ==
                serializeCameraProfile(*detail));
+        // Detail+ (Detail and the thin-feature stage) round-trips.
+        const auto detailPlus =
+            parseCameraProfile(R"({"lenses":[{"id":"d","cameraId":"5","cfa":{"block":2,"photo":"detail+"}}]})");
+        assert(detailPlus && detailPlus->lenses[0].photoRemosaic == 4u);
+        assert(serializeCameraProfile(*parseCameraProfile(serializeCameraProfile(*detailPlus))) ==
+               serializeCameraProfile(*detailPlus));
         assert(!parseCameraProfile(R"({"lenses":[{"id":"a","cameraId":"0","cfa":{"block":3}}]})"));
         assert(!parseCameraProfile(R"({"lenses":[{"id":"a","cameraId":"0","cfa":{"order":"RGBG"}}]})"));
         // Reduced photo output: 4x4 photo layout only; round-trips through the serializer.
@@ -544,6 +550,10 @@ void testProfileJson() {
         assert(bayer->lenses[1].photoReduced && bayer->lenses[1].photoReduced25 && !bayer->lenses[1].photoPhaseFit);
         assert(bayer->lenses[2].photoReduced && bayer->lenses[2].photoReduced25);
         assert(serializeCameraProfile(*parseCameraProfile(serializeCameraProfile(*bayer))) == serializeCameraProfile(*bayer));
+        // A single quad stream (1x ISZ) keeps the per-position correction for the stills remosaiced from it.
+        const auto isz = parseCameraProfile(R"({"lenses":[{"id":"i","cameraId":"2","cfa":{"block":2,"photoPhaseFit":true}}]})");
+        assert(isz && isz->lenses[0].photoPhaseFit);
+        assert(serializeCameraProfile(*parseCameraProfile(serializeCameraProfile(*isz))) == serializeCameraProfile(*isz));
         assert(serializeCameraProfile(*bayer).find("\"photoOutput\":\"reduced25\"") != std::string::npos);
         assert(still->lenses[0].vendorKeys[0].scope == CameraKeySetting::Scope::Still);
         assert(still->lenses[0].vendorKeys[1].scope == CameraKeySetting::Scope::Decision);

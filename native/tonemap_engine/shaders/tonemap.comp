@@ -150,6 +150,7 @@ UL;
 #endif
 
 #include "color/cst.glsl"
+#include "color/opendrt.glsl"
 #include "lut/lut3d.glsl"
 
 // Benchmark switch retains the original CST with the same parameter ABI.
@@ -160,6 +161,34 @@ UL;
 // its safety fallbacks at creation so they add no per-pixel branch overhead.
 layout(constant_id = 0) const bool COMBINE_USER_GAMUT = true;
 layout(constant_id = 1) const bool COMBINE_NEUTRAL_GAMUT = true;
+// Render path baked into the pipeline (RAWR_TONEMAP_RENDER_PATH builds, the
+// still and preview engines). RENDER_PATH 0 picks the path per dispatch from
+// P; the others are the one path P selects (TonemapEngine checks P against it
+// before every dispatch) and let the compiler drop the rest. The unused
+// AgX/log/direct/LUT code held registers: on Adreno 840 the NTRL still ran in
+// 10.6 ms with every path compiled in and 4.3 ms with only its own. The
+// arithmetic of each path is the same either way. Other builds keep the
+// original runtime branches unchanged (the generic form ran some video paths
+// slower).
+#ifndef RAWR_TONEMAP_RENDER_PATH
+#define RAWR_TONEMAP_RENDER_PATH 0
+#endif
+#if RAWR_TONEMAP_RENDER_PATH
+layout(constant_id = 2) const uint RENDER_PATH = 0u;
+const uint RAWR_PATH_ANY = 0u, RAWR_PATH_LOG = 1u, RAWR_PATH_AGX = 2u, RAWR_PATH_DIRECT = 3u,
+           RAWR_PATH_RENDER_LUT = 4u, RAWR_PATH_NEUTRAL = 5u, RAWR_PATH_NEUTRAL_POST_LUT = 6u;
+#define RAWR_PICK(RUNTIME, PATH) (RENDER_PATH == RAWR_PATH_ANY ? (RUNTIME) : RENDER_PATH == (PATH))
+#define notPathLog() (RENDER_PATH == RAWR_PATH_ANY ? (P.directRender.x != 3u) : RENDER_PATH != RAWR_PATH_LOG)
+#else
+#define RAWR_PICK(RUNTIME, PATH) (RUNTIME)
+#define notPathLog() (P.directRender.x != 3u)
+#endif
+#define RAWR_LUT_ON (P.lutControl.x != 0u && P.lutControl.y > 0u && P.lutBlend.x > 0.0)
+#define pathLog() RAWR_PICK(P.directRender.x == 3u, RAWR_PATH_LOG)
+#define pathAgx() RAWR_PICK(P.directRender.x == 4u, RAWR_PATH_AGX)
+#define pathDirect() RAWR_PICK(P.directRender.x != 0u, RAWR_PATH_DIRECT)
+#define pathRenderLut() RAWR_PICK(RAWR_LUT_ON && P.lutOutput.z == 0u, RAWR_PATH_RENDER_LUT)
+#define pathPostLut() RAWR_PICK(RAWR_LUT_ON && P.lutOutput.z == 1u, RAWR_PATH_NEUTRAL_POST_LUT)
 vec3 rawrTonemapCst(vec3 rgb, uint srcGamut, uint srcTf, uint dstGamut, uint dstTf, mat4 gamut) {
 #if RAWR_TONEMAP_COMBINED_CST
     if (srcGamut == dstGamut && srcTf == dstTf) return rgb;
@@ -438,7 +467,7 @@ void main() {
     // slope 1 at the clip point so nothing below it changes, s set so that e = H lands on 1.15. All channels by the same factor,
     // so hue is kept. SDR render only: the gain map's HDR tap does not go through this, so the compressed range comes back as
     // highlight headroom there. Not on the scene-referred LOG path.
-    if (P.directRender.x != 3u && P.reserved0.x > 0.0) {
+    if (notPathLog() && P.reserved0.x > 0.0) {
         float lumaAp1 = dot(vec3(0.2722287168, 0.6740817658, 0.0536895174), work);
         float eAbove = log2(max(lumaAp1, 1.0e-6)) + P.reserved0.x;  // EV above the reference's clip point
         if (eAbove > 0.0) {
@@ -451,23 +480,30 @@ void main() {
         }
     }
 
-    if (P.directRender.x != 3u && P.adaptiveTone.x > 0.0) {
+    if (notPathLog() && P.adaptiveTone.x > 0.0) {
         float baselineY = dot(vec3(0.2722287168, 0.6740817658, 0.0536895174), work) * exp2(P.renderConfig.y);
         work *= rawrAdaptiveToneGain(baselineY, P.adaptiveTone.xyz);
     }
     vec3 encoded;
-    if (P.directRender.x == 3u) {
+    if (pathLog()) {
         // LOG is scene-referred: only the capture AE gain applies. No render
         // exposure, creative controls, SDR shoulder or LUT may alter this curve.
-        encoded = rawrCst(work * exp2(P.renderConfig.y), RAWR_GAMUT_ACESCG_AP1,
-                          RAWR_TF_LINEAR, P.directRender.y, P.directRender.z);
-    } else if (P.directRender.x == 4u) {
+        if (P.directRender.z == RAWR_TF_HLG_OPENDRT || P.directRender.z == RAWR_TF_PQ_OPENDRT) {
+            // Rawr 17U fork: HDR video through OpenDRT (color/opendrt.glsl), from scene-linear Rec.2020.
+            vec3 scene = rawrCst(work * exp2(P.renderConfig.y), RAWR_GAMUT_ACESCG_AP1, RAWR_TF_LINEAR,
+                                 RAWR_GAMUT_REC2020, RAWR_TF_LINEAR);
+            encoded = P.directRender.z == RAWR_TF_PQ_OPENDRT ? rawrOpenDrtPq(scene) : rawrOpenDrtHlg(scene);
+        } else {
+            encoded = rawrCst(work * exp2(P.renderConfig.y), RAWR_GAMUT_ACESCG_AP1,
+                              RAWR_TF_LINEAR, P.directRender.y, P.directRender.z);
+        }
+    } else if (pathAgx()) {
         // AgX carries its own curve and look: neither the grade nor the display
         // trims run.
         vec3 srgbLinear = clamp(agxRender(work * exp2(P.renderConfig.y + P.exposureSaturation.y)), 0.0, 1.0);
         encoded = P.directRender.z == RAWR_TF_REC709 ? rawrEncodeTransfer(srgbLinear, RAWR_TF_REC709)
                                                      : srgbOETF(srgbLinear);
-    } else if (P.directRender.x != 0u) {
+    } else if (pathDirect()) {
         // Direct sRGB/Rec.709: grade in the output encoding before the clamp, so
         // Highlights can still pull values above display white into range.
         bool rec709 = P.directRender.x == 2u;
@@ -495,7 +531,7 @@ void main() {
         // space, and only the boundary CSTs use the declared spaces; there is
         // never an implicit CST between LUT stages. A post-render LUT starts
         // from Rawr's encoded sRGB result (below).
-        if (P.lutControl.x != 0u && P.lutControl.y > 0u && P.lutBlend.x > 0.0 && P.lutOutput.z == 0u) {
+        if (pathRenderLut()) {
             uint lutTf = P.lutControl.w;
             bool logInput = lutTf == RAWR_TF_DAVINCI_INTERMEDIATE || lutTf == RAWR_TF_LOGC3 || lutTf == RAWR_TF_SLOG3 ||
                             lutTf == RAWR_TF_VLOG || lutTf == RAWR_TF_FLOG2C;
@@ -529,7 +565,7 @@ void main() {
         if (gradeActive() || displayTrimsActive()) encoded = clamp(encoded, 0.0, 1.0);
         encoded = applyDisplayTrims(encoded);
 
-        if (P.lutControl.x != 0u && P.lutControl.y > 0u && P.lutBlend.x > 0.0 && P.lutOutput.z == 1u) {
+        if (pathPostLut()) {
             vec3 beforeLut = encoded;
             vec3 lutIn = rawrUserCst(beforeLut, RAWR_GAMUT_SRGB_REC709, RAWR_TF_SRGB, P.lutControl.z, P.lutControl.w, P.userInputGamut);
             vec3 lutOut = rawrEvaluateUserLutChain(lutIn);

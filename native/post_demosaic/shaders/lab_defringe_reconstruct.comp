@@ -14,22 +14,33 @@ layout(std430, binding = 3) readonly buffer Stats {
     float blocks[];
 }
 stats;
-shared float ls[576], as[576], bs[576], ws[576];
+// 24x24 tile (16x16 group plus a 4-pixel apron) for the 9x9 chroma average:
+// a*w, b*w, w. Before that, .w holds XYZ Y for the brightness-step test.
+shared vec4 abw[576];
 // Purple chroma over a 32x32 tile (16x16 group plus an 8-pixel apron) for the
-// 17x17 purple-object test.
-const int kObjectRadius = 8, kObjectTile = 16 + 2 * kObjectRadius;
+// 17x17 purple-object test. The 24x24 tile above lies inside it. Before that,
+// its first 384 entries hold the 9-wide row maxima of Y (shared memory is
+// what limits occupancy for the many groups that only copy).
+const int kObjectRadius = 8, kObjectTile = 16 + 2 * kObjectRadius, kApron = kObjectRadius - 4;
 shared float ps[kObjectTile * kObjectTile];
-shared uint groupNeeded;
-shared float maxima[256], columnMax[16], groupMax;
+#define ls(i) abw[i].w
+#define rowMax ps
+// Candidate pixels are compacted so idle lanes and waves skip the window loops.
+shared uint groupNeeded, candidateCount, candidates[256];
+shared float candidateEdge[256];
 void main() {
     uint lane = gl_LocalInvocationIndex;
     ivec2 p = ivec2(gl_GlobalInvocationID.xy), maxp = ivec2(pc.width, pc.height) - 1;
+    ivec2 local = ivec2(gl_LocalInvocationID.xy);
     bool valid = p.x < int(pc.width) && p.y < int(pc.height);
     vec4 orig = imageLoad(original, clamp(p, ivec2(0), maxp));
     float score = scoreAt(clamp(p, ivec2(0), maxp));
     float threshold = 5. * pow(pc.threshold / 33., 2.) * stats.mean;
     bool candidate = valid && pc.strength > 0. && stats.mean > 1e-8 && score > .75 * threshold;
-    if (lane == 0) groupNeeded = 0;
+    if (lane == 0) {
+        groupNeeded = 0;
+        candidateCount = 0;
+    }
     barrier();
     if (candidate) atomicOr(groupNeeded, 1);
     barrier();
@@ -38,87 +49,94 @@ void main() {
         return;
     }
     ivec2 origin = ivec2(gl_WorkGroupID.xy) * 16 - 4;
-    // Upper bound on every candidate's 9x9 neighborhood brightness.
-    // Rejecting a whole group here cannot reject a pixel that passes the exact guard below.
-    float localMax = 0.;
     for (uint i = lane; i < 576; i += 256) {
         ivec2 q = clamp(origin + ivec2(i % 24, i / 24), ivec2(0), maxp);
-        float Y = (cameraToXyz * imageLoad(original, q).rgb).y;
-        ls[i] = Y;
-        localMax = max(localMax, Y);
-    }
-    maxima[lane] = localMax;
-    barrier();
-    if (lane < 16) {
-        float value = 0.;
-        for (uint i = 0; i < 16; i++) value = max(value, maxima[lane + 16 * i]);
-        columnMax[lane] = value;
+        ls(i) = (cameraToXyz * imageLoad(original, q).rgb).y;
     }
     barrier();
-    if (lane == 0) {
-        float value = 0.;
-        for (uint i = 0; i < 16; i++) value = max(value, columnMax[i]);
-        groupMax = value;
-        groupNeeded = 0;
+    for (uint i = lane; i < 384; i += 256) {
+        uint row = (i / 16) * 24 + i % 16;
+        float m = ls(row);
+        for (uint k = 1; k < 9; k++) m = max(m, ls(row + k));
+        rowMax[i] = m;
     }
     barrier();
+    // Exact 9x9 brightness step. edge = smoothstep(.10, .25, step) is 0 at or
+    // below .10, which leaves the pixel unchanged, so such pixels stop here.
     float centerY = (cameraToXyz * orig.rgb).y;
-    candidate = candidate && (pc.edgeMode <= 0. || groupMax - centerY > .10);
-    if (candidate) atomicOr(groupNeeded, 1);
+    float maxY = centerY;
+    for (int k = 0; k < 9; k++) maxY = max(maxY, rowMax[(local.y + k) * 16 + local.x]);
+    candidate = candidate && (pc.edgeMode <= 0. || maxY - centerY > .10);
+    if (candidate) {
+        uint slot = atomicAdd(candidateCount, 1);
+        candidates[slot] = lane;
+        candidateEdge[slot] = pc.edgeMode > 0. ? smoothstep(.10, .25, maxY - centerY) : 1.;
+    }
     barrier();
-    if (groupNeeded == 0) {
+    uint count = candidateCount;
+    if (count == 0) {
         if (valid) imageStore(dst, p, orig);
         return;
     }
-    // Reconstruct neighbor chroma only for groups that can change.
-    for (uint i = lane; i < 576; i += 256) {
-        ivec2 q = clamp(origin + ivec2(i % 24, i / 24), ivec2(0), maxp);
-        vec2 ab = unpackHalf2x16(packHalf2x16(clamp(toLab(imageLoad(original, q).rgb).yz, vec2(-65504.), vec2(65504.))));
-        float w = 1. / max(scoreAt(q) + stats.mean, 1e-8);
-        as[i] = ab.x * w;
-        bs[i] = ab.y * w;
-        ws[i] = w;
-    }
+    // Neighbor chroma for groups that can change: one Lab conversion per texel.
     ivec2 objectOrigin = ivec2(gl_WorkGroupID.xy) * 16 - kObjectRadius;
     for (uint i = lane; i < uint(kObjectTile * kObjectTile); i += 256) {
-        ivec2 q = clamp(objectOrigin + ivec2(int(i) % kObjectTile, int(i) / kObjectTile), ivec2(0), maxp);
-        ps[i] = purpleChroma(toLab(imageLoad(original, q).rgb).yz);
+        ivec2 t = ivec2(int(i) % kObjectTile, int(i) / kObjectTile);
+        ivec2 q = clamp(objectOrigin + t, ivec2(0), maxp);
+        vec2 ab = toLab(imageLoad(original, q).rgb).yz;
+        ps[i] = purpleChroma(ab);
+        ivec2 inner = t - kApron;
+        if (all(greaterThanEqual(inner, ivec2(0))) && all(lessThan(inner, ivec2(24)))) {
+            vec2 h = unpackHalf2x16(packHalf2x16(clamp(ab, vec2(-65504.), vec2(65504.))));
+            float w = 1. / max(scoreAt(q) + stats.mean, 1e-8);
+            abw[inner.y * 24 + inner.x] = vec4(h.x * w, h.y * w, w, 0.);
+        }
     }
     barrier();
-    if (!valid) return;
-    if (!candidate) {
-        imageStore(dst, p, orig);
-        return;
-    }
-    vec3 lab = toLab(orig.rgb);
-    float confidence = smoothstep(.75 * threshold, 1.25 * threshold, score);
-    float maxY = centerY;
-    vec2 sum = vec2(0);
-    float norm = 0., purpleMass = 0.;
-    ivec2 local = ivec2(gl_LocalInvocationID.xy);
-    for (int y = 0; y < 9; y++)
-        for (int x = 0; x < 9; x++) {
-            int at = (local.y + y) * 24 + local.x + x;
-            sum += vec2(as[at], bs[at]);
-            norm += ws[at];
-            maxY = max(maxY, ls[at]);
-        }
-    float edge = pc.edgeMode > 0. ? smoothstep(.10, .25, maxY - centerY) : 1.;
+    if (valid && !candidate) imageStore(dst, p, orig);
+    if (lane >= count) return;
+    uint index = candidates[lane];
+    ivec2 at = ivec2(index % 16, index / 16), pixel = ivec2(gl_WorkGroupID.xy) * 16 + at;
+    vec4 base = imageLoad(original, pixel);
+    vec3 lab = toLab(base.rgb);
+    float edge = candidateEdge[lane];
+    float confidence = smoothstep(.75 * threshold, 1.25 * threshold, scoreAt(pixel));
     // A fringe is a thin purple line between neutral surfaces, so purple fills
     // little of a 17x17 window; the edge of a real purple object (a petal
     // against sky) has the object's own purple across much of it. Back off
-    // as the window's purple approaches the pixel's own.
+    // as the window's purple approaches the pixel's own. The count is exact,
+    // so it stops once the share is past either end of the ramp.
+    const int kSide = 2 * kObjectRadius + 1, kArea = kSide * kSide;
+    const int kObjectMassHi = 139, kObjectMassLo = 109;  // ceil(.48 * 289), floor(.38 * 289)
     float similar = .5 * purpleChroma(lab.yz);
-    for (int y = 0; y <= 2 * kObjectRadius; y++)
-        for (int x = 0; x <= 2 * kObjectRadius; x++)
-            purpleMass += step(similar, ps[(local.y + y) * kObjectTile + local.x + x]);
-    const float objectArea = float((2 * kObjectRadius + 1) * (2 * kObjectRadius + 1));
-    float purpleShare = purpleMass / objectArea;
-    float object = smoothstep(kPurpleObjectLo, kPurpleObjectHi, purpleShare);
+    // An early stop substitutes a mass on the same side of the ramp (full or
+    // empty window), so the object factor below is unchanged.
+    int mass = 0;
+    for (int y = 0; y < kSide; y++) {
+        int row = (at.y + y) * kObjectTile + at.x;
+        for (int x = 0; x < kSide; x++) mass += ps[row + x] < similar ? 0 : 1;
+        if (mass >= kObjectMassHi) {
+            mass = kArea;
+            break;
+        }
+        if (mass + (kSide - 1 - y) * kSide <= kObjectMassLo) {
+            mass = 0;
+            break;
+        }
+    }
+    float object = smoothstep(kPurpleObjectLo, kPurpleObjectHi, float(mass) / float(kArea));
     float weight = clamp(pc.strength * edge * confidence * (1. - object), 0., 1.);
     if (weight <= 0.) {
-        imageStore(dst, p, orig);
+        imageStore(dst, pixel, base);
         return;
     }
-    imageStore(dst, p, vec4(clamp(fromLab(vec3(lab.x, mix(lab.yz, sum / norm, weight))), vec3(-60000.), vec3(60000.)), orig.a));
+    vec2 sum = vec2(0);
+    float norm = 0.;
+    for (int y = 0; y < 9; y++)
+        for (int x = 0; x < 9; x++) {
+            vec4 v = abw[(at.y + y) * 24 + at.x + x];
+            sum += v.xy;
+            norm += v.z;
+        }
+    imageStore(dst, pixel, vec4(clamp(fromLab(vec3(lab.x, mix(lab.yz, sum / norm, weight))), vec3(-60000.), vec3(60000.)), base.a));
 }

@@ -86,7 +86,7 @@ internal fun CompactTeleZoomButton(state: CaptureUiState, dispatch: CaptureDispa
         icon = Icons.Outlined.Tune,
         title = "TELE",
         valueText = valueText,
-        locked = mm != TeleOpticalZoom.MIN_MM || TeleZoomSheetState.open || TeleZoomSheetState.alwaysOn,
+        locked = mm != TeleOpticalZoom.MIN_MM || TeleZoomSheetState.open || TeleZoomSheetState.alwaysOnNow,
         testTag = COMPACT_TELE_ZOOM,
         semanticsDescription = "Tele optical zoom $valueText. Tap for the zoom sheet, scrub to adjust, " +
             "double tap for ${TeleOpticalZoom.MIN_MM} mm.",
@@ -95,7 +95,7 @@ internal fun CompactTeleZoomButton(state: CaptureUiState, dispatch: CaptureDispa
         modifier = modifier
             .onGloballyPositioned { TeleZoomSheetState.cellBounds = it.boundsInRoot() }
             .pointerInput(Unit) {
-                detectTapGestures(
+                detectTapsNoDoubleTapWait(
                     onTap = {
                         if (!dragging) {
                             haptics.selection()
@@ -149,23 +149,34 @@ internal fun CompactTeleZoomButton(state: CaptureUiState, dispatch: CaptureDispa
 internal object TeleZoomSheetState {
     var open by androidx.compose.runtime.mutableStateOf(false)
 
-    /** The control's look (Settings > Capture > Tele Zoom Control). */
+    /** The control's look (Settings > Viewfinder & controls > Tele Zoom Control). */
     var style by androidx.compose.runtime.mutableStateOf(com.rawr.camera.model.TeleZoomStyle.BAR)
 
     /** The TELE cell in root coordinates: a tap there while the WB strip (modal, with its scrim) is open opens this. */
     var cellBounds: androidx.compose.ui.geometry.Rect? = null
 
-    /** Settings > Capture > Tele Zoom Always On: the control stays up while the tele is selected. */
+    /** Settings > Viewfinder & controls > Tele Zoom Always On: the control stays up while the tele is selected. */
     var alwaysOn by androidx.compose.runtime.mutableStateOf(false)
 
     /** The lens modes popup is open (it sits where the bar does). */
     var lensPopupOpen by androidx.compose.runtime.mutableStateOf(false)
 
+    /**
+     * Rawr 17U fork: Always On as it applies now. (Held sideways with the bottom layout kept an edge style was drawn as
+     * the tape under the picture and Always On left out there; since Dec 7 the edge control itself stays, turned
+     * upright at the picture's foot by the thumb - CaptureViewfinder - so Always On applies everywhere again.)
+     */
+    val alwaysOnNow: Boolean get() = alwaysOn
+
     /** The bar above the exposure row: opened, or always on while no other slider sits there. */
-    val barShown: Boolean get() = (open || (alwaysOn && SliderBar.spec == null)) && !lensPopupOpen
+    val barShown: Boolean get() = (open || (alwaysOnNow && SliderBar.spec == null)) && !lensPopupOpen
 
     /** The edge control (Wheel / Dial / Rocker): opened, or always on. */
     val edgeShown: Boolean get() = open || alwaysOn
+
+    /** Rawr 17U fork: the style drawn now (the chosen one; see alwaysOnNow for the kept bottom layout held sideways). */
+    val shownStyle: com.rawr.camera.model.TeleZoomStyle
+        get() = style
 }
 
 /**
@@ -174,19 +185,28 @@ internal object TeleZoomSheetState {
  * (the TELE cell closes it).
  */
 @Composable
-internal fun TeleZoomSheet(state: CaptureUiState, dispatch: CaptureDispatch, modifier: Modifier = Modifier) {
+internal fun TeleZoomSheet(
+    state: CaptureUiState,
+    dispatch: CaptureDispatch,
+    modifier: Modifier = Modifier,
+    /** In place of the lens row (regrouped capture screen): the FOCAL tape alone, at the row's height. */
+    inPlace: Boolean = false
+) {
     val mm = state.teleZoomMm.coerceIn(TeleOpticalZoom.MIN_MM, TeleOpticalZoom.MAX_MM)
     Column(
         modifier
-            .background(Color.Black.copy(alpha = .66f), RoundedCornerShape(14.dp))
+            .then(
+                if (inPlace) Modifier.flatPanel(CaptureFlat.Fill, CapturePalette.shape(14.dp))
+                else Modifier.flatSheet(RoundedCornerShape(14.dp), Color.Black.copy(alpha = .66f))
+            )
             .pointerInput(Unit) { detectTapGestures(onTap = {}) }  // taps inside never reach the viewfinder
             .testTag("tele_zoom_sheet")
-            .padding(8.dp),
+            .padding(if (inPlace) 3.dp else 8.dp),
         verticalArrangement = Arrangement.spacedBy(7.dp)
     ) {
         // ✕ at the start, like the WB strip; the presets centred over the FOCAL rail, like its mark.
-        if (TeleZoomSheetState.style != com.rawr.camera.model.TeleZoomStyle.TAPE) Box(Modifier.fillMaxWidth()) {
-            if (!TeleZoomSheetState.alwaysOn) Box(Modifier.align(Alignment.CenterStart)) {
+        if (!inPlace && TeleZoomSheetState.shownStyle != com.rawr.camera.model.TeleZoomStyle.TAPE) Box(Modifier.fillMaxWidth()) {
+            if (!TeleZoomSheetState.alwaysOnNow) Box(Modifier.align(Alignment.CenterStart)) {
                 SheetTabChip("✕", active = false, tag = "tele_sheet_close") { TeleZoomSheetState.open = false }
             }
             Row(
@@ -204,7 +224,8 @@ internal fun TeleZoomSheet(state: CaptureUiState, dispatch: CaptureDispatch, mod
         FocalRail(
             mm = mm,
             onSelect = { dispatch(SetTeleZoomMm(it)) },
-            modifier = Modifier.fillMaxWidth().height(CaptureDimens.ExposureControlHeight)
+            modifier = if (inPlace) Modifier.fillMaxWidth().weight(1f)
+            else Modifier.fillMaxWidth().height(CaptureDimens.ExposureControlHeight)
         )
     }
 }
@@ -226,7 +247,7 @@ private fun FocalRail(mm: Int, onSelect: (Int) -> Unit, modifier: Modifier = Mod
     var dragging by remember { mutableStateOf(false) }
     androidx.compose.runtime.LaunchedEffect(mm) { if (!dragging && !pos.isRunning) pos.snapTo(mm.toFloat()) }
     val measurer = rememberTextMeasurer()
-    val accent = CaptureColors.Accent
+    val accent = if (DockLayout.on) DockLayout.Accent else CaptureColors.Accent
     val numberStyle = TextStyle(color = Color.White.copy(alpha = .5f), fontSize = 8.sp, fontFamily = CaptureMono)
     val valueStyle = TextStyle(color = Color.White.copy(alpha = .98f), fontSize = 10.sp, fontFamily = CaptureMono,
         fontWeight = FontWeight.SemiBold)

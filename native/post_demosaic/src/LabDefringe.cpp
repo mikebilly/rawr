@@ -62,6 +62,8 @@ struct LabDefringe::Impl {
     VkDescriptorSet sets[2]{};
     VkPipeline pipelines[3]{};
     bool initialized = false;
+    VkQueryPool timestamps = VK_NULL_HANDLE;
+    uint32_t firstTimestamp = 0;
     Impl(VkPhysicalDevice pd, VkDevice d, uint32_t w, uint32_t h) : device(d), width(w), height(h) {
         try {
             if (!w || !h) throw std::invalid_argument("Lab defringe empty geometry");
@@ -200,6 +202,8 @@ struct LabDefringe::Impl {
             vkUpdateDescriptorSets(device, 4, writes, 0, nullptr);
         }
         vkCmdPushConstants(cmd, layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pc), &pc);
+        if (timestamps)
+            vkCmdWriteTimestamp(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, timestamps, firstTimestamp);
         for (int i = 0; i < 3; ++i) {
             vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipelines[i]);
             vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, layout, 0, 1, &sets[i == 2 ? 1 : 0], 0,
@@ -207,6 +211,8 @@ struct LabDefringe::Impl {
             vkCmdDispatch(cmd, i == 1 ? 1 : (width + 15) / 16, i == 1 ? 1 : (height + 15) / 16, 1);
             vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 1,
                                  &mb, 0, nullptr, 0, nullptr);
+            if (timestamps)
+                vkCmdWriteTimestamp(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, timestamps, firstTimestamp + 1 + i);
         }
     }
 };
@@ -218,4 +224,8 @@ void LabDefringe::record(VkCommandBuffer cmd, VkImageView source, VkImageView ta
     impl_->record(cmd, source, target, camera, strength);
 }
 uint64_t LabDefringe::allocatedBytes() const noexcept { return impl_->bytes; }
+void LabDefringe::setTimestampQueries(VkQueryPool pool, uint32_t first) noexcept {
+    impl_->timestamps = pool;
+    impl_->firstTimestamp = first;
+}
 }  // namespace rawr::post

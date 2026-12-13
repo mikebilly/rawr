@@ -68,9 +68,12 @@
 #include "mf_rx_block_match_r1_prod.h"
 #include "mf_rx_block_match_r4_prod.h"
 #include "mf_rx_lk_prod.h"
+#include "mf_rx_lk_fine_prod.h"
 #include "mf_rx_fill_prod.h"
 #include "mf_rx_robust_prod.h"
+#include "mf_rx_robust_shadow_prod.h"
 #include "mf_rx_accumulate_prod.h"
+#include "mf_rx_accumulate_shadow_prod.h"
 #include "mf_rx_finalize_prod.h"
 #include "mf_rx_rcd_direction_prod.h"
 #include "mf_rx_rcd_green_prod.h"
@@ -84,8 +87,11 @@
 #include "mf_rx_accumulate_lean_prod.h"
 #include "mf_rx_cand_select_lean_prod.h"
 #include "mf_rx_accumulate_lean_fit_prod.h"
+#include "mf_rx_accumulate_fit_uniform_black_prod.h"
 #include "mf_rx_fit_motion_prod.h"
 #include "mf_rx_merged_cfa_prod.h"
+#include "mf_rx_hot_detect_prod.h"
+#include "mf_rx_hot_conceal_prod.h"
 namespace rawr::raw_gpu_pipeline {
 namespace {
 struct B {
@@ -99,6 +105,17 @@ struct Spec {
     const unsigned char* trace;
     size_t traceN;
     std::vector<B> b;
+};
+const std::vector<B> kRobustImages = {
+    {0, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE}, {1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE}, {2, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE},
+    {3, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE}, {4, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE}, {5, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE},
+    {6, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE}, {7, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE}, {8, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE},
+    {9, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE}};
+const std::vector<B> kAccumulateImages = {
+    {0, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE}, {1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE}, {2, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE}, {3, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE},
+    {4, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE}, {5, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE}, {6, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE}, {7, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE},
+    {8, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE}, {9, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE}, {10, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE}, {11, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE},
+    {12, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE}, {13, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE}, {14, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE}, {15, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE},
 };
 const std::array<Spec, static_cast<size_t>(ShaderId::Count)> specs{{{"noise_estimate",
                                    mf_noise_estimate_prod_spv,
@@ -273,12 +290,14 @@ const std::array<Spec, static_cast<size_t>(ShaderId::Count)> specs{{{"noise_esti
                                    {{0, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE}, {1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE}, {2, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE}, {3, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE}, {4, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE}}},
                                   {"rx_lk", mf_rx_lk_prod_spv, mf_rx_lk_prod_spv_size, mf_rx_lk_prod_spv, mf_rx_lk_prod_spv_size,
                                    {{0, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE}, {1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE}, {2, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE}, {3, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE}}},
+                                  {"rx_lk_fine", mf_rx_lk_fine_prod_spv, mf_rx_lk_fine_prod_spv_size, mf_rx_lk_fine_prod_spv, mf_rx_lk_fine_prod_spv_size,
+                                   {{0, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE}, {1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE}, {2, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE}, {3, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE}}},
                                   {"rx_fill", mf_rx_fill_prod_spv, mf_rx_fill_prod_spv_size, mf_rx_fill_prod_spv, mf_rx_fill_prod_spv_size,
                                    {{0, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE}, {1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE}}},
                                   {"rx_robust", mf_rx_robust_prod_spv, mf_rx_robust_prod_spv_size, mf_rx_robust_prod_spv, mf_rx_robust_prod_spv_size,
-                                   {{0, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE}, {1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE}, {2, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE}, {3, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE}, {4, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE}, {5, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE}, {6, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE}, {7, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE}, {8, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE}, {9, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE}}},
+                                   kRobustImages},
                                   {"rx_accumulate", mf_rx_accumulate_prod_spv, mf_rx_accumulate_prod_spv_size, mf_rx_accumulate_prod_spv, mf_rx_accumulate_prod_spv_size,
-                                   {{0, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE}, {1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE}, {2, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE}, {3, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE}, {4, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE}, {5, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE}, {6, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE}, {7, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE}, {8, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE}, {9, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE}, {10, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE}, {11, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE}, {12, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE}, {13, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE}, {14, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE}, {15, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE}}},
+                                   kAccumulateImages},
                                   {"rx_finalize", mf_rx_finalize_prod_spv, mf_rx_finalize_prod_spv_size, mf_rx_finalize_prod_spv, mf_rx_finalize_prod_spv_size,
                                    {{0, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE}, {1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE}, {2, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE}, {3, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE}, {4, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE}, {5, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE}, {6, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE}, {7, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE}, {8, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE}, {9, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE}, {10, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE}, {11, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE}, {12, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE}}},
                                   {"rx_rcd_direction", mf_rx_rcd_direction_prod_spv, mf_rx_rcd_direction_prod_spv_size, mf_rx_rcd_direction_prod_spv, mf_rx_rcd_direction_prod_spv_size,
@@ -300,15 +319,29 @@ const std::array<Spec, static_cast<size_t>(ShaderId::Count)> specs{{{"noise_esti
                                   {"rx_moving", mf_rx_moving_prod_spv, mf_rx_moving_prod_spv_size, mf_rx_moving_prod_spv, mf_rx_moving_prod_spv_size,
                                    {{0, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE}, {1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE}, {2, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE}, {3, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE}, {4, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE}, {5, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE}, {6, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE}}},
                                   {"rx_accumulate_lean", mf_rx_accumulate_lean_prod_spv, mf_rx_accumulate_lean_prod_spv_size, mf_rx_accumulate_lean_prod_spv, mf_rx_accumulate_lean_prod_spv_size,
-                                   {{0, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE}, {1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE}, {2, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE}, {3, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE}, {4, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE}, {5, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE}, {6, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE}, {7, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE}, {8, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE}, {9, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE}, {10, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE}, {11, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE}, {12, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE}, {13, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE}, {14, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE}, {15, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE}}},
+                                   kAccumulateImages},
                                   {"rx_cand_select_lean", mf_rx_cand_select_lean_prod_spv, mf_rx_cand_select_lean_prod_spv_size, mf_rx_cand_select_lean_prod_spv, mf_rx_cand_select_lean_prod_spv_size,
-                                   {{0, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE}, {1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE}, {2, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE}, {3, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE}}},
+                                   {{0, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE}, {1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE}, {2, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE}, {3, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE}, {4, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE}}},
                                   {"rx_accumulate_lean_fit", mf_rx_accumulate_lean_fit_prod_spv, mf_rx_accumulate_lean_fit_prod_spv_size, mf_rx_accumulate_lean_fit_prod_spv, mf_rx_accumulate_lean_fit_prod_spv_size,
-                                   {{0, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE}, {1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE}, {2, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE}, {3, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE}, {4, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE}, {5, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE}, {6, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE}, {7, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE}, {8, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE}, {9, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE}, {10, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE}, {11, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE}, {12, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE}, {13, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE}, {14, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE}, {15, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE}}},
+                                   kAccumulateImages},
                                   {"rx_fit_motion", mf_rx_fit_motion_prod_spv, mf_rx_fit_motion_prod_spv_size, mf_rx_fit_motion_prod_spv, mf_rx_fit_motion_prod_spv_size,
                                    {{0, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE}, {1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE}, {2, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE}, {3, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE}, {4, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE}, {5, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE}, {6, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE}}},
                                   {"rx_merged_cfa", mf_rx_merged_cfa_prod_spv, mf_rx_merged_cfa_prod_spv_size, mf_rx_merged_cfa_prod_spv, mf_rx_merged_cfa_prod_spv_size,
-                                   {{0, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE}, {1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE}, {2, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE}, {3, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE}, {4, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE}, {5, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE}, {6, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE}, {7, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE}, {8, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE}, {9, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE}, {10, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE}, {11, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE}, {12, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE}}}}};
+                                   {{0, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE}, {1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE}, {2, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE}, {3, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE}, {4, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE}, {5, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE}, {6, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE}, {7, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE}, {8, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE}, {9, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE}, {10, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE}, {11, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE}, {12, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE}}},
+                                  {"rx_accumulate_fit_uniform_black", mf_rx_accumulate_fit_uniform_black_prod_spv, mf_rx_accumulate_fit_uniform_black_prod_spv_size, mf_rx_accumulate_fit_uniform_black_prod_spv, mf_rx_accumulate_fit_uniform_black_prod_spv_size,
+                                   kAccumulateImages},
+                                  {"rx_robust_shadow", mf_rx_robust_shadow_prod_spv, mf_rx_robust_shadow_prod_spv_size,
+                                   mf_rx_robust_shadow_prod_spv, mf_rx_robust_shadow_prod_spv_size, kRobustImages},
+                                  {"rx_accumulate_shadow", mf_rx_accumulate_shadow_prod_spv, mf_rx_accumulate_shadow_prod_spv_size,
+                                   mf_rx_accumulate_shadow_prod_spv, mf_rx_accumulate_shadow_prod_spv_size, kAccumulateImages},
+                                  // Rawr 17U fork: hot pixels of long-exposure bursts (NIGHT).
+                                  {"rx_hot_detect", mf_rx_hot_detect_prod_spv, mf_rx_hot_detect_prod_spv_size,
+                                   mf_rx_hot_detect_prod_spv, mf_rx_hot_detect_prod_spv_size,
+                                   {{0, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE}, {1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE},
+                                    {2, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER}}},
+                                  {"rx_hot_conceal", mf_rx_hot_conceal_prod_spv, mf_rx_hot_conceal_prod_spv_size,
+                                   mf_rx_hot_conceal_prod_spv, mf_rx_hot_conceal_prod_spv_size,
+                                   {{0, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE}, {1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER}}}}};
 void ck(VkResult r, const char* w) {
     if (r != VK_SUCCESS) throw std::runtime_error(std::string(w) + " VkResult=" + std::to_string(r));
 }
@@ -320,6 +353,35 @@ VkShaderModule sm(VkDevice d, const unsigned char* p, size_t n) {
     VkShaderModule m = VK_NULL_HANDLE;
     ck(vkCreateShaderModule(d, &c, nullptr, &m), "mf shader module");
     return m;
+}
+constexpr uint32_t kSetsPerProgram = 1024;   // one set per dispatch of a program in one chunk (Rexture grain pass: 4 per strip)
+VkDescriptorPool makeDescriptorPool(VkDevice d, const std::vector<VkDescriptorPoolSize>& sizes) {
+    VkDescriptorPoolCreateInfo pci{};
+    pci.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO;
+    pci.flags = 0;
+    pci.maxSets = kSetsPerProgram;
+    pci.poolSizeCount = uint32_t(sizes.size());
+    pci.pPoolSizes = sizes.data();
+    VkDescriptorPool pool = VK_NULL_HANDLE;
+    ck(vkCreateDescriptorPool(d, &pci, nullptr, &pool), "mf descriptor pool");
+    return pool;
+}
+VkPipeline makePipeline(VkDevice device, VkPipelineLayout layout, const unsigned char* code, size_t size) {
+    auto module = sm(device, code, size);
+    VkPipelineShaderStageCreateInfo stage{};
+    stage.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
+    stage.stage = VK_SHADER_STAGE_COMPUTE_BIT;
+    stage.module = module;
+    stage.pName = "main";
+    VkComputePipelineCreateInfo info{};
+    info.sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO;
+    info.stage = stage;
+    info.layout = layout;
+    VkPipeline pipeline = VK_NULL_HANDLE;
+    auto result = vkCreateComputePipelines(device, VK_NULL_HANDLE, 1, &info, nullptr, &pipeline);
+    vkDestroyShaderModule(device, module, nullptr);
+    ck(result, "mf compute pipeline");
+    return pipeline;
 }
 }  // namespace
 void VulkanExecutor::initialize(VkDevice d, bool wantTrace) {
@@ -346,6 +408,7 @@ void VulkanExecutor::initialize(VkDevice d, bool wantTrace) {
         "rx_block_match_r1",
         "rx_block_match_r4",
         "rx_lk",
+        "rx_lk_fine",
         "rx_fill",
         "rx_robust",
         "rx_accumulate",
@@ -364,6 +427,11 @@ void VulkanExecutor::initialize(VkDevice d, bool wantTrace) {
         "rx_accumulate_lean_fit",
         "rx_fit_motion",
         "rx_merged_cfa",
+        "rx_accumulate_fit_uniform_black",
+        "rx_robust_shadow",
+        "rx_accumulate_shadow",
+        "rx_hot_detect",
+        "rx_hot_conceal",
     };
     static_assert(sizeof(kOrder) / sizeof(kOrder[0]) == static_cast<size_t>(ShaderId::Count),
                   "executor spec order table out of sync with ShaderId");
@@ -394,38 +462,20 @@ void VulkanExecutor::initialize(VkDevice d, bool wantTrace) {
         lc.pushConstantRangeCount = 1;
         lc.pPushConstantRanges = &pr;
         ck(vkCreatePipelineLayout(d, &lc, nullptr, &p.layout), "mf pipeline layout");
-        auto mk = [&](const unsigned char* bytes, size_t n, VkPipeline* out) {
-            auto m = sm(d, bytes, n);
-            VkPipelineShaderStageCreateInfo st{};
-            st.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
-            st.stage = VK_SHADER_STAGE_COMPUTE_BIT;
-            st.module = m;
-            st.pName = "main";
-            VkComputePipelineCreateInfo pc{};
-            pc.sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO;
-            pc.stage = st;
-            pc.layout = p.layout;
-            auto r = vkCreateComputePipelines(d, VK_NULL_HANDLE, 1, &pc, nullptr, out);
-            vkDestroyShaderModule(d, m, nullptr);
-            ck(r, "mf compute pipeline");
-        };
-        mk(s.prod, s.prodN, &p.prod);
-        if (wantTrace) mk(s.trace, s.traceN, &p.trace);
+        // Warm the common uniform-black fit. Compile the per-phase fit and experimental shadow variants on demand.
+        const auto shader = static_cast<ShaderId>(i);
+        if (shader != ShaderId::RxAccumulateLeanFit && shader != ShaderId::RxRobustShadow && shader != ShaderId::RxAccumulateShadow)
+            p.prod = makePipeline(d, p.layout, s.prod, s.prodN);
+        if (wantTrace) p.trace = makePipeline(d, p.layout, s.trace, s.traceN);
         std::vector<VkDescriptorPoolSize> ps;
         uint32_t ni = 0, nb = 0;
         for (auto b : s.b) (b.t == VK_DESCRIPTOR_TYPE_STORAGE_IMAGE ? ni : nb)++;
         if (wantTrace) nb++;
         if (ni) ps.push_back({VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, ni});
         if (nb) ps.push_back({VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, nb});
-        constexpr uint32_t kSetsPerProgram = 1024;   // one set per dispatch of a program in one chunk (Rexture grain pass: 4 per strip)
         for (auto& q : ps) q.descriptorCount *= kSetsPerProgram;
-        VkDescriptorPoolCreateInfo pci{};
-        pci.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO;
-        pci.flags = 0;
-        pci.maxSets = kSetsPerProgram;
-        pci.poolSizeCount = uint32_t(ps.size());
-        pci.pPoolSizes = ps.data();
-        ck(vkCreateDescriptorPool(d, &pci, nullptr, &p.pool), "mf descriptor pool");
+        p.poolSizes = std::move(ps);
+        p.pools[0] = makeDescriptorPool(d, p.poolSizes);
     }
 }
 void VulkanExecutor::record(VkCommandBuffer cmd, ShaderId id, const DispatchBindings& in, const void* push,
@@ -464,10 +514,11 @@ void VulkanExecutor::record(VkCommandBuffer cmd, ShaderId id, const DispatchBind
         for (const auto e : s.b) known |= e.n == x.binding;
         if (!known) throw std::invalid_argument("multiframe executor: unexpected buffer binding");
     }
+    if (!useTrace && !p.prod) p.prod = makePipeline(device_, p.layout, s.prod, s.prodN);
     VkDescriptorSet set = VK_NULL_HANDLE;
     VkDescriptorSetAllocateInfo ai{};
     ai.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO;
-    ai.descriptorPool = p.pool;
+    ai.descriptorPool = p.pools[batchSlot_];
     ai.descriptorSetCount = 1;
     ai.pSetLayouts = &p.dsl;
     ck(vkAllocateDescriptorSets(device_, &ai, &set), "mf transient descriptor set");
@@ -516,10 +567,15 @@ void VulkanExecutor::record(VkCommandBuffer cmd, ShaderId id, const DispatchBind
     if (pushN) vkCmdPushConstants(cmd, p.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, pushN, push);
     vkCmdDispatch(cmd, gx, gy, gz);
 }
-void VulkanExecutor::beginBatch() {
+void VulkanExecutor::beginBatch(std::uint32_t slot) {
     if (!device_) throw std::logic_error("multiframe executor: not initialized");
-    for (auto& p : programs_)
-        if (p.pool) ck(vkResetDescriptorPool(device_, p.pool, 0), "mf reset descriptor pool");
+    if (slot >= kBatchSlots) throw std::invalid_argument("multiframe executor: invalid batch slot");
+    for (auto& p : programs_) {
+        if (!p.pools[0]) continue;   // not initialized
+        if (!p.pools[slot]) p.pools[slot] = makeDescriptorPool(device_, p.poolSizes);
+        else ck(vkResetDescriptorPool(device_, p.pools[slot], 0), "mf reset descriptor pool");
+    }
+    batchSlot_ = slot;
 }
 void computeWriteBarrier(VkCommandBuffer c) {
     VkMemoryBarrier b{};
@@ -532,7 +588,8 @@ void computeWriteBarrier(VkCommandBuffer c) {
 void VulkanExecutor::reset() noexcept {
     if (device_)
         for (auto& p : programs_) {
-            if (p.pool) vkDestroyDescriptorPool(device_, p.pool, nullptr);
+            for (auto pool : p.pools)
+                if (pool) vkDestroyDescriptorPool(device_, pool, nullptr);
             if (p.trace) vkDestroyPipeline(device_, p.trace, nullptr);
             if (p.prod) vkDestroyPipeline(device_, p.prod, nullptr);
             if (p.layout) vkDestroyPipelineLayout(device_, p.layout, nullptr);
@@ -541,5 +598,6 @@ void VulkanExecutor::reset() noexcept {
         }
     device_ = VK_NULL_HANDLE;
     trace_ = false;
+    batchSlot_ = 0;
 }
 }  // namespace rawr::raw_gpu_pipeline

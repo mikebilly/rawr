@@ -5,6 +5,7 @@
 // Source metadata is carried; the resolution-dependent parts are rewritten.
 #include <tinydng.h>
 
+#include <array>
 #include <cstdint>
 #include <functional>
 #include <string>
@@ -22,6 +23,8 @@ struct ConvertResult {
     bool cancelled = false;
     std::string error;
     uint32_t width = 0, height = 0;
+    // Rawr 17U fork, Linear DNG: the largest value the image held (values past 1.0 are cut to it).
+    double linearPeak = 0.0;
 };
 
 struct ConvertOptions {
@@ -46,6 +49,22 @@ ConvertResult recompressDng(const std::string& source, const std::string& destin
 ConvertResult downscaleDng(const std::string& source, const std::string& destination, DngDownscale scale,
                            const ConvertProgress& progress = {}, const ConvertCancelled& cancelled = {},
                            const ConvertOptions& options = {});
+
+// Rawr 17U fork: a demosaiced image (the Renderer's cache) for a Linear DNG.
+struct LinearImage {
+    // width x height RGBA, IEEE half floats, camera RGB before white balance, 1.0 = the source's white level.
+    const uint16_t* rgbaHalf = nullptr;
+    uint32_t width = 0, height = 0;
+    std::array<uint32_t, 4> crop{};  // x, y, width, height of the area written (the source's crop)
+    bool keepWarp = true;            // carry the source's WarpRectilinear (lens distortion), opcode list 3
+};
+
+// Rawr 17U fork: a LinearRaw DNG (DNG 1.4, 16-bit float RGB) of [image] with the source's colour metadata (matrices,
+// calibration, AsShotNeutral, BaselineExposure, profile), EXIF and GPS. Raw developers (Lightroom) read it without
+// their own demosaic. Black 0, white 1.0 (the source's white); values past it are cut there.
+ConvertResult writeLinearDng(const std::string& source, const LinearImage& image, const std::string& destination,
+                             const ConvertProgress& progress = {}, const ConvertCancelled& cancelled = {},
+                             const ConvertOptions& options = {});
 
 // Raw metadata of a downscaled image. Owns the rewritten opcode parameters.
 class BinnedRaw {

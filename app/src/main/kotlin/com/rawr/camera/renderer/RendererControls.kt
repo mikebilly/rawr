@@ -243,7 +243,7 @@ private fun EditorGroup(title: String, enabled: Boolean? = null, onEnabled: (Boo
 internal fun RendererControls(stage: RendererStage, v: SettingsValues, dispatch: SettingsDispatch,
                               job: RenderJob, resolution: (Double)->Unit, importLut: (String?)->Unit,
                               shadowLift: (AutoKeyExposure)->Unit = {}, localTone: (Float)->Unit = {},
-                              sourceCfa: (RendererRecipe.SourceCfa)->Unit = {}) {
+                              sourceCfa: (RendererRecipe.SourceCfa)->Unit = {}, floatSource: Boolean = false) {
     fun send(a: SettingsAction)=dispatch.invoke(a)
     @Composable fun tone(p: ImageToneNumericParameter) {
         val s=p.reviewSpec();val t=v.activeImageTone()
@@ -265,8 +265,14 @@ internal fun RendererControls(stage: RendererStage, v: SettingsValues, dispatch:
                 // as Bayer); the order corrects a wrong CFAPattern tag. Saved with this edit only.
                 val cfa = RendererRecipe.sourceCfa(job.draft)
                 EditorSection("Sensor CFA") {
-                    EditorChoice("Layout", cfa.layout.label, RendererRecipe.CfaLayout.entries.map { it.label }) {
-                        sourceCfa(cfa.copy(layout = RendererRecipe.CfaLayout.entries[it]))
+                    // Rawr 17U fork: a LOFIC merge or float DNG offers only Auto and Bayer; a block
+                    // layout saved before is put back to Auto.
+                    val layouts = RendererRecipe.CfaLayout.entries.filter { !floatSource || it.code <= 1 }
+                    LaunchedEffect(floatSource, cfa.layout) {
+                        if (cfa.layout !in layouts) sourceCfa(cfa.copy(layout = RendererRecipe.CfaLayout.Auto))
+                    }
+                    EditorChoice("Layout", cfa.layout.label, layouts.map { it.label }) {
+                        sourceCfa(cfa.copy(layout = layouts[it]))
                     }
                     EditorChoice("Order", RendererRecipe.cfaOrders[cfa.order + 1], RendererRecipe.cfaOrders) {
                         sourceCfa(cfa.copy(order = it - 1))
@@ -470,9 +476,9 @@ internal fun RendererControls(stage: RendererStage, v: SettingsValues, dispatch:
                     v.userLutProfiles.firstOrNull { it.id == v.selectedUserLutProfileId }?.let { profile ->
                         EditorGroup("LUT profile") {
                             EditorChoice("Input gamut",profile.inputGamut.label,LutGamut.entries.map{it.label}){send(SetUserLutInputGamut(profile.id,LutGamut.entries[it]))}
-                            EditorChoice("Input transfer",profile.inputTransfer.label,LutTransfer.entries.map{it.label}){send(SetUserLutInputTransfer(profile.id,LutTransfer.entries[it]))}
+                            EditorChoice("Input transfer",profile.inputTransfer.label,LutTransfer.lutTransfers.map{it.label}){send(SetUserLutInputTransfer(profile.id,LutTransfer.lutTransfers[it]))}
                             EditorChoice("Output gamut",profile.outputGamut.label,LutGamut.entries.map{it.label}){send(SetUserLutOutputGamut(profile.id,LutGamut.entries[it]))}
-                            EditorChoice("Output transfer",profile.outputTransfer.label,LutTransfer.entries.map{it.label}){send(SetUserLutOutputTransfer(profile.id,LutTransfer.entries[it]))}
+                            EditorChoice("Output transfer",profile.outputTransfer.label,LutTransfer.lutTransfers.map{it.label}){send(SetUserLutOutputTransfer(profile.id,LutTransfer.lutTransfers[it]))}
                             EditorChoice("After LUT",profile.afterLut.label,AfterLutAction.entries.map{it.label}){send(SetUserLutAfterAction(profile.id,AfterLutAction.entries[it]))}
                             profile.stages.forEach { lut ->
                                 EditorChoice(lut.fileName,"Edit",listOf("Move up","Move down","Remove")){when(it){

@@ -101,7 +101,7 @@ internal fun CompactWbButton(state: CaptureUiState, dispatch: CaptureDispatch, m
                 "Long press to lock, double tap for auto.",
         modifier = modifier
             .pointerInput(manualSupported) {
-                detectTapGestures(
+                detectTapsNoDoubleTapWait(
                     onTap = {
                         if (!dragging && manualSupported && CapturePalette.tapSliderBar) {
                             haptics.selection()

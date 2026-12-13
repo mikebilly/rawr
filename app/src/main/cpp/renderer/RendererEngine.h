@@ -19,6 +19,12 @@ struct RenderOptions {
     // came from the camera meter (a lift mode was on at capture).
     std::string adaptiveToneMode;
     bool adaptiveToneMeasured = false;
+    // Rawr 17U fork: a multi-lens DNG, its gain metered from the scene key (as a LOFIC DNG's).
+    bool meterSceneKey = false;
+    // Its night look (rawr_ae::NightLook id, the camera's setting: dim scenes stay dimmer, as the camera's photos) and
+    // the exposure compensation it was taken with (EV).
+    int meterSceneKeyNight = 1;
+    float meterSceneKeyEv = 0.0f;
     uint32_t width = 0, height = 0;
     std::array<uint32_t, 4> region{}; // Sensor-space preview extent; zero width selects the active crop.
     float temperature = 0, tint = 0;

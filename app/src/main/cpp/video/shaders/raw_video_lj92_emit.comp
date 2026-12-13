@@ -1,0 +1,44 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+// Pass 3: every sample's code (Huffman code then the difference's low bits) OR-ed into the tile's bitstream at its
+// offset. Bit 0 is the most significant bit of the first byte; the host reads the words big-endian.
+layout(local_size_x = 256) in;
+#include "raw_video_lj92_common.glsl"
+shared uint partial[kThreads];
+void putBits(uint tile, uint offset, uint value, uint len) {
+    uint w = tile * pc.wordsPerTile + (offset >> 5u), used = offset & 31u;
+    if (used + len <= 32u) {
+        atomicOr(bits[w], value << (32u - used - len));
+    } else {
+        uint first = 32u - used, rest = len - first;
+        atomicOr(bits[w], value >> rest);
+        atomicOr(bits[w + 1u], value << (32u - rest));
+    }
+}
+void main() {
+    uint tile = gl_WorkGroupID.y, block = gl_WorkGroupID.x, t = gl_LocalInvocationID.x;
+    uint n = tileSamples(tile), base = block * kBlock + t * kPerThread;
+    uint vals[kPerThread], lens[kPerThread], sum = 0u;
+    for (uint k = 0u; k < kPerThread; ++k) {
+        uint s = base + k;
+        vals[k] = 0u;
+        lens[k] = 0u;
+        if (s >= n) continue;
+        codeOf(tile, diffAt(tile, s), vals[k], lens[k]);
+        sum += lens[k];
+    }
+    partial[t] = sum;
+    barrier();
+    for (uint stride = 1u; stride < kThreads; stride <<= 1u) {
+        uint add = t >= stride ? partial[t - stride] : 0u;
+        barrier();
+        partial[t] += add;
+        barrier();
+    }
+    uint offset = blocks[tile * pc.blocksPerTile + block] + partial[t] - sum;
+    for (uint k = 0u; k < kPerThread; ++k) {
+        if (lens[k] == 0u) continue;
+        putBits(tile, offset, vals[k], lens[k]);
+        offset += lens[k];
+    }
+}

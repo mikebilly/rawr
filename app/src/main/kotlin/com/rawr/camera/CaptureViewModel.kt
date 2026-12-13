@@ -1,5 +1,8 @@
 package com.rawr.camera
 
+import com.rawr.camera.ui.isFrontLens
+import com.rawr.camera.video.VideoCodecSettings.Format as VideoFormat
+import kotlinx.coroutines.flow.drop
 import com.rawr.camera.settings.model.withLensSelected
 import com.rawr.camera.settings.model.MultiframeNumericParameter
 import com.rawr.camera.settings.model.activeLensHasOwnLook
@@ -21,6 +24,7 @@ import com.rawr.camera.settings.model.effectiveLensProfiles
 import com.rawr.camera.integration.NativeCaptureScreenController
 import com.rawr.camera.integration.RawPreviewCoordinator
 import com.rawr.camera.integration.StillCaptureCoordinator
+import com.rawr.camera.integration.tofDistanceForFocus
 import com.rawr.camera.model.FilmSimQuickState
 import com.rawr.camera.model.HighlightQuickMode
 import com.rawr.camera.model.RenderProfileQuickState
@@ -80,10 +84,15 @@ class CaptureViewModel(application: Application) : AndroidViewModel(application)
     private val levelSensor = com.rawr.camera.integration.CaptureLevelSensor(application)
     /** Rear light, colour temperature and flicker sensors, on phones that have them. */
     val auxSensors = com.rawr.camera.integration.AuxSensors(application)
+    /** Releases a continuous-AF tap once the phone turns to a new framing (stock-camera behaviour). */
+    private val framingWatcher = com.rawr.camera.integration.FramingChangeWatcher(application) {
+        controller.dispatch(com.rawr.camera.architecture.ClearAutofocus)
+    }
     val foreground = com.rawr.camera.integration.CaptureForeground { active ->
         cameraLocation.setForeground(active)
         levelSensor.setActive(active)
         auxSensors.setActive(active)
+        framingWatcher.setActive(active)
     }
     fun videoImageSettings(): com.rawr.camera.video.VideoImageSettings = latestSettings.toVideoImageSettings()
     fun videoEncoderConfig(): com.rawr.camera.settings.model.VideoEncoderConfig = latestSettings.videoEncoder.sanitized()
@@ -139,8 +148,17 @@ class CaptureViewModel(application: Application) : AndroidViewModel(application)
             onDngPublished = ::refreshLatestGalleryImage,
             gpsSnapshot = cameraLocation::snapshot,
             levelSnapshot = levelSensor::snapshot,
-            ambientSnapshot = auxSensors::snapshot
+            // The DNG records the ToF distance the viewfinder offers: none at the sky (tofDistanceForFocus).
+            ambientSnapshot = {
+                auxSensors.snapshot()?.let { reading ->
+                    val state = controller.state.value
+                    reading.copy(tofDistanceMm = tofDistanceForFocus(reading, state.focus, state.capabilities.manualFocus))
+                }
+            },
+            autoExposure = { controller.state.value.exposureControl.mode == com.rawr.camera.model.ExposureMode.Auto }
         )
+    // Rawr 17U fork: the last lens of Photo and of Video (NativeCaptureScreenController).
+    private val modeLensPrefs = application.getSharedPreferences("rawr_mode_lens", android.content.Context.MODE_PRIVATE)
     val controller: CaptureScreenController =
         NativeCaptureScreenController(
             previewCoordinator,
@@ -156,6 +174,11 @@ class CaptureViewModel(application: Application) : AndroidViewModel(application)
                 android.os.Handler(android.os.Looper.getMainLooper()).post {
                     // Rawr 17U fork: the "1x LOFIC" lens always reads its packed RAW14 Long on the CPU (by design).
                     if (com.rawr.camera.lofic.LoficNative.active()) return@post
+                    // Rawr 17U fork: once per install, not at every start (Paulo: annoying on the 15U, where every
+                    // RAW10 lens takes this path).
+                    val prefs = application.getSharedPreferences("rawr_notices", android.content.Context.MODE_PRIVATE)
+                    if (prefs.getBoolean("cpu_copy_path_shown", false)) return@post
+                    prefs.edit().putBoolean("cpu_copy_path_shown", true).apply()
                     android.widget.Toast.makeText(
                         application,
                         "Camera frames use the CPU copy path on this device (slower, more battery)",
@@ -164,6 +187,11 @@ class CaptureViewModel(application: Application) : AndroidViewModel(application)
                 }
             },
             onLensSelected = { lensId -> settingsEditor.update { it.withLensSelected(lensId) } },
+            onTapFocusStarted = { framingWatcher.arm() },
+            onTapFocusEnded = { framingWatcher.disarm() },
+            onTapFocusKept = { framingWatcher.kept() },
+            modeLens = { mode -> modeLensPrefs.getString(mode.name, null) },
+            rememberModeLens = { mode, lensId -> modeLensPrefs.edit().putString(mode.name, lensId).apply() },
             onCapturePreferencesChanged = { before, after ->
                 settingsEditor.update { it.withCapturePreferenceChanges(before, after) }
                 settingsSync.updatePreviewCrop(after.captureMode, after.videoResolution)
@@ -172,7 +200,22 @@ class CaptureViewModel(application: Application) : AndroidViewModel(application)
 
     private val settingsSync by lazy {
         com.rawr.camera.integration.CaptureSettingsSync(
-            viewModelScope, settingsEditor.values, { latestSettings }, previewCoordinator, controller,
+            viewModelScope,
+            // Rawr 17U fork, NIGHT (from apos-fandango's rawr-xiaomi14u): Night always merges, so its frame ring runs
+            // whatever the merge setting; and every lens takes shutters up to 30 s there (Paulo: without touching the
+            // lens profiles; the 17U's 1x advertises 1 s), so Low light's 8 s and Astro's 15 s frames are honoured.
+            kotlinx.coroutines.flow.combine(settingsEditor.values, com.rawr.camera.night.NightSettings.modeOn) { values, night ->
+                if (night && !values.isVideo) values.copy(
+                    experimentalMultiframeEnabled = true,
+                    lensProfiles = values.effectiveLensProfiles(com.rawr.camera.integration.DeviceLensDefaults.lenses).map { lens ->
+                        lens.image {
+                            copy(exposure = exposure.copy(extended = true,
+                                shutterMaxNs = maxOf(exposure.shutterMaxNs, NIGHT_SHUTTER_MAX_NS)))
+                        }
+                    }
+                ) else values
+            },
+            { latestSettings }, previewCoordinator, controller,
             sensedFlicker = auxSensors.flickerFrequency,
             sensedFlickerPeriodNs = auxSensors.flickerPeriodNs
         )
@@ -218,8 +261,26 @@ class CaptureViewModel(application: Application) : AndroidViewModel(application)
         }
     }
 
+    // Rawr 17U fork: the gallery button follows every new picture or video in the media store - the LOFIC lens, the
+    // multi-lens camera and the Renderer's JPEGs save outside the capture path and never showed there (Paulo, Dec 6).
+    private var galleryRefreshJob: kotlinx.coroutines.Job? = null
+    private val galleryObserver = object : android.database.ContentObserver(android.os.Handler(android.os.Looper.getMainLooper())) {
+        override fun onChange(selfChange: Boolean) {
+            galleryRefreshJob?.cancel()
+            galleryRefreshJob = viewModelScope.launch {
+                kotlinx.coroutines.delay(400)
+                refreshLatestGalleryImage()
+            }
+        }
+    }
+
     init {
         refreshLatestGalleryImage()
+        runCatching {
+            val resolver = getApplication<Application>().contentResolver
+            resolver.registerContentObserver(android.provider.MediaStore.Images.Media.EXTERNAL_CONTENT_URI, true, galleryObserver)
+            resolver.registerContentObserver(android.provider.MediaStore.Video.Media.EXTERNAL_CONTENT_URI, true, galleryObserver)
+        }
         // Rawr 17U fork: the camera sounds (CameraSounds.kt): loaded once the setting is on, and the stop tone when a
         // recording ends. The start tone plays in NativeVideoRecorder.start, before the microphone opens.
         viewModelScope.launch {
@@ -258,6 +319,9 @@ class CaptureViewModel(application: Application) : AndroidViewModel(application)
                 val on = latestSettings.shutterSound
                 if (last == com.rawr.camera.video.RecordingPhase.Recording && phase != com.rawr.camera.video.RecordingPhase.Recording)
                     com.rawr.camera.integration.CameraSounds.videoStop(on)
+                // Rawr 17U fork: the gallery button shows the recording once it is saved.
+                if (phase == com.rawr.camera.video.RecordingPhase.Idle && last != com.rawr.camera.video.RecordingPhase.Idle)
+                    refreshLatestGalleryImage()
                 last = phase
             }
         }
@@ -277,6 +341,36 @@ class CaptureViewModel(application: Application) : AndroidViewModel(application)
                 }
         }
         viewModelScope.launch {
+            // Rawr 17U fork: the DV codec means Dolby Vision, which the encoder makes only on an HLG picture. Picking
+            // DV (codec button or Settings) turns LOG on with an HLG profile (the HLG one in use, else HLG ODRT);
+            // turning LOG off or picking a non-HLG profile while on DV goes back to HEVC, so the codec shown is
+            // always what is recorded.
+            var lastCodec: com.rawr.camera.video.VideoCodecSettings.Codec? = null
+            kotlinx.coroutines.flow.combine(settingsEditor.values,
+                androidx.compose.runtime.snapshotFlow { com.rawr.camera.video.VideoCodecSettings.codec }) { s, c -> s to c }
+                .collect { (settings, codec) ->
+                    com.rawr.camera.video.VideoCodecSettings.hdr10Active =
+                        codec == com.rawr.camera.video.VideoCodecSettings.Codec.Hevc && settings.hdr10Ready()
+                    val dv = com.rawr.camera.video.VideoCodecSettings.Codec.DolbyVision
+                    if (codec == dv && !settings.dolbyVisionReady() && !videoSelectionLocked()) {
+                        if (lastCodec != dv) useDolbyVisionProfile()
+                        else com.rawr.camera.video.VideoCodecSettings.setCodec(getApplication(),
+                            com.rawr.camera.video.VideoCodecSettings.Codec.Hevc)
+                    }
+                    lastCodec = codec
+                }
+        }
+        viewModelScope.launch {
+            // Rawr 17U fork: a format picked in the codec button's list (VideoCodecSettings.requestFormat).
+            androidx.compose.runtime.snapshotFlow { com.rawr.camera.video.VideoCodecSettings.formatRequest }
+                .collect { request ->
+                    if (request != null) {
+                        applyVideoFormat(request)
+                        com.rawr.camera.video.VideoCodecSettings.consumeFormatRequest(request)
+                    }
+                }
+        }
+        viewModelScope.launch {
             settingsEditor.values.map { it.capturePreferences(DeviceLensDefaults.lenses) }.distinctUntilChanged().collect { preferences ->
                 controller.dispatch(preferences)
                 settingsSync.updatePreviewCrop(controller.state.value.captureMode, controller.state.value.videoResolution)
@@ -289,6 +383,44 @@ class CaptureViewModel(application: Application) : AndroidViewModel(application)
                 if (!videoSelectionLocked())
                     settingsSync.updatePreviewCrop(controller.state.value.captureMode, controller.state.value.videoResolution)
             }
+        }
+        viewModelScope.launch {
+            // Rawr 17U fork: Settings > Capture > Tap focus holds for (from apos-fandango's X14U, dd8556fa).
+            com.rawr.camera.settings.model.TapFocusSettings.load(getApplication())
+            com.rawr.camera.settings.model.TapFocusSettings.holdMs.collect { previewCoordinator.setTapFocusHold(it) }
+        }
+        viewModelScope.launch {
+            // Rawr 17U fork: digital zoom (DigitalZoomSettings) - the lens in use's zoom in photo mode, 1 otherwise.
+            com.rawr.camera.settings.model.DigitalZoomSettings.load(getApplication())
+            // Video too, except RAW video (its frames are stored whole).
+            kotlinx.coroutines.flow.combine(
+                controller.state.map { it.captureMode to it.selectedLensId }.distinctUntilChanged(),
+                com.rawr.camera.settings.model.DigitalZoomSettings.zooms,
+                com.rawr.camera.settings.model.DigitalZoomSettings.enabled,
+                androidx.compose.runtime.snapshotFlow { com.rawr.camera.video.VideoCodecSettings.codec }
+            ) { (mode, lens), zooms, on, codec ->
+                val rawVideo = mode == com.rawr.camera.model.CaptureMode.Video &&
+                    codec == com.rawr.camera.video.VideoCodecSettings.Codec.Raw
+                if (on && !rawVideo) zooms[lens] ?: 1f else 1f
+            }.distinctUntilChanged().collect { previewCoordinator.setDigitalZoom(it) }
+        }
+        viewModelScope.launch {
+            // Rawr 17U fork: the codec can change from the capture screen's top bar (not only Settings): the video
+            // prewarm follows it (an APV or HEVC encoder, none for RAW).
+            androidx.compose.runtime.snapshotFlow { com.rawr.camera.video.VideoCodecSettings.codec }
+                .distinctUntilChanged().drop(1).collect {
+                    if (!videoSelectionLocked())
+                        settingsSync.updatePreviewCrop(controller.state.value.captureMode, controller.state.value.videoResolution)
+                }
+        }
+        viewModelScope.launch {
+            // Rawr 17U fork: the grip's stock-camera zoom while recording - recordings built to follow the zoom.
+            kotlinx.coroutines.flow.combine(
+                androidx.compose.runtime.snapshotFlow { com.rawr.camera.integration.GripSettings.liveVideoZoom },
+                com.rawr.camera.settings.model.DigitalZoomSettings.enabled,
+                com.rawr.camera.settings.model.DigitalZoomSettings.whileRecording
+            ) { grip, pinch, pinchRecording -> (grip || pinchRecording) && pinch }
+                .distinctUntilChanged().collect { previewCoordinator.setVideoLiveZoom(it) }
         }
         viewModelScope.launch {
             // Rawr 17U fork: the tele's optical zoom (75 to 100 mm) to the camera. The native side keeps it across lens
@@ -308,6 +440,17 @@ class CaptureViewModel(application: Application) : AndroidViewModel(application)
             }
         }
         viewModelScope.launch {
+            // Rawr 17U fork: the front lens as the main camera turns the front camera box (PIP/DUAL) off: one camera
+            // cannot be both. The FRONT button stays off while that lens is in use.
+            controller.state.map { state ->
+                state.capabilities.lenses.firstOrNull { it.id == state.selectedLensId }
+                    ?.isFrontLens() == true
+            }.distinctUntilChanged().collect { front ->
+                if (front && com.rawr.camera.video.FrontPip.enabled)
+                    com.rawr.camera.video.FrontPip.setMode(getApplication(), com.rawr.camera.video.FrontPip.Mode.Off)
+            }
+        }
+        viewModelScope.launch {
             settingsEditor.values.map { it.toRenderProfileQuickState() }.distinctUntilChanged().collect {
                 mutableRenderProfiles.value = it
             }
@@ -324,7 +467,7 @@ class CaptureViewModel(application: Application) : AndroidViewModel(application)
     fun refreshLatestGalleryImage() {
         val generation = galleryRefreshGeneration.incrementAndGet()
         viewModelScope.launch {
-            val latest = withContext(Dispatchers.IO) { galleryMediaStore.findLatestRawrImage() }
+            val latest = withContext(Dispatchers.IO) { galleryMediaStore.findLatestRawrMedia() }
             if (galleryRefreshGeneration.get() == generation) mutableLatestGalleryImage.value = latest
         }
     }
@@ -336,6 +479,55 @@ class CaptureViewModel(application: Application) : AndroidViewModel(application)
     }
 
     private fun videoSelectionLocked(): Boolean = recording.state.value.let { it.busy || it.recording }
+
+    private fun SettingsValues.dolbyVisionReady(): Boolean = videoLogEnabled &&
+        (videoLogProfile == com.rawr.camera.settings.model.VideoLogProfile.Hlg ||
+            videoLogProfile == com.rawr.camera.settings.model.VideoLogProfile.HlgOpenDrt)
+
+    private fun SettingsValues.hdr10Ready(): Boolean = videoLogEnabled &&
+        (videoLogProfile == com.rawr.camera.settings.model.VideoLogProfile.Pq ||
+            videoLogProfile == com.rawr.camera.settings.model.VideoLogProfile.PqOpenDrt)
+
+    /**
+     * Rawr 17U fork: the picture side of a format from the codec button's list. HDR10: LOG on with a PQ profile (the
+     * one in use, else PQ ODRT). DV: LOG on with an HLG profile. HEVC or APV picked while on HDR10 or DV: LOG off,
+     * back to the normal picture. RAW: the picture settings stay.
+     */
+    private fun applyVideoFormat(request: com.rawr.camera.video.VideoCodecSettings.FormatRequest) {
+        if (videoSelectionLocked()) return
+        val hdrBefore = request.from == VideoFormat.Hdr10 || request.from == VideoFormat.DolbyVision
+        val next = when (request.format) {
+            VideoFormat.Hdr10 -> settingsEditor.update {
+                it.copy(videoLogEnabled = true,
+                    videoLogProfile = when (it.videoLogProfile) {
+                        com.rawr.camera.settings.model.VideoLogProfile.Pq,
+                        com.rawr.camera.settings.model.VideoLogProfile.PqOpenDrt -> it.videoLogProfile
+                        else -> com.rawr.camera.settings.model.VideoLogProfile.PqOpenDrt
+                    })
+            }
+            VideoFormat.DolbyVision -> { useDolbyVisionProfile(); return }
+            VideoFormat.Hevc, VideoFormat.Apv -> if (hdrBefore) settingsEditor.update { it.copy(videoLogEnabled = false) } else return
+            VideoFormat.Raw -> return
+        }
+        mutableRenderProfiles.value = next.toRenderProfileQuickState()
+        previewCoordinator.setColorRenderProfile(next.effectiveRenderProfileId(), next.regularLutProfileId())
+        controller.dispatch(SyncToneControls.fromImageTone(next.activeImageTone()))
+    }
+
+    /** Rawr 17U fork: LOG on with an HLG profile, for the DV codec (the HLG profile in use, else HLG ODRT). */
+    private fun useDolbyVisionProfile() {
+        val next = settingsEditor.update {
+            it.copy(videoLogEnabled = true,
+                videoLogProfile = when (it.videoLogProfile) {
+                    com.rawr.camera.settings.model.VideoLogProfile.Hlg,
+                    com.rawr.camera.settings.model.VideoLogProfile.HlgOpenDrt -> it.videoLogProfile
+                    else -> com.rawr.camera.settings.model.VideoLogProfile.HlgOpenDrt
+                })
+        }
+        mutableRenderProfiles.value = next.toRenderProfileQuickState()
+        previewCoordinator.setColorRenderProfile(next.effectiveRenderProfileId(), next.regularLutProfileId())
+        controller.dispatch(SyncToneControls.fromImageTone(next.activeImageTone()))
+    }
 
     fun selectRenderProfileFromCapture(selection: com.rawr.camera.model.RenderProfileSelection) {
         if (latestSettings.isVideo && videoSelectionLocked()) return
@@ -399,6 +591,10 @@ class CaptureViewModel(application: Application) : AndroidViewModel(application)
 
     /** Rail edits go through settings; CaptureSettingsSync projects them onto the preview and stills. */
     fun onQuickEvent(event: CaptureQuickEvent) {
+        if (event is CaptureQuickEvent.CompareLook) {
+            settingsSync.setLookCompare(event.active)
+            return
+        }
         if (latestSettings.isVideo && videoSelectionLocked()) return
         // Camera control memory lives in native, not in settings.
         when (event) {
@@ -416,12 +612,28 @@ class CaptureViewModel(application: Application) : AndroidViewModel(application)
         settingsEditor.update { c ->
             val video = c.isVideo
             when (event) {
+                is CaptureQuickEvent.PreferLensVariant -> {
+                    val capabilities = controller.state.value.capabilities
+                    val group = com.rawr.camera.model.physicalLensGroups(capabilities.lenses)
+                        .firstOrNull { group -> group.lenses.any { it.id == event.lensId } }
+                    if (group == null || capabilities.cameraProfileId.isBlank()) c
+                    else c.copy(lensVariants = c.lensVariants +
+                        (group.preferenceKey(capabilities.cameraProfileId) to event.lensId))
+                }
                 is CaptureQuickEvent.SelectDcp -> if (controller.state.value.selectedLensId != event.lensId) c else
                     c.copy(lensProfiles = c.effectiveLensProfiles(DeviceLensDefaults.lenses).map { lens ->
                         if (lens.name == event.lensId) lens.image { selectDcp(event.file) } else lens
                     })
+                is CaptureQuickEvent.SetArrangement -> c.copy(controlArrangement = event.arrangement)
+                is CaptureQuickEvent.SetLevelMeter -> c.copy(levelMeterEnabled = event.enabled)
                 CaptureQuickEvent.ToggleRawrAe -> c.copy(rawrAe = c.rawrAe.copy(enabled = !c.rawrAe.enabled))
                 is CaptureQuickEvent.SetMetering -> c.copy(rawrAe = c.rawrAe.copy(metering = event.metering))
+                is CaptureQuickEvent.SetRawrAe -> c.copy(rawrAe = event.value)
+                is CaptureQuickEvent.SetAntiFlicker -> c.copy(antiFlicker = event.value)
+                is CaptureQuickEvent.SetAutoMinFps -> c.copy(autoMinFpsId = event.id)
+                is CaptureQuickEvent.SetMaxPostGain -> c.copy(maxPostGainId = event.id)
+                is CaptureQuickEvent.SetHighlightProtection -> c.copy(highlightProtection = event.value)
+                is CaptureQuickEvent.SetAePriorityDisabled -> c.copy(aePriorityDisabled = event.disabled)
                 is CaptureQuickEvent.SetHighlightMode -> {
                     val enabled = event.mode != HighlightQuickMode.Off
                     val method = when (event.mode) {
@@ -446,7 +658,7 @@ class CaptureViewModel(application: Application) : AndroidViewModel(application)
                     else c.copy(multiframeTuningByLens = c.multiframeTuningByLens + (lens to c.multiframeTuningFor(lens)))
                 } ?: c
                 CaptureQuickEvent.ToggleOwnLook -> c.withOwnLookForActiveLens(!c.activeLensHasOwnLook)
-                is CaptureQuickEvent.SetMaxShutter -> c.copy(rawrAe = c.rawrAe.copy(maxShutter = event.value))
+                is CaptureQuickEvent.SetMaxShutter -> c.copy(rawrAe = c.rawrAe.copy(maxShutterNs = event.value.ns))
                 is CaptureQuickEvent.SetSharpening ->
                     c.copy(photoCaptureSharpeningEnabled = event.enabled, photoCaptureSharpeningLevel = event.level)
                 is CaptureQuickEvent.ResetCameraControls, CaptureQuickEvent.UndoCameraControlsReset -> c
@@ -454,10 +666,21 @@ class CaptureViewModel(application: Application) : AndroidViewModel(application)
                 CaptureQuickEvent.ShowAllVfControls -> c.copy(vfShowLook = true, vfShowExposure = true, vfShowInfoBar = true)
                 is CaptureQuickEvent.SetLensBarGrouping -> c.copy(lensBarGrouping = event.value)
                 is CaptureQuickEvent.SetLensBarSize -> c.copy(lensBarSize = event.value)
+                is CaptureQuickEvent.SetPeakingSensitivity -> c.copy(peakingSensitivityId = event.id)
                 CaptureQuickEvent.ToggleDenoise ->
                     if (video) c.copy(videoDenoiseEnabled = !c.videoDenoiseEnabled)
                     else c.copy(photoDenoise = c.photoDenoise.withMaster(
                         c.photoDenoise !is com.rawr.camera.settings.model.DenoiseConfig.Wavelet))
+                // Same fields the Settings reducers write; photo also leaves the hidden Local tone mode.
+                is CaptureQuickEvent.SetDynamicRange ->
+                    if (video) c.copy(videoAutoKeyExposure = event.level)
+                    else c.copy(autoKeyExposure = event.level, photoToneMapping = com.rawr.camera.settings.model.PhotoToneMapping.Adaptive)
+                is CaptureQuickEvent.CompareLook -> c
+                is CaptureQuickEvent.SetCaptureSharpening ->
+                    if (video) c else c.copy(
+                        photoCaptureSharpeningEnabled = event.level != null,
+                        photoCaptureSharpeningLevel = event.level ?: c.photoCaptureSharpeningLevel
+                    )
             }
         }
     }
@@ -486,8 +709,10 @@ class CaptureViewModel(application: Application) : AndroidViewModel(application)
     }
 
     override fun onCleared() {
+        runCatching { getApplication<Application>().contentResolver.unregisterContentObserver(galleryObserver) }
         levelSensor.setActive(false)
         auxSensors.setActive(false)
+        framingWatcher.setActive(false)
         recording.closeWhenIdle {
             stillCaptureCoordinator.closeWhenIdle {
                 controller.close()
@@ -496,3 +721,6 @@ class CaptureViewModel(application: Application) : AndroidViewModel(application)
         }
     }
 }
+
+/** Rawr 17U fork: the longest frame NIGHT asks every lens for (Low light uses up to 8 s, Astro 15 s). */
+private const val NIGHT_SHUTTER_MAX_NS = 30_000_000_000L

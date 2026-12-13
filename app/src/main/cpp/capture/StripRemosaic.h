@@ -33,6 +33,12 @@ struct StripLayout {
         return l;
     }
     uint32_t count(uint32_t height) const { return (height + core - 1) / core; }
+    // Strip i: the rows it writes [coreStart, coreEnd) and the first row of the window it reads.
+    uint32_t coreStart(uint32_t i) const { return i * core; }
+    uint32_t coreEnd(uint32_t i, uint32_t height) const { return std::min(height, coreStart(i) + core); }
+    uint32_t windowStart(uint32_t i, uint32_t height) const {
+        return window >= height ? 0u : std::min(coreStart(i) < margin ? 0u : coreStart(i) - margin, height - window);
+    }
 };
 
 // `window` holds layout.window rows of `width` samples (caller-owned, e.g.

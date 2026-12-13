@@ -4,6 +4,7 @@
 #include <vulkan/vulkan.h>
 
 #include <cstdint>
+#include <functional>
 #include <optional>
 #include <unordered_map>
 #include <vector>
@@ -29,6 +30,11 @@ class MultiframeFrameRing {
                        const rawrcam::metadata::FrameMetadataSnapshot& metadata,
                        const rawrcam::color::FrameColorTransform& color);
 
+    // Same, filling the ring from the frame's RAW16 import buffer instead of a copy of it.
+    bool observeSubmitFromBuffer(VkCommandBuffer command, VkBuffer rawBuffer, std::uint32_t rowLengthPixels,
+                                 std::uint64_t timestampNs, const rawrcam::metadata::FrameMetadataSnapshot& metadata,
+                                 const rawrcam::color::FrameColorTransform& color);
+
     void commitTimestamp(uint64_t timestampNs) noexcept;
     void discardTimestamp(uint64_t timestampNs) noexcept;
     // Mark the frame behind a retired preview slot as snapshot-ready. Returns
@@ -48,6 +54,9 @@ class MultiframeFrameRing {
     std::uint64_t usedBytes() const;
 
    private:
+    bool observe(std::uint64_t timestampNs, const rawrcam::metadata::FrameMetadataSnapshot& metadata,
+                 const rawrcam::color::FrameColorTransform& color,
+                 const std::function<std::optional<rawr::zsl_ring::RawImageRef>(std::uint64_t)>& push);
     std::shared_ptr<rawr::zsl_ring::RawImageRing> ring_;
     std::unordered_map<uint64_t, bool> committed_;
     std::uint64_t nextFrameId_ = 1;

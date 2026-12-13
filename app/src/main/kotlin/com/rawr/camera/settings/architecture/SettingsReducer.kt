@@ -95,7 +95,7 @@ object SettingsReducer {
 
         // Rawr 17U fork: parents follow the settings home's hubs (Photo, Look, RAW development, System). Used when
         // Back has no history, e.g. a page opened straight from the camera.
-        SettingsSection.Capture, SettingsSection.Jpeg, SettingsSection.Dng, SettingsSection.Storage -> {
+        SettingsSection.Capture, SettingsSection.Jpeg, SettingsSection.Dng -> {
             SettingsDestination.Section(SettingsSection.PhotoHub)
         }
 
@@ -104,13 +104,17 @@ object SettingsReducer {
         }
 
         SettingsSection.Demosaic, SettingsSection.HighlightReconstruction, SettingsSection.Defringe, SettingsSection.Denoise,
-        SettingsSection.LensShading, SettingsSection.Distortion -> {
+        SettingsSection.LensShading, SettingsSection.Distortion, SettingsSection.Renderer -> {
             SettingsDestination.Section(SettingsSection.RawHub)
         }
 
-        SettingsSection.Experimental, SettingsSection.Debug, SettingsSection.Renderer, SettingsSection.About,
-        SettingsSection.Backup -> {
+        SettingsSection.Experimental, SettingsSection.Debug, SettingsSection.Backup, SettingsSection.Storage -> {
             SettingsDestination.Section(SettingsSection.SystemHub)
+        }
+
+        // Rawr 17U fork: About is on the settings home; Credits opens from it.
+        SettingsSection.Credits -> {
+            SettingsDestination.Section(SettingsSection.About)
         }
 
         SettingsSection.Monitoring, SettingsSection.ControlStyle, SettingsSection.PhotographyKit -> {
