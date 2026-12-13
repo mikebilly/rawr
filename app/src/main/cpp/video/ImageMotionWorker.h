@@ -87,7 +87,7 @@ class ImageMotionWorker final {
             if (havePrevious && previous.w == job.w && previous.h == job.h && job.t > previous.t &&
                 job.t - previous.t < 120'000'000) {
                 const auto start = std::chrono::steady_clock::now();
-                const auto r = estimateImageMotion(previous.pixels.data(), job.pixels.data(), job.w, job.h);
+                const auto r = measureImageMotion(previous.pixels.data(), job.pixels.data(), job.w, job.h);
                 const double ms =
                     std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
                 auto& diag = geometry::stabilizerDiag();

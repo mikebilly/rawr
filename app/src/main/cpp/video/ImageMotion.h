@@ -242,4 +242,7 @@ inline ImageMotionResult estimateImageMotion(const uint8_t* previous, const uint
     return r;
 }
 
+// The same, compiled -O3 in its own file (video/ImageMotion.cpp): the one to call from Debug builds.
+ImageMotionResult measureImageMotion(const uint8_t* previous, const uint8_t* current, int w, int h);
+
 }  // namespace rawrcam::video
