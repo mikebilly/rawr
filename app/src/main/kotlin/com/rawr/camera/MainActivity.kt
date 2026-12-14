@@ -467,6 +467,8 @@ class MainActivity : ComponentActivity() {
     override fun onStart() {
         super.onStart()
         started = true
+        com.rawr.camera.ui.ZoomDialBridge.span = { stockZoomSpan() }
+        com.rawr.camera.ui.ZoomDialBridge.zoomBy = { gripStockZoom(it) }
         voicePermissionRefused = false
         refreshVoiceShutter()
         refreshAutoTrigger()
@@ -726,6 +728,8 @@ class MainActivity : ComponentActivity() {
     override fun onStop() {
         captureViewModel.foreground.pause(this)
         started = false
+        com.rawr.camera.ui.ZoomDialBridge.zoomBy = null
+        com.rawr.camera.ui.ZoomDialBridge.span = null
         voiceShutter?.stop()
         refreshAutoTrigger()
         watchRemote?.stop()
@@ -826,7 +830,7 @@ class MainActivity : ComponentActivity() {
 
     // Rawr 17U fork: zoom like the stock camera (GripSettings.Lever.Zoom, Dial.Zoom). One zoom against the 23 mm main
     // camera runs across every optic: the ultra-wide from 0.6x with digital zoom up to 1x, the main camera from 1x up
-    // to the tele, the tele's optics from 75 to 100 mm (3.2x to 4.3x), then digital zoom on the tele up to 16x of it.
+    // to the tele, the tele's optics from 75 to 100 mm (3.2x to 4.3x), then digital zoom on the tele up to 28x of it (120x).
     // At each optic's own zoom the lens changes (the variant each optic was last left on, as on the lens bar), so the
     // picture jumps a little there, as the session changes. Without digital zoom (Settings > Capture > Pinch to zoom
     // off, or RAW video) only the lens changes and the tele's optics move. While recording the lens stays.
@@ -873,6 +877,31 @@ class MainActivity : ComponentActivity() {
         return com.rawr.camera.settings.model.DigitalZoomSettings.enabled.value && !rawVideo &&
             (!recording || com.rawr.camera.integration.GripSettings.liveVideoZoom ||
                 com.rawr.camera.settings.model.DigitalZoomSettings.whileRecording.value)
+    }
+
+    /** Where the stock zoom stands, for the on-screen zoom dial: the same span gripStockZoom moves in. */
+    private fun stockZoomSpan(): com.rawr.camera.ui.ZoomSpan? {
+        val state = captureViewModel.controller.state.value
+        val optics = stockZoomOptics(state)
+        if (optics.isEmpty()) return null
+        val now = android.os.SystemClock.uptimeMillis()
+        val recording = captureViewModel.recording.state.value.recording
+        val rawVideo = state.captureMode == CaptureMode.Video &&
+            com.rawr.camera.video.VideoCodecSettings.codec == com.rawr.camera.video.VideoCodecSettings.Codec.Raw
+        val digital = !rawVideo && stockZoomDigital()
+        val switching = stockZoomSwitchTo != null && now - stockZoomSwitchAt < 1500
+        val current = optics.firstOrNull { it.lens.id == (if (switching) stockZoomSwitchTo else state.selectedLensId) }
+            ?: return null
+        val zoom = if (now - stockZoomAt < 1500 && stockZoom > 0.0) stockZoom else {
+            val optical = if (current.movable) current.base * state.teleZoomMm / com.rawr.camera.model.TeleOpticalZoom.MIN_MM
+            else current.base
+            optical * (if (digital) com.rawr.camera.settings.model.DigitalZoomSettings.zoomOf(current.lens.id) else 1f)
+        }
+        val low = if (recording) current.base else optics.first().base
+        val high = (if (recording) current.top else optics.last().top) *
+            (if (digital) com.rawr.camera.settings.model.DigitalZoomSettings.MAX.toDouble() else 1.0)
+        val marks = if (recording) listOf(current.base) else optics.map { it.base }
+        return com.rawr.camera.ui.ZoomSpan(zoom.coerceIn(low, high), low, high, marks)
     }
 
     private fun gripStockZoom(factor: Double) {

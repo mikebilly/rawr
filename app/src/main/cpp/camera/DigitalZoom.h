@@ -13,7 +13,7 @@ namespace rawrcam::camera {
 // the rest); its EXIF records the zoom. No camera keys, so it behaves the same on every phone.
 // HEVC / APV video records it too (video_pipeline VideoCrop.h videoZoomRect), read at the recording's start; RAW
 // video stays whole (Kotlin sends 1 there). Each shutter freezes the value it reads.
-inline constexpr float kDigitalZoomMax = 16.0f;
+inline constexpr float kDigitalZoomMax = 28.1f;  // 120x on the 4.27x tele
 inline std::atomic<float>& digitalZoomSetting() {
     static std::atomic<float> zoom{1.0f};
     return zoom;
@@ -41,7 +41,7 @@ inline void snapDigitalZoom() {
 }
 inline float currentDigitalZoom() {
     const float raw = digitalZoomSetting().load(std::memory_order_relaxed);
-    const double target = std::log2(double((raw > 1.001f && raw <= kDigitalZoomMax) ? raw : 1.0f));
+    const double target = std::log2(double(raw > 1.001f ? std::min(raw, kDigitalZoomMax) : 1.0f));
     timespec now{};
     clock_gettime(CLOCK_MONOTONIC, &now);
     const std::int64_t ns = std::int64_t(now.tv_sec) * 1'000'000'000 + now.tv_nsec;
