@@ -7,7 +7,7 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 
 /**
- * Rawr 17U fork: digital zoom, GCam style. A pinch on the viewfinder crops the lens in use from 1x to 16x; there is
+ * Rawr 17U fork: digital zoom, GCam style. A pinch on the viewfinder crops the lens in use from 1x to 28x; there is
  * no switch to another lens. The app does it all (camera/DigitalZoom.h): the viewfinder shows the centre window, the
  * JPEG is that window scaled back to full size; the DNG stays the whole frame, uncropped (only its EXIF records the
  * zoom), so it works the same on every phone. Video (HEVC / APV) records the zoom set before the recording
@@ -15,7 +15,7 @@ import kotlinx.coroutines.flow.asStateFlow
  * Settings > Capture > "Pinch to zoom" turns the gesture off (and the zoom with it); kept across launches.
  */
 object DigitalZoomSettings {
-    const val MAX = 16f
+    const val MAX = 28.1f
 
     private var prefs: SharedPreferences? = null
     private val enabledFlow = MutableStateFlow(true)

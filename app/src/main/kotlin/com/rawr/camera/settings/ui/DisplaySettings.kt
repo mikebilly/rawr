@@ -149,7 +149,7 @@ internal fun DisplayControlsSettings(state: SettingsUiState, dispatch: SettingsD
             SettingsSwitchRow(
                 title = "Pinch to zoom",
                 checked = pinchZoom,
-                supportingText = forkOnly("Digital zoom up to 16x on the lens in use: viewfinder, JPEG and HEVC / APV video. The DNG and RAW video stay the whole frame"),
+                supportingText = forkOnly("Digital zoom up to 28x on the lens in use (120x on the tele): viewfinder, JPEG and HEVC / APV video. The DNG and RAW video stay the whole frame"),
                 enabled = !original,
                 testTag = SettingsTestTags.row("DisplayControls", "pinch_zoom")
             ) { com.rawr.camera.settings.model.DigitalZoomSettings.setEnabled(it) }
