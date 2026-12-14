@@ -41,6 +41,9 @@ struct FrameSlot {
     rawrcam::imaging::RawFrameLease imageLease{rawrcam::imaging::AcquiredRawFrame{}};
     uint64_t timestampNs = 0;
     std::optional<rawrcam::metadata::FrameMetadataSnapshot> metadataSnapshot;
+    // Rawr 17U fork: the metadata the scene meter's reading pairs with when it is not metadataSnapshot's (the
+    // look-ahead ring renders an old frame but meters the live one). Cleared when the slot retires.
+    std::optional<rawrcam::metadata::FrameMetadataSnapshot> sceneMetadataSnapshot;
     std::optional<rawrcam::color::FrameColorTransform> colorStateSnapshot;
     bool submitted = false;
     bool previewSubmitted = false;

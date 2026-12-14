@@ -146,10 +146,13 @@ void SessionFrameCallbacks::updateRawrAe(const image_scopes::SceneExposureStatsD
     }
     // A tapped spot meters with the default highlight handling.
     const auto meterPolicy = context.spotActive ? ae::MeterPolicy{} : ae::meterPolicyFor(context.config.metering);
-    // Video upstream: the Slow filter. Rawr 17U fork, responsive video AE (Stabilisation lab, debug.rawr.video_ae_fast):
-    // the user's speed, and the sensor leads a darkening so highlights do not clip during the fade.
+    // Video upstream: the Slow filter. Rawr 17U fork, responsive video AE (Stabilisation lab, debug.rawr.video_ae_fast,
+    // on by default): the Fast filter whatever the photo setting says, and the sensor leads a darkening so highlights
+    // do not clip during the fade - a pan to a window settles in about a third of a second, like the stock camera
+    // (mikebilly, Dec 14: it stayed blown out ~0.5 s, then dimmed over a second).
     const bool responsiveVideo = context.video && rawrcam::geometry::stabilizerTuning().videoAeResponsive;
-    auto filterPolicy = ae::filterPolicyForSpeed(context.video && !responsiveVideo ? 0 : context.config.speed);
+    auto filterPolicy =
+        ae::filterPolicyForSpeed(context.video ? (responsiveVideo ? 2 : 0) : context.config.speed);
     filterPolicy.sensorLeadsDarkening = responsiveVideo;
     if (const auto step = rawrAe_.update(f, settings, context.userEv, meterPolicy, filterPolicy))
         controller->setRawrAeRequest(step->request.shutterNs, step->request.iso);

@@ -332,7 +332,9 @@ void VideoFastPath::record(VkCommandBuffer command, uint32_t frameSlot, const Vi
                            const VideoDemosaic& geometry, tonemap::TonemapEngine& bake,
                            tonemap::TonemapRecordInfo tone, const EncoderTarget& target, uint32_t queueFamily,
                            VkImageView monitorView, bool monitorEnabled, VkQueryPool stagePool, const Warp* warp,
-                           const std::function<void()>& beforeRelease, const FilmPass* film, bool meter) {
+                           const std::function<void()>& beforeRelease, const FilmPass* film, bool meter,
+                           const VideoDemosaic::Frame* meterFrame) {
+    meteredLive_ = false;
     if (frameSlot >= kSlots || !target.buffer || (!frame.rawBuffer && !frame.rawView) || frame.cfa > 3u ||
         frame.white <= 0.0f)
         throw std::invalid_argument("video fast path frame invalid");
@@ -563,11 +565,36 @@ void VideoFastPath::record(VkCommandBuffer command, uint32_t frameSlot, const Vi
         std::array<VkWriteDescriptorSet, 9> meterWrites = writes;
         for (auto& write : meterWrites) write.dstSet = meterSets_[frameSlot];
         meterWrites[8].pImageInfo = &meterWritten;
+        // Rawr 17U fork, mikebilly (Dec 14): with the stabiliser's look-ahead ring the pass renders a frame 20 frames
+        // old, and metering that one left auto exposure a third of a second behind the scene (a pan to a window
+        // stayed blown out ~0.5 s, then dimmed late). The live frame's RAW buffer, still readable in this command
+        // buffer (the ring push copied it), is metered instead; the caller pairs the reading with its metadata.
+        Push meterPush = push;
+        VkDescriptorBufferInfo liveRaw{};
+        const bool live = meterFrame != nullptr && meterFrame->rawBuffer != VK_NULL_HANDLE &&
+                          meterFrame->rawStridePixels >= geometry.rawWidth() && meterFrame->cfa <= 3u &&
+                          meterFrame->white > 0.0f;
+        if (live) {
+            liveRaw = {meterFrame->rawBuffer, 0, VK_WHOLE_SIZE};
+            meterWrites[1].pBufferInfo = &liveRaw;  // binding 0 stays valid but unread (bufferEnabled)
+            for (size_t i = 0; i < 4; ++i) {
+                meterPush.black[i] = meterFrame->black[i];
+                meterPush.invRange[i] = 1.0f / std::max(meterFrame->white - meterFrame->black[i], 1.0f);
+                meterPush.wb[i] = meterFrame->wb[i];
+            }
+            meterPush.pattern = meterFrame->cfa;
+            meterPush.stridePixels = meterFrame->rawStridePixels;
+            meterPush.bufferEnabled = 1u;
+            // The stabiliser's crop shift belongs to the rendered frame, not this one.
+            meterPush.cropX = geometry.cropX();
+            meterPush.cropY = geometry.cropY();
+            meteredLive_ = true;
+        }
         vkUpdateDescriptorSets(device_, uint32_t(meterWrites.size()), meterWrites.data(), 0, nullptr);
         vkCmdBindPipeline(command, VK_PIPELINE_BIND_POINT_COMPUTE, meterLowPipeline_);
         vkCmdBindDescriptorSets(command, VK_PIPELINE_BIND_POINT_COMPUTE, pipelineLayout_, 0, 1, &meterSets_[frameSlot],
                                 0, nullptr);
-        vkCmdPushConstants(command, pipelineLayout_, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(push), &push);
+        vkCmdPushConstants(command, pipelineLayout_, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(meterPush), &meterPush);
         vkCmdDispatch(command, (meterWidth() + 15u) / 16u, (meterHeight() + 15u) / 16u, 1);
         VkImageMemoryBarrier metered = imageBarrier(image.image, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_GENERAL,
                                                     VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT);

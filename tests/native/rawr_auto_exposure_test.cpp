@@ -654,6 +654,53 @@ int main() {
         const double after = std::log2(double(sim.applied.back().shutterNs) * double(sim.applied.back().iso));
         assert(after - before < 1.5);  // eases up, no 3 EV jump in sensor exposure within 0.1 s
     }
+    // Rawr 17U fork, 4K60 recording: frames are shown before their meter readings come back, and under GPU load the
+    // readings return in pairs (none after one frame, two after the next). The shown exposure must still move on every
+    // frame of a fade, one way - not hold on one frame and take two steps on the next.
+    {
+        Settings settings;
+        settings.enabled = true;
+        settings.limits = Limits{50, 12800, 3200, 10'000'000, 10'000'000, 10'000'000, 2.0f};
+        Controller ae;
+        const auto filter = filterPolicyForSpeed(1);
+        const double fps = 60.0;
+        std::deque<Solution> inFlight(4, Solution{10'000'000, 400, 0.0f});
+        Solution pending = inFlight.back();
+        struct Reading { double logE; Solution sensor; std::uint64_t ts; };
+        std::deque<Reading> unread;
+        std::vector<double> shown;
+        for (int n = 0; n < int(4.0 * fps); ++n) {
+            const Scene scene = n < int(1.5 * fps) ? Scene{kDayKey, kDayKey + 1.5} : Scene{kDayKey - 3.0, kDayKey - 1.5};
+            inFlight.push_back(pending);
+            const Solution sensor = inFlight.front();
+            inFlight.pop_front();
+            const double logE = std::log2(double(sensor.shutterNs) * double(sensor.iso));
+            const std::uint64_t ts = 1'000'000'000ull + std::uint64_t(n) * std::uint64_t(1e9 / fps);
+            shown.push_back(scene.keyEv + logE + ae.residualEvFor(ts, logE).value_or(0.0f));
+            unread.push_back({logE, sensor, ts});
+            for (int k = n % 2 == 0 ? 0 : 2; k > 0 && !unread.empty(); --k) {
+                const Reading r = unread.front();
+                unread.pop_front();
+                const auto bins = frameBins(scene, r.logE);
+                FrameObservation f{bins.luma.data(), kClipEv, r.logE, double(r.sensor.shutterNs), double(r.sensor.iso),
+                                   1.8f, r.ts};
+                if (const auto step = ae.update(f, settings, 0.0f, MeterPolicy{}, filter)) pending = step->request;
+            }
+        }
+        // The fade back up after the scene darkens 3 EV: from the first visible step until it is nearly done.
+        const std::size_t from = std::size_t(1.5 * fps);
+        const double settled = shown.back();
+        int moving = 0, holds = 0;
+        for (std::size_t i = from + 1; i + 1 < shown.size(); ++i) {
+            if (std::abs(shown[i] - settled) < 0.1 || shown[i - 1] - shown[from] < 0.05) continue;
+            const double a = shown[i] - shown[i - 1], b = shown[i + 1] - shown[i];
+            ++moving;
+            assert(a > -1e-3);                  // one way: brightening back
+            if (a < 0.2 * b) ++holds;            // a frame that barely moves while the next one jumps
+        }
+        assert(moving > 10);
+        assert(holds <= moving / 10);
+    }
     std::puts("rawr_auto_exposure_test ok");
     return 0;
 }

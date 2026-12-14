@@ -25,9 +25,9 @@
 //                                + = use later gyro). Measured from the stabilisation diagnostic log.
 //   debug.rawr.stab_la_cap_ms   look-ahead averaging window cap (ms, default 150, 50..400)
 //   debug.rawr.video_ae_fast    Rawr AE in video (not a stabiliser part, it rides the same lab plumbing):
-//                                0 (native default) upstream: the Slow filter, the sensor follows the eased
-//                                exposure and the tone curve eases over 1 s while recording; 1 = responsive:
-//                                the user's AE speed, the sensor darkens at once when the scene brightens (the
+//                                0 upstream: the Slow filter, the sensor follows the eased exposure and the
+//                                tone curve eases over 1 s while recording; 1 (default) = responsive: the
+//                                Fast filter, the sensor darkens at once when the scene brightens (the
 //                                shown exposure still eases: highlights no longer clip during the fade) and
 //                                the tone curve keeps its 0.3 s viewfinder pace while recording
 //
@@ -39,7 +39,7 @@ struct StabilizerTuning {
     bool wideRoll = true;
     int lookaheadFrames = 0;
     bool oisDiagnostics = false;
-    bool videoAeResponsive = false;
+    bool videoAeResponsive = true;  // the app pushes its lab setting (default on) at start
     int gyroOffsetUs = 0;
     int lookaheadCapMs = 150;
 };
