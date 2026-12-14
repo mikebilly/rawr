@@ -39,6 +39,8 @@ class NativePreviewEngine {
     external fun setDigitalZoom(zoom: Float)
     /** Bracket preview (from apos-fandango's rawr-xiaomi14u): the held frame's EV from the meter; NaN = off. */
     external fun setBracketPreviewEv(ev: Float)
+    /** Rawr 17U fork: the next frames show the zoom as set, without easing toward it (camera/DigitalZoom.h). */
+    external fun snapDigitalZoom()
     /** Rawr 17U fork: HEVC / APV recordings follow the digital zoom live (the grip's zoom while recording). */
     external fun setVideoLiveZoom(on: Boolean)
     /** JPEG output primaries for the next shutters: false = sRGB, true = Display P3. Thread-safe. */
