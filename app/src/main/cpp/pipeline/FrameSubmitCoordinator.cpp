@@ -163,6 +163,7 @@ void markStabilizerFrame(const rawrcam::metadata::FrameMetadataSnapshot& metadat
         f.rawHeight = rawHeight;
         f.ois = rawrcam::geometry::stabilizerOisReported().load(std::memory_order_relaxed);
         f.zoom = rawrcam::camera::currentDigitalZoom();
+        f.iso = int(metadata.sensitivity);
         diag.frame(f);
     }
     if (!engine.enabled()) return;
@@ -1005,6 +1006,7 @@ void FrameSubmitCoordinator::submitSplitVideoAndMonitor(const SubmitParams& para
     uint32_t thumbSlot = 0;
     int64_t thumbRow0Ns = 0;
     const rawrcam::video::VideoLookahead::Delayed* delayed = nullptr;
+    bool sceneMeteredLive = false;  // the scene meter read the live frame, not the delayed one it rendered
     uint64_t presentTimestampNs = static_cast<uint64_t>(encoderTimestampNs(metadata, params.timestampNs));
     try {
         performanceTracker_.markVideoProcessBegin(current, slotIndex, true);
@@ -1136,17 +1138,23 @@ void FrameSubmitCoordinator::submitSplitVideoAndMonitor(const SubmitParams& para
                     if (!(out[2] > out[0] && out[3] > out[1])) out = {};
                     return out;
                 };
+                // The live frame's own colour when the meter read it (VideoRecorder::setMeterFrame).
+                const bool live = !delayed || videoOutput_->meteredLive();
                 resources_.recorder()->recordSceneExposure(
-                    cmd, slotIndex, view, width, height, delayed ? delayed->sensorToSrgb : params.sensorToSrgb,
-                    delayed ? delayed->wb : params.wb,
+                    cmd, slotIndex, view, width, height, live ? params.sensorToSrgb : delayed->sensorToSrgb,
+                    live ? params.wb : delayed->wb,
                     toCrop(diagnosticsPort_.sceneMeteringSpot()), diagnosticsPort_.sceneMeteringWeighting(),
                     toCrop(diagnosticsPort_.sceneMeteringFocus()), toCrop(diagnosticsPort_.sceneWbSample()),
                     lofic.headroom);
             };
         }
+        // Rawr 17U fork, mikebilly (Dec 14): auto exposure meters the live frame, not the delayed one the ring hands
+        // back (a third of a second late); only a RAW buffer can be read again here.
+        videoOutput_->setMeterFrame(delayed && directBuffer ? &frame : nullptr);
         videoOutput_->record(current, slotIndex, *acquired.videoIndex, config_.rawWidth, config_.rawHeight,
                              *renderFrame, *renderAp1, *renderTone, performanceTracker_,
                              acquired.swapIndex.has_value(), splitSubmit, sceneMeter);
+        sceneMeteredLive = delayed != nullptr && videoOutput_->meteredLive();
         if (!directBuffer && !bridgeCopy) {
             releaseRawInputImage(current, *acquired.raw, vulkanContext_.queueFamily(),
                                  VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_READ_BIT);
@@ -1195,6 +1203,9 @@ void FrameSubmitCoordinator::submitSplitVideoAndMonitor(const SubmitParams& para
     if (thumbPending && lookahead_) pendingThumbs_.push_back({lookahead_.get(), thumbSlot, slot->fence, thumbRow0Ns, ++thumbSeq_});
     // Scene-key / AE feedback pairs this slot's meter reading with the metadata of the image it measured.
     slot->metadataSnapshot = delayed && delayed->metadata ? *delayed->metadata : metadata;
+    // ... unless the meter read the live frame: then AE pairs it with the live metadata.
+    if (sceneMeteredLive) slot->sceneMetadataSnapshot = metadata;
+    else slot->sceneMetadataSnapshot.reset();
     slot->colorStateSnapshot = delayed && delayed->colorState ? *delayed->colorState : *params.colorState;
     performanceTracker_.recordSubmitted();
 
@@ -2059,7 +2070,7 @@ void FrameSubmitCoordinator::reportRenderedFeedback(uint32_t slotIndex, const pi
 
 void FrameSubmitCoordinator::reportSceneKey(uint32_t slotIndex, const pipeline::FrameSlot& slot) {
     if (!slot.metadataSnapshot) return;
-    const auto& metadata = *slot.metadataSnapshot;
+    const auto& metadata = slot.sceneMetadataSnapshot ? *slot.sceneMetadataSnapshot : *slot.metadataSnapshot;
     const auto key = diagnosticsPort_.updateSceneKey(slotIndex, metadata, slot.timestampNs, videoActive());
     if (!key) return;
     auto& trace = rawrcam::diagnostics::RuntimeTraceRecorder::instance();
@@ -2097,6 +2108,7 @@ void FrameSubmitCoordinator::retireSlot(uint32_t slotIndex, pipeline::FrameSlot&
                  static_cast<int32_t>(slotIndex));
     reportRenderedFeedback(slotIndex, slot);
     reportSceneKey(slotIndex, slot);
+    slot.sceneMetadataSnapshot.reset();
     reportAuditFrame(slot);
 
     if (slot.imageLease) {

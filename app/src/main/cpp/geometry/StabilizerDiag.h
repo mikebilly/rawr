@@ -28,6 +28,7 @@ struct StabDiagFrame {
     uint32_t rawWidth = 0, rawHeight = 0;
     int ois = -1;                  // LENS_OPTICAL_STABILIZATION_MODE of the latest result, -1 unknown
     float zoom = 1.0f;
+    int iso = 0;                   // SENSOR_SENSITIVITY (auto exposure while recording moves it)
 };
 
 struct StabDiagWarp {
@@ -148,7 +149,7 @@ class StabilizerDiag {
         out += "# G,t_boot_ns,gx,gy,gz (device rad/s)\n";
         out += "# A,t_boot_ns,ax,ay,az (gravity m/s2)\n";
         out += "# F,sensor_ns,row0mid_boot_ns,encoder_ns,exposure_ns,skew_ns,ordinal,focal_mm,focal_px,raw_w,raw_h,"
-               "ois,zoom\n";
+               "ois,zoom,iso\n";
         out += "# W,row0mid_boot_ns,mid_ns,row_start_ns,row_end_ns,lookahead_ns,offset_ns,lead_ms,valid,held,active,"
                "subpx,turn,shake_x,shake_y,shake_z,raw_x,raw_y,raw_z,lambda,target_lambda,shift_x,shift_y,roll,"
                "margin_x,margin_y,room_x,room_y,room_roll,scale,focal_px,crop_x,crop_y,src_w,src_h,out_w,out_h,"
@@ -163,10 +164,10 @@ class StabilizerDiag {
             out += line;
         }
         for (const auto& f : frames) {
-            std::snprintf(line, sizeof line, "F,%lld,%lld,%lld,%lld,%lld,%llu,%.4f,%.2f,%u,%u,%d,%.4f\n",
+            std::snprintf(line, sizeof line, "F,%lld,%lld,%lld,%lld,%lld,%llu,%.4f,%.2f,%u,%u,%d,%.4f,%d\n",
                           (long long)f.sensorNs, (long long)f.row0MidBootNs, (long long)f.encoderNs,
                           (long long)f.exposureNs, (long long)f.skewNs, (unsigned long long)f.ordinal, f.focalMm,
-                          f.focalPx, f.rawWidth, f.rawHeight, f.ois, f.zoom);
+                          f.focalPx, f.rawWidth, f.rawHeight, f.ois, f.zoom, f.iso);
             out += line;
         }
         for (const auto& w : warps) {

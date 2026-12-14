@@ -83,9 +83,12 @@ class VideoFastPath final {
                 const VideoDemosaic& geometry, tonemap::TonemapEngine& bake, tonemap::TonemapRecordInfo tone,
                 const EncoderTarget& target, uint32_t queueFamily, VkImageView monitorView, bool monitorEnabled, VkQueryPool stagePool,
                 const Warp* warp = nullptr, const std::function<void()>& beforeRelease = {},
-                const FilmPass* film = nullptr, bool meter = false);
+                const FilmPass* film = nullptr, bool meter = false, const VideoDemosaic::Frame* meterFrame = nullptr);
+    // Rawr 17U fork: whether the last record() metered `meterFrame` (the live frame) rather than `frame`.
+    bool meteredLive() const noexcept { return meteredLive_; }
 
    private:
+    bool meteredLive_ = false;
     struct HostBuffer {
         VkBuffer buffer = VK_NULL_HANDLE;
         VkDeviceMemory memory = VK_NULL_HANDLE;
