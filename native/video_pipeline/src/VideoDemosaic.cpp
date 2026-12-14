@@ -198,7 +198,7 @@ void VideoDemosaic::setLiveZoom(float zoom) noexcept {
     // recording keeps the 17U fast path and the gyro stabilisation (measured: back at 1.01x neither returned).
     constexpr float kBaseSnap = 1.03f;
     if (zoom < kBaseSnap) zoom = 1.0f;
-    const VideoSourceRect window = videoZoomRect(base_, std::clamp(zoom, 1.0f, 16.0f));
+    const VideoSourceRect window = videoZoomRect(base_, std::clamp(zoom, 1.0f, 28.1f));
     if (window.width == 0 || window.height == 0 || window.width > base_.width || window.height > base_.height) return;
     cropX_ = window.x;
     cropY_ = window.y;

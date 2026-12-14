@@ -128,7 +128,7 @@ internal fun CaptureViewfinder(
         }
         val popupOpen = focusOnly || modalOpen
         // Rawr 17U fork: digital zoom, GCam style (settings/model/DigitalZoomSettings.kt): a pinch crops the lens in
-        // use, 1x to 16x. Taps for focus, spot AE and the WB pick map back through the crop.
+        // use, 1x to 28x. Taps for focus, spot AE and the WB pick map back through the crop.
         val pinchOn by com.rawr.camera.settings.model.DigitalZoomSettings.enabled.collectAsState()
         val zooms by com.rawr.camera.settings.model.DigitalZoomSettings.zooms.collectAsState()
         // Video too (HEVC / APV), not RAW video; set before recording and fixed while it records (the recording reads

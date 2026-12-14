@@ -30,6 +30,7 @@ object CaptureTestTags {
     const val TOPBAR_VIDEO_LOG = "topbar_video_log"
     const val TOPBAR_VIDEO_FPS = "capture_topbar_video_fps"
     const val MODE_SELECTOR = "capture_mode_selector"
+    const val ZOOM_DIAL = "capture_zoom_dial"
     const val TOPBAR_WHITE_BALANCE = "capture_topbar_white_balance"
     const val TOPBAR_SELF_TIMER = "capture_topbar_self_timer"
     const val TOPBAR_PRIORITY_TOGGLE = "capture_topbar_priority_toggle"  // Rawr 17U fork
