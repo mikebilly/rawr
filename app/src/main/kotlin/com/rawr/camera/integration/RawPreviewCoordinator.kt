@@ -66,6 +66,7 @@ class RawPreviewCoordinator(application: Application) : AutoCloseable {
     fun setPhotoAspect(num: Int, den: Int) = native.setPhotoAspect(num, den)
     fun setTapFocusHold(holdMs: Int) = native.setTapFocusHold(holdMs)
     fun setDigitalZoom(zoom: Float) = native.setDigitalZoom(zoom)
+    fun snapDigitalZoom() = native.snapDigitalZoom()
     fun setVideoLiveZoom(on: Boolean) = native.setVideoLiveZoom(on)
 
     /** Rawr 17U fork: Open Gate's stabilisation crop (video/VideoStabCrop): the viewfinder and the prewarm follow it. */

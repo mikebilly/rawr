@@ -421,8 +421,17 @@ class CaptureViewModel(application: Application) : AndroidViewModel(application)
             ) { (mode, lens), zooms, on, codec ->
                 val rawVideo = mode == com.rawr.camera.model.CaptureMode.Video &&
                     codec == com.rawr.camera.video.VideoCodecSettings.Codec.Raw
-                if (on && !rawVideo) zooms[lens] ?: 1f else 1f
-            }.distinctUntilChanged().collect { previewCoordinator.setDigitalZoom(it) }
+                // The frames ease toward a new zoom (camera/DigitalZoom.h), except on another lens, mode or codec,
+                // or with the gesture off: those jump.
+                listOf(mode, lens, on, rawVideo) to (if (on && !rawVideo) zooms[lens] ?: 1f else 1f)
+            }.distinctUntilChanged().let { zoomFlow ->
+                var lastKey: List<Any?>? = null
+                zoomFlow.collect { (key, zoom) ->
+                    previewCoordinator.setDigitalZoom(zoom)
+                    if (key != lastKey) previewCoordinator.snapDigitalZoom()
+                    lastKey = key
+                }
+            }
         }
         viewModelScope.launch {
             // Rawr 17U fork: the codec can change from the capture screen's top bar (not only Settings): the video
