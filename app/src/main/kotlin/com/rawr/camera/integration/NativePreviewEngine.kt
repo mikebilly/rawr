@@ -37,6 +37,8 @@ class NativePreviewEngine {
     external fun setTapFocusHold(holdMs: Int)
     /** Rawr 17U fork: digital zoom for the viewfinder and the next shutters (1 = none). Thread-safe. */
     external fun setDigitalZoom(zoom: Float)
+    /** Rawr 17U fork: the next frames show the zoom as set, without easing toward it (camera/DigitalZoom.h). */
+    external fun snapDigitalZoom()
     /** Rawr 17U fork: HEVC / APV recordings follow the digital zoom live (the grip's zoom while recording). */
     external fun setVideoLiveZoom(on: Boolean)
     external fun setVideoPreviewCrop(handle: Long, width: Int, height: Int, aspectNum: Int, aspectDen: Int, halve: Boolean)
