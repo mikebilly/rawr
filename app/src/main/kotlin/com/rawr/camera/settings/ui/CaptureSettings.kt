@@ -123,6 +123,16 @@ internal fun CaptureSettings(state: SettingsUiState, dispatch: SettingsDispatch)
                     }
                 )
                 SettingDivider()
+                // Rawr 17U fork: dual-lens probe (test), for seamless lens changes while recording.
+                SettingsRow(
+                    title = "Dual-lens probe (test)",
+                    value = "Can two lenses stream RAW at once; saves a report to Download/RAWR",
+                    testTag = SettingsTestTags.row("Capture", "dual_lens_probe"),
+                    onClick = {
+                        context.startActivity(android.content.Intent(context, com.rawr.camera.multi.DualLensProbeActivity::class.java))
+                    }
+                )
+                SettingDivider()
                 // The "1x LOFIC" lens in the lens bar (viewfinder and photos from the LOFIC Long/Short pair).
                 SettingsSwitchRow(
                     title = "LOFIC Lens (1x LOFIC)",
