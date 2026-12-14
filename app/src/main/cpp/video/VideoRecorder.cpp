@@ -506,6 +506,10 @@ void VideoRecorder::record(VkCommandBuffer command, uint32_t frameSlot, uint32_t
                            const std::function<void(VkCommandBuffer, VkImageView, uint32_t, uint32_t)>& sceneMeter,
                            const rawrcam::geometry::LensDistortionModel* lensDistortion,
                            const color::DcpProfilePtr& dcp, float dcpWeight1, uint32_t lensMirror) {
+    meteredLive_ = false;
+    // Taken once: a later record() without a setMeterFrame() call meters its own frame.
+    const VideoDemosaic::Frame* meterFrame = meterFrame_;
+    meterFrame_ = nullptr;
     if (!resources_.tonemap_ || imageIndex >= output_.images_.size() || frameSlot >= resources_.monitor_.size() ||
         ((rawWidth < output_.extent_.width || rawHeight < output_.extent_.height) &&
          !videoRawUnderfits(rawWidth, rawHeight, output_.extent_.width, output_.extent_.height)))
@@ -712,7 +716,8 @@ void VideoRecorder::record(VkCommandBuffer command, uint32_t frameSlot, uint32_t
                                      const auto pipSpace = pipEncoding(params);
                                      output_.recordPip(command, imageIndex, pipSpace[0], pipSpace[1]);
                                  },
-                                 filmFused ? &filmPass : nullptr, bool(sceneMeter));
+                                 filmFused ? &filmPass : nullptr, bool(sceneMeter), meterFrame);
+        meteredLive_ = bool(sceneMeter) && resources_.fast_->meteredLive();
         // Rawr 17U fork: the scene meter (auto exposure while recording) on the pass's small camera-colour image -
         // the fast pass has no demosaiced frame for it, and without it the exposure froze when the recording began.
         if (sceneMeter) {

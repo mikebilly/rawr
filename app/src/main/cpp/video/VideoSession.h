@@ -121,6 +121,9 @@ class VideoSession final {
     }
     // The lens profile mirror (geometry::kLensMirror* bits) of those frames.
     void setLensMirror(uint32_t mirror) { lensMirror_ = mirror; }
+    // Rawr 17U fork: see VideoRecorder::setMeterFrame.
+    void setMeterFrame(const VideoDemosaic::Frame* frame) noexcept { recorder_.setMeterFrame(frame); }
+    bool meteredLive() const noexcept { return recorder_.meteredLive(); }
     // Padded raw edges of the active lens (image.cropEdges). Set under the
     // transition mutex when the camera is configured; recordings and the
     // prewarm crop inside it, and Open Gate records just this area.
