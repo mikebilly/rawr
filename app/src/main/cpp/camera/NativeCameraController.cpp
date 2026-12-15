@@ -371,8 +371,10 @@ struct NativeCameraController::Impl final : CameraEventSink {
             return unparkSwitchLocked(lock, value);
         }
         if (parked) {
-            // Two lenses run at most: the parked one closes first (the lens in use pauses meanwhile), then the next
-            // lens comes up beside the one in use as usual.
+            // Two lenses run at most. On the 17U a lens that ran beside one that closed must restart too (resuming
+            // it crashed the provider ~0.2 s later, Dec 15): the usual switch restarts everything. A prewarm leaves
+            // the parked lens be. `debug.rawr.close_resume 1`: close the parked lens and resume (test).
+            if (!resumeAfterClose()) return skip(prewarmOnly ? "parked_full" : "third_lens");
             const std::string before = lensId;
             dropParkedLocked(lock, prewarmOnly ? "prewarm" : "third_lens", /*resume=*/true);
             if (!active || shutDown || lensId != before || !deviceSession->hasSession()) return skip("state");
@@ -418,7 +420,8 @@ struct NativeCameraController::Impl final : CameraEventSink {
             captureChanged.notify_all();
             if (next->hasSession()) {
                 closeBesideLocked(lock, std::move(next), std::move(nextRequests), "CAMERA_OVERLAP_STANDBY",
-                                  /*resume=*/true);
+                                  resumeAfterClose());
+                if (!resumeAfterClose()) restartPending = true;  // prewarmLens or the usual switch restarts it
             } else {
                 (void)next->release(diagFn);
                 nextRequests->retire();
@@ -575,14 +578,20 @@ struct NativeCameraController::Impl final : CameraEventSink {
             parked->companionDetach = oldCompanionDetach;
             retiringSession = nullptr;
         } else {
-            // Lens switch "Seamless" (not keeping it): it closes beside the new lens, which pauses meanwhile.
-            closeBesideLocked(lock, std::move(old), std::move(oldRequests), "CAMERA_OVERLAP_OLD", /*resume=*/true);
+            // Not parked (it failed to promote, or parking is off): it closes beside the new lens, which pauses, then
+            // restarts unless close_resume is on (a lens that ran beside one that closed crashed the 17U's provider).
+            closeBesideLocked(lock, std::move(old), std::move(oldRequests), "CAMERA_OVERLAP_OLD", resumeAfterClose());
+            if (!resumeAfterClose()) restartPending = true;
         }
         diag("CAMERA_OVERLAP_SWITCH_DONE from=" + in.fromLens + " to=" + in.lens + " generation=" +
              std::to_string(newGeneration) + in.timing + " swapMs=" + std::to_string(swappedAt - swapStart) +
              " oldCloseMs=" + std::to_string(monotonicMs() - swappedAt) + " promoted=" + (promoted ? "1" : "0") +
              " parked=" + (park ? "1" : "0"));
-        if (promoted) return true;
+        if (promoted && !restartPending) return true;
+        if (promoted) {
+            restartCurrentLensLocked(lock, "CAMERA_OVERLAP_RESTART");
+            return true;
+        }
 
         // The viewfinder did not take the new reader: start this lens the usual way.
         diag(std::string("CAMERA_OVERLAP_SWITCH_RECOVER reason=") + (configured ? "promote" : "configure_preview"));
@@ -664,6 +673,21 @@ struct NativeCameraController::Impl final : CameraEventSink {
         closeBesideLocked(lock, std::move(p->session), std::move(p->requests), "CAMERA_PARKED", resume);
     }
 
+    // A lens that ran beside one that closed is restarted (closed and opened again): resuming it crashed the 17U's
+    // camera provider ~0.2 s later (CamX TrackerNode scene segmentation, Dec 15). `debug.rawr.close_resume 1` resumes.
+    bool restartPending = false;
+    bool resumeAfterClose() const { return systemProperty("debug.rawr.close_resume") == "1"; }
+    void restartCurrentLensLocked(std::unique_lock<std::mutex>& lock, const char* prefix) {
+        restartPending = false;
+        if (!active || shutDown) return;
+        diag(std::string(prefix) + " lens=" + lensId);
+        active = false;
+        if (!retireSessionLocked(lock, std::chrono::seconds(3), prefix)) forceRetireSessionLocked(lock, prefix);
+        teardownCameraResourcesLocked(lock);
+        active = true;
+        startLocked(lock);
+    }
+
     // Settings > Capture > Lens switch (setLensSwitchMode); the debug props still override it.
     int lensSwitchMode() const {
         if (systemProperty("debug.rawr.overlap_switch") == "0") return 0;
@@ -678,7 +702,8 @@ struct NativeCameraController::Impl final : CameraEventSink {
         std::unique_lock<std::mutex> lock(mutex);
         if (lensSwitchMode() != 2 || value == lensId || !active || starting || shutDown) return;
         if (parked && parked->lens == value && !parked->failed) return;
-        (void)overlapLensSwitchLocked(lock, value, /*prewarmOnly=*/true);
+        if (!overlapLensSwitchLocked(lock, value, /*prewarmOnly=*/true) && restartPending)
+            restartCurrentLensLocked(lock, "CAMERA_PREWARM_RESTART");
     }
 
     void setLens(const std::string& value) {
@@ -1761,6 +1786,7 @@ struct NativeCameraController::Impl final : CameraEventSink {
         // control state because its legal ranges and capabilities may differ.
         prepareControlForRouteLocked(route, *deviceSession);
         activeRoute = route;
+        restartPending = false;
         const CameraWorkarounds workarounds = effectiveWorkarounds(route);
 
         diag(metadata::describe(*deviceSession->cameraContext()));
