@@ -294,8 +294,11 @@ class RawPreviewCoordinator(application: Application) : AutoCloseable {
         // Rawr 17U fork: the old lens stays on screen until the new one streams; its frames keep their zoom (the
         // app sets the new lens's zoom right away). The native switch lets go.
         native.holdDigitalZoom()
-        postNative { native.selectLens(nativeHandle, lensId) }
+        // A fast dial crosses several lenses: only the newest one waiting is switched to (each switch runs in full).
+        pendingLens.set(lensId)
+        postNative { pendingLens.getAndSet(null)?.let { native.selectLens(nativeHandle, it) } }
     }
+    private val pendingLens = java.util.concurrent.atomic.AtomicReference<String?>(null)
     /** Rawr 17U fork: a lens switch while recording needs a RAW that fills the recording (Open Gate: not the tele). */
     fun videoLensFits(lensId: String): Boolean =
         if (synchronized(this) { closed }) true else native.videoLensFits(nativeHandle, lensId)
