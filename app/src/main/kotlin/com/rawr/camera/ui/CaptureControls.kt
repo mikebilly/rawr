@@ -165,7 +165,11 @@ internal fun CaptureControls(
                     dispatch = dispatch,
                     onOpenLensSettings = onOpenLensSettings,
                     enabled = !lensLock && !tape && !panelOpen,
-                    modifier = Modifier.graphicsLayer { alpha = if (tape || panelOpen) 0f else selectorsAlpha }
+                    // Stays on screen while a recording that can change lens runs (the user's pick, Dec 15): the dial
+                    // works straight away, with no tap first to bring the controls back.
+                    modifier = Modifier.graphicsLayer {
+                        alpha = if (tape || panelOpen) 0f else if (lensSwitchWhileRecording) 1f else selectorsAlpha
+                    }
                 )
                 if (tape) {
                     Box(Modifier.matchParentSize().pointerInput(Unit) { detectTapGestures { } }) {
