@@ -565,8 +565,12 @@ struct NativeCameraController::Impl final : CameraEventSink {
         cadencePolicy.setRecordingFps(control.recordingFps);
         lensId = in.lens;
         results.reset();
+        syncSensitivityCacheLocked();  // the lens's ISO coordinate, known from before: Rawr AE stays engaged
         sensitivityStartup.reset();
         rawrAePending.store(in.rawrAeSeed, std::memory_order_relaxed);
+        // The frame lane learns the lens in use now, not at the next tick: until then the old lens's in-flight
+        // frames could still set the new lens's exposure.
+        publishRawrAeContextLocked(rawrAeEligibleLocked());
         focusControls.reset(control);
         fullSizeSequence.reset();
         fullSizeMoreExposures = false;
@@ -3328,6 +3332,7 @@ struct NativeCameraController::Impl final : CameraEventSink {
         c.spotY = spotMetering.point().y;
         if (const auto& af = focusControls.afRegion(); af && deviceSession->cameraContext())
             c.focusArea = normalizedRegion(deviceSession->cameraContext()->geometry, *af);
+        c.generation = deviceSession->generation();
         std::lock_guard<std::mutex> published(rawrAeContextMutex);
         rawrAePublished = c;
     }

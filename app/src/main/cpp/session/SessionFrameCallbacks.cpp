@@ -76,6 +76,26 @@ static float rawrAeFocusShare() {
     return share;
 }
 
+bool SessionFrameCallbacks::selectRawrAeLocked(std::uint64_t generation) {
+    if (generation == rawrAeCameraGeneration_) return true;
+    auto found = std::find_if(rawrAeStash_.begin(), rawrAeStash_.end(),
+                              [generation](const auto& e) { return e.first == generation; });
+    std::unique_ptr<rawrcam::color::rawr_ae::Controller> next;
+    if (found != rawrAeStash_.end()) {
+        next = std::move(found->second);
+        rawrAeStash_.erase(found);
+    }
+    if (rawrAeCameraGeneration_ != 0 && rawrAe_->primed()) {
+        rawrAeStash_.emplace_back(rawrAeCameraGeneration_, std::move(rawrAe_));
+        constexpr std::size_t kStashed = 3;  // the parked lenses, and one left from a restart at most
+        if (rawrAeStash_.size() > kStashed) rawrAeStash_.erase(rawrAeStash_.begin());
+    }
+    const bool kept = next != nullptr;
+    rawrAe_ = kept ? std::move(next) : std::make_unique<rawrcam::color::rawr_ae::Controller>();
+    rawrAeCameraGeneration_ = generation;
+    return kept;
+}
+
 bool SessionFrameCallbacks::rawrAeEngaged() const {
     const auto* controller = engine_->cameraControls_.controller();
     return controller && controller->rawrAeContext().engaged;
@@ -91,11 +111,13 @@ void SessionFrameCallbacks::updateRawrAe(const image_scopes::SceneExposureStatsD
     std::lock_guard<std::mutex> lock(rawrAeMutex_);
     // A different camera (lens switch, session rebuild) starts over from its first frame.
     const std::uint64_t generation = metadata.cameraContext ? metadata.cameraContext->cameraContextGeneration : 0;
-    if (!context.engaged || generation != rawrAeCameraGeneration_) {
-        if (rawrAe_.primed()) rawrAe_.reset();
+    if (!context.engaged) {
+        if (rawrAe_->primed()) rawrAe_->reset();
+        rawrAeStash_.clear();
         rawrAeCameraGeneration_ = generation;
-        if (!context.engaged) return;
+        return;
     }
+    (void)selectRawrAeLocked(generation);
     // One-shot bracket/probe exposures say nothing about the repeating scene.
     if (!stats || !(clipLuma > 0.0f) || (metadata.optimizedStillRequestId && *metadata.optimizedStillRequestId != 0))
         return;
@@ -120,7 +142,7 @@ void SessionFrameCallbacks::updateRawrAe(const image_scopes::SceneExposureStatsD
         constexpr float kLowLightCeilingEv = 1.5f;
         float ceilingEv = -bracketFloorEv;
         if (ceilingEv > kLowLightCeilingEv) {
-            const double aimLog = rawrAe_.last() ? rawrAe_.last()->targetLogExposure : exposure->logExposure();
+            const double aimLog = rawrAe_->last() ? rawrAe_->last()->targetLogExposure : exposure->logExposure();
             const float t = std::clamp(float((aimLog - std::log2(kLowLightBegin)) * 0.5), 0.0f, 1.0f);
             ceilingEv += (kLowLightCeilingEv - ceilingEv) * t;
         }
@@ -154,7 +176,10 @@ void SessionFrameCallbacks::updateRawrAe(const image_scopes::SceneExposureStatsD
     auto filterPolicy =
         ae::filterPolicyForSpeed(context.video ? (responsiveVideo ? 2 : 0) : context.config.speed);
     filterPolicy.sensorLeadsDarkening = responsiveVideo;
-    if (const auto step = rawrAe_.update(f, settings, context.userEv, meterPolicy, filterPolicy))
+    // Only the lens in use asks for an exposure: a frame still in flight from the lens just left meters its own
+    // controller (kept for its return) but must not set the new lens's exposure.
+    if (const auto step = rawrAe_->update(f, settings, context.userEv, meterPolicy, filterPolicy);
+        step && (generation == 0 || context.generation == 0 || generation == context.generation))
         controller->setRawrAeRequest(step->request.shutterNs, step->request.iso);
 }
 
@@ -184,14 +209,13 @@ float SessionFrameCallbacks::postGainFor(const rawrcam::metadata::FrameMetadataS
             if (tagged) {
                 otherLens = true;
             } else {
-                if (rawrAe_.primed()) rawrAe_.reset();
-                rawrAeCameraGeneration_ = generation;
+                (void)selectRawrAeLocked(generation);
             }
         }
         // The request in effect when the frame was taken: a burst is asked for its gain only once it
         // is in (seconds later for 200 MP frames), by which time the viewfinder may have moved on.
-        const auto& last = rawrAe_.last();
-        const auto requested = rawrAe_.requestLogExposureAt(metadata.timestampNs);
+        const auto& last = rawrAe_->last();
+        const auto requested = rawrAe_->requestLogExposureAt(metadata.timestampNs);
         const bool atRepeating =
             !tagged || (exposure && (requested || last) &&
                         std::abs(exposure->logExposure() -
@@ -199,7 +223,7 @@ float SessionFrameCallbacks::postGainFor(const rawrcam::metadata::FrameMetadataS
                                                                      double(last->request.iso))
                                                          : 0.0)) < 0.15);
         if (exposure && atRepeating && !otherLens) {
-            if (const auto residual = rawrAe_.residualEvFor(metadata.timestampNs, exposure->logExposure())) {
+            if (const auto residual = rawrAe_->residualEvFor(metadata.timestampNs, exposure->logExposure())) {
                 if (!tagged) lastShownResidualEv_ = *residual;
                 return std::clamp(std::exp2(*residual), 1.0f / 16.0f, tonemap::kMaxAePostGain);
             }
@@ -375,7 +399,7 @@ bool SessionFrameCallbacks::sceneKeyMeteringEnabled() {
 std::optional<float> SessionFrameCallbacks::rawrHeadroomEv() const {
     if (!rawrAeEngaged()) return std::nullopt;
     std::lock_guard<std::mutex> lock(rawrAeMutex_);
-    const auto& last = rawrAe_.last();
+    const auto& last = rawrAe_->last();
     if (!last) return std::nullopt;
     return -std::max(0.0f, last->headroomEv);
 }
@@ -452,8 +476,8 @@ std::optional<rawrcam::pipeline::FrameDiagnosticsPort::SceneKeyFeedback> Session
     // lift gives that offset back first, so it never lifts the night away.
     {
         std::lock_guard<std::mutex> lock(rawrAeMutex_);
-        if (rawrAe_.primed() && rawrAe_.last())
-            curve.liftEv = std::max(0.0f, curve.liftEv + rawrAe_.last()->metered.nightOffsetEv);
+        if (rawrAe_->primed() && rawrAe_->last())
+            curve.liftEv = std::max(0.0f, curve.liftEv + rawrAe_->last()->metered.nightOffsetEv);
     }
     // Recording eases the tone curve over 1 s (upstream); responsive video AE keeps the 0.3 s viewfinder pace, so
     // the curve settles with the exposure instead of drifting on for seconds after it.
