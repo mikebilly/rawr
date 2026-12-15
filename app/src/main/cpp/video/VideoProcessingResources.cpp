@@ -161,17 +161,78 @@ void VideoProcessingResources::switchRaw(uint32_t rawWidth, uint32_t rawHeight, 
     if (!demosaic_ || (processingKey_.rawWidth == rawWidth && processingKey_.rawHeight == rawHeight &&
                        processingKey_.kept == kept))
         return;
-    auto next = std::make_unique<VideoDemosaic>(context_.gpuContext(), rawWidth, rawHeight, processingKey_.width,
-                                                processingKey_.height, kept, videoResampleEnabled(),
-                                                processingKey_.zoom);
+    std::unique_ptr<VideoDemosaic> next;
+    {
+        std::lock_guard<std::mutex> lock(rawCacheMutex_);
+        for (auto it = rawCache_.begin(); it != rawCache_.end(); ++it)
+            if (it->rawWidth == rawWidth && it->rawHeight == rawHeight && it->kept == kept &&
+                it->width == processingKey_.width && it->height == processingKey_.height &&
+                it->zoom == processingKey_.zoom) {
+                next = std::move(it->demosaic);
+                rawCache_.erase(it);
+                break;
+            }
+    }
+    const bool cached = next != nullptr;
+    if (!next)
+        next = std::make_unique<VideoDemosaic>(context_.gpuContext(), rawWidth, rawHeight, processingKey_.width,
+                                               processingKey_.height, kept,
+                                               videoResampleEnabled(), processingKey_.zoom);
     next->selectDownscaleFilter();
-    (void)context_.waitIdle();
+    // The stage left behind stays (the GPU may still be reading it; a switch back takes it again).
+    std::lock_guard<std::mutex> lock(rawCacheMutex_);
+    std::unique_ptr<VideoDemosaic> evicted;
+    if (rawCache_.size() >= kRawCacheSize) {
+        evicted = std::move(rawCache_.front().demosaic);
+        rawCache_.erase(rawCache_.begin());
+    }
+    rawCache_.push_back({processingKey_.rawWidth, processingKey_.rawHeight, processingKey_.kept, processingKey_.width,
+                         processingKey_.height, processingKey_.zoom, std::move(demosaic_)});
+    if (evicted) (void)context_.waitIdle();
+    evicted.reset();
     demosaic_ = std::move(next);
     processingKey_.rawWidth = rawWidth;
     processingKey_.rawHeight = rawHeight;
     processingKey_.kept = kept;
+    __android_log_print(ANDROID_LOG_INFO, "RawrNativeVideo", "VIDEO_RAW_STAGE_SWAP raw=%ux%u cached=%d", rawWidth,
+                        rawHeight, cached ? 1 : 0);
     fastLogged_ = false;  // log the fast path state of the new lens
     fastZoomed_ = false;
+}
+void VideoProcessingResources::prebuildRaw(uint32_t rawWidth, uint32_t rawHeight, const VideoKeptArea& kept) {
+    uint32_t width = 0, height = 0;
+    float zoom = 1.0f;
+    {
+        std::lock_guard<std::mutex> lock(rawCacheMutex_);
+        if (!demosaic_ || !tonemap_) return;
+        if (processingKey_.rawWidth == rawWidth && processingKey_.rawHeight == rawHeight && processingKey_.kept == kept)
+            return;
+        width = processingKey_.width;
+        height = processingKey_.height;
+        zoom = processingKey_.zoom;
+        for (const auto& c : rawCache_)
+            if (c.rawWidth == rawWidth && c.rawHeight == rawHeight && c.kept == kept && c.width == width &&
+                c.height == height && c.zoom == zoom)
+                return;
+    }
+    std::unique_ptr<VideoDemosaic> built;
+    try {
+        built = std::make_unique<VideoDemosaic>(context_.gpuContext(), rawWidth, rawHeight, width, height, kept,
+                                                videoResampleEnabled(), zoom);
+        built->selectDownscaleFilter();
+    } catch (const std::exception& error) {
+        __android_log_print(ANDROID_LOG_WARN, "RawrNativeVideo", "VIDEO_RAW_STAGE_PREBUILD_FAIL raw=%ux%u %s",
+                            rawWidth, rawHeight, error.what());
+        return;
+    }
+    std::lock_guard<std::mutex> lock(rawCacheMutex_);
+    // The processing changed meanwhile (another recording): this stage fits none.
+    if (!demosaic_ || processingKey_.width != width || processingKey_.height != height || processingKey_.zoom != zoom)
+        return;
+    if (rawCache_.size() >= kRawCacheSize) return;  // never evicts here: an evicted stage needs the GPU idle
+    rawCache_.push_back({rawWidth, rawHeight, kept, width, height, zoom, std::move(built)});
+    __android_log_print(ANDROID_LOG_INFO, "RawrNativeVideo", "VIDEO_RAW_STAGE_PREBUILT raw=%ux%u out=%ux%u", rawWidth,
+                        rawHeight, width, height);
 }
 VideoProcessingResources::Prepared VideoProcessingResources::prepare(rawrcam::vulkan::VulkanContext& context,
                                                                      const ProcessingKey& key,
@@ -237,6 +298,7 @@ VideoProcessingResources::Prepared VideoProcessingResources::prepare(rawrcam::vu
 void VideoProcessingResources::install(Prepared&& prepared) {
     if (!prepared.tonemap) return;
     release();
+    std::lock_guard<std::mutex> cacheLock(rawCacheMutex_);
     processingKey_ = prepared.key;
     tonemap_ = std::move(prepared.tonemap);
     demosaic_ = std::move(prepared.demosaic);
@@ -266,7 +328,11 @@ void VideoProcessingResources::release() noexcept {
     fast_.reset();
     fastBake_.reset();
     for (auto& stage : post_) stage.reset();
-    demosaic_.reset();
+    {
+        std::lock_guard<std::mutex> cacheLock(rawCacheMutex_);
+        demosaic_.reset();
+        rawCache_.clear();  // after the waitIdle above
+    }
     if (device) {
         for (auto& monitor : monitor_) rawrcam::vulkan::destroyOwnedImage(device, monitor);
         rawrcam::vulkan::destroyOwnedImage(device, dummyMonitor_);

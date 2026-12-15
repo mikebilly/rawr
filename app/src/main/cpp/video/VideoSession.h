@@ -136,6 +136,10 @@ class VideoSession final {
     // Rebuilds the RAW stage for the new lens while recording (no-op when idle or unchanged). False, with the
     // reason in the log, when the new lens cannot fill the recording (its frames are then left out).
     bool switchLens(uint32_t rawWidth, uint32_t rawHeight);
+    // Rawr 17U fork: the RAW stage of a lens running beside this one, built ahead (VideoProcessingResources::prebuildRaw).
+    void prebuildLens(uint32_t rawWidth, uint32_t rawHeight, const VideoKeptArea& kept) {
+        resources_.prebuildRaw(rawWidth, rawHeight, kept);  // once the video processing exists (prewarm or recording)
+    }
     // Aspect crop (num:den, 0:0 = none) and the 2x halving the prewarm applies
     // to its base size, resolved when it runs so a lens change never leaves a
     // stale size. Same rule as SessionEngine::videoFrameLocked. Transition mutex.

@@ -18,6 +18,9 @@
 namespace rawrcam::camera {
 
 struct PreviewCallbacks {
+    // Rawr 17U fork (Dec 15): a lens parked beside the one in use (Lens switch: Seamless): what depends on its size can
+    // be built ahead (the recording's RAW stage). Called with no lock held; may take a while once per lens.
+    std::function<void(uint64_t generation, const metadata::CameraContextMetadata& metadata)> prepareParkedLens;
     std::function<bool(uint64_t, const metadata::CameraContextMetadata&, const CameraControlCapabilities&)>
         configurePreview;
     std::function<ANativeWindow*(uint64_t, uint32_t, uint32_t, geometry::RawPixelFormat)> createRawWindow;
