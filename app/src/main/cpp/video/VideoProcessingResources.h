@@ -16,6 +16,8 @@
 #include "post_demosaic/PostDemosaicProcessor.h"
 #include "video/VideoFastPath.h"
 #include "video_pipeline/VideoDemosaic.h"
+#include <mutex>
+#include <vector>
 #include "video_pipeline/VideoProcessingConfig.h"
 #include "vulkan/ImageResources.h"
 namespace rawrcam::vulkan {
@@ -93,6 +95,10 @@ class VideoProcessingResources final {
     // area (same output size, zoom and the rest); a no-op when they match. Throws if the new RAW cannot fill the
     // output. Idles the GPU first.
     void switchRaw(uint32_t rawWidth, uint32_t rawHeight, const VideoKeptArea& kept);
+    // Rawr 17U fork (Dec 15): builds the RAW stage of a lens running beside the recording's (Lens switch: Seamless),
+    // so the switch to it only swaps stages: rebuilding it there took ~260 ms at 4K60, every frame of it dropped.
+    // Any thread; no lock held while it builds.
+    void prebuildRaw(uint32_t rawWidth, uint32_t rawHeight, const VideoKeptArea& kept);
     const char* rawStageMethod() const noexcept { return demosaic_ ? demosaic_->method() : "none"; }
     VkImageView monitorView(uint32_t slot) const noexcept { return monitor_[slot].view; }
     VkImage monitorImage(uint32_t slot) const noexcept { return monitor_[slot].image; }
@@ -111,6 +117,17 @@ class VideoProcessingResources final {
     mutable std::mutex lookMutex_;
     std::optional<rawrcam::tonemap_integration::LookSpec> requestedLook_;
     std::unique_ptr<VideoDemosaic> demosaic_;
+    // RAW stages of the other lenses (prebuilt, or left by a switch), for this processing (size, zoom, resample).
+    struct CachedRawStage {
+        uint32_t rawWidth = 0, rawHeight = 0;
+        VideoKeptArea kept{};
+        uint32_t width = 0, height = 0;
+        float zoom = 1.0f;
+        std::unique_ptr<VideoDemosaic> demosaic;
+    };
+    std::mutex rawCacheMutex_;  // rawCache_, and processingKey_'s RAW fields as prebuildRaw reads them
+    std::vector<CachedRawStage> rawCache_;
+    static constexpr size_t kRawCacheSize = 3;
     std::unique_ptr<tonemap::TonemapEngine> fastBake_;
     std::unique_ptr<VideoFastPath> fast_;
     bool fastLogged_ = false;
