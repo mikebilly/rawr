@@ -1,6 +1,7 @@
 package com.rawr.camera.fixtures
 
 import com.rawr.camera.architecture.ActivateSpotAe
+import com.rawr.camera.architecture.PrewarmLens
 import com.rawr.camera.architecture.ApplicationCaptureAction
 import com.rawr.camera.architecture.ApplyCameraCapabilities
 import com.rawr.camera.architecture.SetAgxControl
