@@ -38,6 +38,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withContext
@@ -160,6 +161,26 @@ class MainActivity : ComponentActivity() {
         }
         lifecycleScope.launch {
             captureViewModel.controller.state.map { it.captureMode }.distinctUntilChanged().collect { refreshVoiceShutter() }
+        }
+        // Rawr 17U fork (Dec 15): Lens switch "Seamless, all lenses": a moment after the camera settles on a lens (and
+        // after a mode change, which restarts it alone), every other rear lens starts beside it and keeps running, so
+        // no zoom ever opens or closes a camera (that clicked and froze). Not while recording.
+        lifecycleScope.launch {
+            repeatOnLifecycle(androidx.lifecycle.Lifecycle.State.RESUMED) {
+                kotlinx.coroutines.flow.combine(
+                    captureViewModel.controller.state.map { Triple(it.selectedLensId, it.captureMode, it.capabilities.lenses.size) }
+                        .distinctUntilChanged(),
+                    com.rawr.camera.settings.model.LensSwitchSettings.mode,
+                    captureViewModel.recording.state.map { it.recording }.distinctUntilChanged()
+                ) { lens, mode, recording -> Triple(lens, mode, recording) }.collectLatest { (_, mode, recording) ->
+                    if (mode != com.rawr.camera.settings.model.LensSwitchSettings.Mode.KeepAll || recording) return@collectLatest
+                    kotlinx.coroutines.delay(1500)
+                    val state = captureViewModel.controller.state.value
+                    stockZoomOptics(state).filter { it.lens.id != state.selectedLensId }.forEach {
+                        captureViewModel.controller.dispatch(com.rawr.camera.architecture.PrewarmLens(it.lens.id))
+                    }
+                }
+            }
         }
         lifecycleScope.launch {
             captureViewModel.watchRemoteEnabled.collect {
