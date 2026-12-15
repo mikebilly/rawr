@@ -92,7 +92,7 @@ fun Modifier.zoomDialDrag(enabled: Boolean, onDetent: () -> Unit): Modifier = if
                 var travel = 0f
                 var active = false
                 var pointer = first.id
-                while (true) {
+                try { while (true) {
                     val event = awaitPointerEvent(PointerEventPass.Initial)
                     val change = event.changes.firstOrNull { it.id == pointer } ?: event.changes.firstOrNull()
                     if (change == null || !change.pressed) break
@@ -120,10 +120,12 @@ fun Modifier.zoomDialDrag(enabled: Boolean, onDetent: () -> Unit): Modifier = if
                         if (crossed) onDetent()
                         event.changes.forEach { it.consume() }
                     }
-                }
-                if (active) {
-                    ZoomDialState.dragging = false
-                    ZoomDialState.touchedAt = android.os.SystemClock.uptimeMillis()
+                } } finally {
+                    // Also when the gesture is cancelled (the row left the screen): the dial must still fade.
+                    if (active) {
+                        ZoomDialState.dragging = false
+                        ZoomDialState.touchedAt = android.os.SystemClock.uptimeMillis()
+                    }
                 }
             }
         }
