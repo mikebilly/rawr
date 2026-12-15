@@ -164,6 +164,8 @@ class NativeCameraController {
     using RawrAeConfig = camera::RawrAeConfig;
     struct RawrAeContext {
         bool engaged = false;
+        // The lens in use (its camera generation): only its frames ask for an exposure (0: unknown).
+        uint64_t generation = 0;
         RawrAeConfig config;
         // 0 Auto, 1 shutter priority, 2 ISO priority (rawr_ae::Mode).
         int mode = 0;
