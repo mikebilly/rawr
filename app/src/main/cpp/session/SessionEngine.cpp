@@ -257,6 +257,18 @@ SessionEngine::SessionEngine(std::string filesDir) : filesDir_(std::move(filesDi
         std::lock_guard<std::mutex> lock(mu_);
         return createStandbyRawWindowLocked(generation, width, height, format);
     };
+    callbacks.prepareParkedLens = [this](uint64_t generation, const rawrcam::metadata::CameraContextMetadata& metadata) {
+        uint32_t width = 0, height = 0;
+        rawrcam::video::VideoKeptArea kept{};
+        {
+            std::lock_guard<std::mutex> lock(mu_);
+            if (otherSlotOf(generation) < 0) return;
+            width = metadata.geometry.rawBufferWidth;
+            height = metadata.geometry.rawBufferHeight;
+            kept = rawrcam::video::contextKeptArea(width, height, metadata, videoHighFps_);
+        }
+        videoSession_.prebuildLens(width, height, kept);
+    };
     callbacks.unparkRawWindow = [this](uint64_t generation) {
         std::lock_guard<std::mutex> lock(mu_);
         // A parked lens (brought up early, or left behind by a switch) still has its reader in a slot of its own.

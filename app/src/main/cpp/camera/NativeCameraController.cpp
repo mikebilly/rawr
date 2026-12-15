@@ -760,9 +760,20 @@ struct NativeCameraController::Impl final : CameraEventSink {
     void prewarmLens(const std::string& value) {
         std::unique_lock<std::mutex> lock(mutex);
         if (lensSwitchMode() < 2 || value == lensId || !active || starting || shutDown) return;
-        if (const ParkedLens* p = parkedLens(value); p && !p->failed) return;
-        if (!overlapLensSwitchLocked(lock, value, /*prewarmOnly=*/true) && restartPending)
-            restartCurrentLensLocked(lock, "CAMERA_PREWARM_RESTART");
+        if (const ParkedLens* p = parkedLens(value); !p || p->failed) {
+            if (!overlapLensSwitchLocked(lock, value, /*prewarmOnly=*/true)) {
+                if (restartPending) restartCurrentLensLocked(lock, "CAMERA_PREWARM_RESTART");
+                return;
+            }
+        }
+        // Running beside the lens in use: what depends on its size is built ahead (once; asked again each time).
+        const ParkedLens* p = parkedLens(value);
+        if (!p || p->failed || !p->session || !callbacks.prepareParkedLens) return;
+        const uint64_t generation = p->session->generation();
+        const auto context = p->session->cameraContext();
+        if (!context) return;
+        lock.unlock();
+        callbacks.prepareParkedLens(generation, *context);
     }
 
     void setLens(const std::string& value) {
