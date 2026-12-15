@@ -616,7 +616,7 @@ struct NativeCameraController::Impl final : CameraEventSink {
              " generation=" + std::to_string(p->session->generation()));
         if (deviceSession->hasSession()) (void)deviceSession->stopRepeating(diagFn);
         retiringSession = p->session.get();
-        if (!p->session->retire(lock, std::chrono::seconds(3), "CAMERA_PARKED", diagFn))
+        if (!p->session->retire(lock, std::chrono::seconds(3), "CAMERA_PARKED", diagFn, /*closeUnlocked=*/true))
             p->session->forceRetire("CAMERA_PARKED", diagFn);
         const auto retired = p->session->release(diagFn);
         p->requests->retire();
@@ -1896,6 +1896,10 @@ struct NativeCameraController::Impl final : CameraEventSink {
 
     bool retireSessionLocked(std::unique_lock<std::mutex>& lock, std::optional<std::chrono::milliseconds> timeout,
                              const char* prefix) {
+        // With a parked lens both cameras stopped streaming first: the session's close then completes at once on
+        // this thread, and its onClosed (which takes this lock) runs inside ACameraCaptureSession_close. Closing
+        // under the lock deadlocked the switch to a third lens (Dec 15, 17U); close with it let go.
+        const bool closeUnlocked = parked != nullptr;
         dropParkedLocked(lock, prefix);
         // After a device error (onError) the HAL sends the session's onClosed only once the device
         // is closed (OPPO CPH2841: it arrived after teardown), so the full wait always timed out and
@@ -1906,7 +1910,8 @@ struct NativeCameraController::Impl final : CameraEventSink {
                  std::to_string(failedDeviceGeneration));
             timeout = std::min(timeout.value_or(kFailedDeviceCloseWait), kFailedDeviceCloseWait);
         }
-        return deviceSession->retire(lock, timeout, prefix, [this](const std::string& line) { diag(line); });
+        return deviceSession->retire(lock, timeout, prefix, [this](const std::string& line) { diag(line); },
+                                     closeUnlocked);
     }
 
     // Last-resort recovery when onClosed never arrives (observed after
