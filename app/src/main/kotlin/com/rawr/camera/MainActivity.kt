@@ -226,7 +226,7 @@ class MainActivity : ComponentActivity() {
         }
         // Rawr 17U fork (Dec 15): Lens switch "Seamless, all lenses": a moment after the camera settles on a lens (and
         // after a mode change, which restarts it alone), every other rear lens starts beside it and keeps running, so
-        // no zoom ever opens or closes a camera (that clicked and froze). Not while recording.
+        // no zoom ever opens or closes a camera (that clicked and froze).
         lifecycleScope.launch {
             repeatOnLifecycle(androidx.lifecycle.Lifecycle.State.RESUMED) {
                 kotlinx.coroutines.flow.combine(
@@ -235,11 +235,19 @@ class MainActivity : ComponentActivity() {
                     com.rawr.camera.settings.model.LensSwitchSettings.mode,
                     captureViewModel.recording.state.map { it.recording }.distinctUntilChanged()
                 ) { lens, mode, recording -> Triple(lens, mode, recording) }.collectLatest { (_, mode, recording) ->
-                    if (mode != com.rawr.camera.settings.model.LensSwitchSettings.Mode.KeepAll || recording) return@collectLatest
+                    if (mode != com.rawr.camera.settings.model.LensSwitchSettings.Mode.KeepAll) return@collectLatest
+                    // Again every 2 s: a restart the app does not see (a frame-rate change restarts the lens in use
+                    // alone) closes the others. While recording too, or every first switch of it opens a lens (a
+                    // click in the file). A lens already running costs nothing.
                     kotlinx.coroutines.delay(1500)
-                    val state = captureViewModel.controller.state.value
-                    stockZoomOptics(state).filter { it.lens.id != state.selectedLensId }.forEach {
-                        captureViewModel.controller.dispatch(com.rawr.camera.architecture.PrewarmLens(it.lens.id))
+                    while (true) {
+                        val state = captureViewModel.controller.state.value
+                        val optics = stockZoomOptics(state)
+                        val fits = !recording || optics.size <= 1
+                        optics.filter { it.lens.id != state.selectedLensId && (fits || stockZoomFits(it.lens.id)) }.forEach {
+                            captureViewModel.controller.dispatch(com.rawr.camera.architecture.PrewarmLens(it.lens.id))
+                        }
+                        kotlinx.coroutines.delay(2000)
                     }
                 }
             }
