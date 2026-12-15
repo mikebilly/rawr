@@ -174,11 +174,19 @@ float SessionFrameCallbacks::postGainFor(const rawrcam::metadata::FrameMetadataS
         // Rawr 17U fork (Dec 15): a lens switch's first frames reached here before updateRawrAe started the AE over
         // for the new lens, and took the old lens's target: each lens needs its own exposure for the same picture
         // (1x f/1.67 vs 0.6x / tele), so 1x -> 0.6x showed ~1.3 EV dark and back one over-bright frame. Start over here.
+        // Only a repeating frame does: a still delivered late from the lens before (generations are not in order:
+        // going back to a parked lens returns to its older one) must not reset the AE running now; it skips the
+        // residual instead.
+        bool otherLens = false;
         if (const std::uint64_t generation =
                 metadata.cameraContext ? metadata.cameraContext->cameraContextGeneration : 0;
             generation != 0 && generation != rawrAeCameraGeneration_) {
-            if (rawrAe_.primed()) rawrAe_.reset();
-            rawrAeCameraGeneration_ = generation;
+            if (tagged) {
+                otherLens = true;
+            } else {
+                if (rawrAe_.primed()) rawrAe_.reset();
+                rawrAeCameraGeneration_ = generation;
+            }
         }
         // The request in effect when the frame was taken: a burst is asked for its gain only once it
         // is in (seconds later for 200 MP frames), by which time the viewfinder may have moved on.
@@ -190,7 +198,7 @@ float SessionFrameCallbacks::postGainFor(const rawrcam::metadata::FrameMetadataS
                                  requested.value_or(last ? std::log2(double(last->request.shutterNs) *
                                                                      double(last->request.iso))
                                                          : 0.0)) < 0.15);
-        if (exposure && atRepeating) {
+        if (exposure && atRepeating && !otherLens) {
             if (const auto residual = rawrAe_.residualEvFor(metadata.timestampNs, exposure->logExposure())) {
                 if (!tagged) lastShownResidualEv_ = *residual;
                 return std::clamp(std::exp2(*residual), 1.0f / 16.0f, tonemap::kMaxAePostGain);
