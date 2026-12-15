@@ -40,7 +40,7 @@ void FrameIngressQueue::enqueue(AcquiredRawFrame frame) {
     {
         std::lock_guard<std::mutex> lock(mutex_);
         if (stopped_) return;
-        if (generation_ < frame.generation) {
+        if (generation_ != frame.generation) {
             generation_ = frame.generation;
             latestTimestamp_ = 0;
         }

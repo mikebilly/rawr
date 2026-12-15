@@ -288,7 +288,11 @@ CameraControlState readInitialCameraControlState(const ACameraMetadata* characte
     const auto faceModes = entry(characteristics, ACAMERA_STATISTICS_INFO_AVAILABLE_FACE_DETECT_MODES);
     state.capabilities.faceDetectFullMode = containsU8(faceModes, ACAMERA_STATISTICS_FACE_DETECT_MODE_FULL);
     const bool faceSimple = containsU8(faceModes, ACAMERA_STATISTICS_FACE_DETECT_MODE_SIMPLE);
-    state.capabilities.faceDetectSupported = state.capabilities.faceDetectFullMode || faceSimple;
+    // Rawr 17U fork, Dec 15: `adb shell setprop debug.rawr.face_detect 0` leaves face detection off (a test of what
+    // wakes the 17U provider's scene segmentation, which crashed closing one camera beside another).
+    char faceProp[PROP_VALUE_MAX] = {};
+    const bool facesOff = __system_property_get("debug.rawr.face_detect", faceProp) > 0 && faceProp[0] == '0';
+    state.capabilities.faceDetectSupported = (state.capabilities.faceDetectFullMode || faceSimple) && !facesOff;
 
     float minimumFocusDistance = 0.0f;
     if (const auto e = entry(characteristics, ACAMERA_LENS_INFO_MINIMUM_FOCUS_DISTANCE);

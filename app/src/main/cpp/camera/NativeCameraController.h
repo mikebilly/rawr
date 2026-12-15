@@ -28,6 +28,9 @@ struct PreviewCallbacks {
     // either generation (a standby given up, or the reader left behind).
     std::function<ANativeWindow*(uint64_t, uint32_t, uint32_t, geometry::RawPixelFormat)> createStandbyRawWindow;
     std::function<bool(uint64_t)> promoteStandbyRawWindow;
+    // Parked lens: the reader a switch left behind (its frames still dropped) is the standby again, to be configured
+    // and promoted as one; false when it is not that reader.
+    std::function<bool(uint64_t)> unparkRawWindow;
     // Full-size still reader of a LensRoute::photoStream route (same
     // generation lifecycle as the RAW window).
     std::function<ANativeWindow*(uint64_t, uint32_t, uint32_t, geometry::RawPixelFormat)> createCaptureWindow;
