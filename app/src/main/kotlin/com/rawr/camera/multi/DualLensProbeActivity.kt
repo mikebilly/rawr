@@ -99,6 +99,18 @@ class DualLensProbeActivity : Activity() {
             val teleSize = rawSize(manager, TELE)
             line("test RAW sizes: main $MAIN=$mainSize tele $TELE=$teleSize")
             if (mainSize == null || teleSize == null) return
+            // Dec 15: all three rear lenses at once (the clicks and gaps of a lens switch come from opening and
+            // closing cameras). Listen for the lens click at each "switch" line.
+            val wideSize = rawSize(manager, WIDE)
+            if (wideSize != null && WIDE in physical) {
+                for (fps in listOf(30, 60)) {
+                    if (cancelled) return
+                    line("")
+                    line("===== three lenses, $fps fps =====")
+                    logicalThree(manager, mainSize, wideSize, teleSize, fps)
+                    threeDevices(manager, mainSize, wideSize, teleSize, fps)
+                }
+            } else line("!! no ultra-wide $WIDE in camera $LOGICAL")
             for (fps in listOf(30, 60)) {
                 if (cancelled) return
                 line("")
@@ -365,6 +377,74 @@ class DualLensProbeActivity : Activity() {
         }
     }
 
+    /** Main, ultra-wide and tele RAW in one logical-camera session: switching between all three, then all at once. */
+    private fun logicalThree(manager: CameraManager, mainSize: Size, wideSize: Size, teleSize: Size, fps: Int) {
+        val h = handler ?: return
+        line("-- logical $LOGICAL with main $MAIN, wide $WIDE and tele $TELE RAW in one session")
+        val device = open(manager, LOGICAL) ?: return
+        val main = Sink("main", mainSize, h)
+        val wide = Sink("wide", wideSize, h)
+        val tele = Sink("tele", teleSize, h)
+        try {
+            val outputs = listOf(
+                OutputConfiguration(main.reader.surface).apply { setPhysicalCameraId(MAIN) },
+                OutputConfiguration(wide.reader.surface).apply { setPhysicalCameraId(WIDE) },
+                OutputConfiguration(tele.reader.surface).apply { setPhysicalCameraId(TELE) }
+            )
+            val session = configure(device, outputs)
+            if (session == null) { line("   REFUSED"); return }
+            val sinks = listOf(main, wide, tele)
+            val only = mapOf(main to request(device, fps, listOf(main)), wide to request(device, fps, listOf(wide)),
+                tele to request(device, fps, listOf(tele)))
+            stream(session, only.getValue(main), 2000, sinks)
+            result("main only", sinks)
+            var from = main
+            for (to in listOf(wide, main, tele, main, wide, tele, main)) {
+                line("   switch ${from.name} -> ${to.name} now (listen)")
+                Thread.sleep(1200)
+                switchGap(session, only.getValue(to), from, to, "${from.name} -> ${to.name}")
+                from = to
+            }
+            stream(session, request(device, fps, sinks), 2500, sinks)
+            result("all three at once", sinks)
+            session.close()
+        } catch (e: Exception) {
+            line("   error: ${e.javaClass.simpleName} ${e.message}")
+        } finally {
+            device.close()
+            Thread.sleep(400)
+            main.close(); wide.close(); tele.close()
+        }
+    }
+
+    /** Main, ultra-wide and tele opened as three cameras at once, all streaming. */
+    private fun threeDevices(manager: CameraManager, mainSize: Size, wideSize: Size, teleSize: Size, fps: Int) {
+        val h = handler ?: return
+        line("-- main $MAIN, wide $WIDE and tele $TELE opened as three cameras at once")
+        val devices = mutableListOf<CameraDevice>()
+        val sinks = listOf(Sink("main", mainSize, h), Sink("wide", wideSize, h), Sink("tele", teleSize, h))
+        try {
+            for (id in listOf(MAIN, WIDE, TELE)) {
+                val d = open(manager, id)
+                if (d == null) { line("   camera $id refused with ${devices.size} open"); return }
+                devices += d
+            }
+            val sessions = devices.zip(sinks).map { (d, sink) -> configure(d, listOf(OutputConfiguration(sink.reader.surface))) }
+            if (sessions.any { it == null }) { line("   REFUSED (" + sessions.map { it != null }.joinToString() + ")"); return }
+            sinks.forEach { it.clear() }
+            sessions.zip(devices.zip(sinks)).forEach { (s, ds) -> s!!.setRepeatingRequest(request(ds.first, fps, listOf(ds.second)), null, handler) }
+            Thread.sleep(3000)
+            result("all three streaming", sinks)
+            sessions.forEach { it?.close() }
+        } catch (e: Exception) {
+            line("   error: ${e.javaClass.simpleName} ${e.message}")
+        } finally {
+            devices.forEach { it.close() }
+            Thread.sleep(400)
+            sinks.forEach { it.close() }
+        }
+    }
+
     private fun save() {
         val name = "dual_probe_" + SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date()) + ".txt"
         try {
@@ -386,5 +466,6 @@ class DualLensProbeActivity : Activity() {
         const val LOGICAL = "0"
         const val MAIN = "2"
         const val TELE = "4"
+        const val WIDE = "3"
     }
 }
