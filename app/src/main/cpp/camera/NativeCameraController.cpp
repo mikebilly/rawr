@@ -510,7 +510,6 @@ struct NativeCameraController::Impl final : CameraEventSink {
         bool resubmit = false;  // a parked lens's request still carries the controls it was left with
     };
     bool swapInLocked(std::unique_lock<std::mutex>& lock, SwapIn in) {
-        const auto diagFn = [this](const std::string& line) { diag(line); };
         const int64_t swapStart = monotonicMs();
         std::unique_ptr<CameraDeviceSession> old = std::move(deviceSession);
         std::unique_ptr<CameraRequestPipeline> oldRequests = std::move(requests);
