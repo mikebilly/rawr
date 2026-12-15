@@ -14,18 +14,20 @@ object LensSwitchSettings {
     enum class Mode(val id: Int, val label: String, val detail: String) {
         Classic(0, "Classic", "Closes the lens, then opens the next: the viewfinder stops for about 0.6 s"),
         // A "seamless, close the old lens" mode (1) is gone: on the 17U the lens in use must restart after any close.
-        Keep(2, "Seamless", "The lens you left keeps running, and the next one starts as the zoom nears it: switching between two lenses is instant, a third one blinks. Two lenses run at once, so it uses more battery"),
+        Keep(2, "Seamless, two lenses", "The lens you left keeps running, and the next one starts as the zoom nears it: switching between two lenses is instant, a third one blinks. Two lenses run at once, so it uses more battery"),
+        // Dec 15: the 17U runs its three rear lenses at once (dual-lens probe); opening one clicked and froze.
+        KeepAll(3, "Seamless, all lenses", "Every rear lens keeps running, as the stock camera's zoom does: every switch is instant, with no lens click. Three lenses run at once, so it uses the most battery"),
     }
 
     private var prefs: SharedPreferences? = null
-    private val modeFlow = MutableStateFlow(Mode.Keep)
+    private val modeFlow = MutableStateFlow(Mode.KeepAll)
     val mode: StateFlow<Mode> = modeFlow.asStateFlow()
 
     fun load(context: Context) {
         if (prefs != null) return
         val p = context.applicationContext.getSharedPreferences("rawr_lens_switch", Context.MODE_PRIVATE)
         prefs = p
-        modeFlow.value = Mode.entries.firstOrNull { it.id == p.getInt("mode", Mode.Keep.id) } ?: Mode.Keep  // 1 -> Keep
+        modeFlow.value = Mode.entries.firstOrNull { it.id == p.getInt("mode", Mode.KeepAll.id) } ?: Mode.Keep  // 1 -> Keep
     }
 
     fun set(mode: Mode) {

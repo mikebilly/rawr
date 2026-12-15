@@ -107,8 +107,9 @@ std::string describeRoute(const LensRoute& route) { return serializeCameraProfil
 
 }  // namespace
 
-// Settings > Capture > Lens switch: 0 classic, 1 seamless, 2 seamless keeping the last lens (setLensSwitchMode).
-std::atomic<int> gLensSwitchMode{2};
+// Settings > Capture > Lens switch: 0 classic, 1 seamless, 2 seamless keeping the last lens, 3 keeping every lens
+// (setLensSwitchMode).
+std::atomic<int> gLensSwitchMode{3};
 
 struct NativeCameraController::Impl final : CameraEventSink {
     explicit Impl(PreviewCallbacks cb)
@@ -141,8 +142,9 @@ struct NativeCameraController::Impl final : CameraEventSink {
     // Parked: the lens a seamless switch left keeps streaming beside the one in use (its reader's frames dropped), so
     // switching back to it is only the swap (unparkSwitchLocked). Closing one camera while another streamed crashed the
     // 17U's camera provider (its scene segmentation, Dec 15), so a parked lens closes only after the one in use has
-    // stopped streaming too (dropParkedLocked, from every retire). One at most: a third lens takes the usual switch.
-    // `adb shell setprop debug.rawr.park_lens 0` closes the old lens at once instead.
+    // stopped streaming too (dropParkedLocked, from every retire). One at most ("keep last lens"), or every other lens
+    // ("keep all lenses", Dec 15: the 17U runs its three rear lenses at once at 60 fps; opening and closing them was
+    // what clicked and froze). `adb shell setprop debug.rawr.park_lens 0` closes the old lens at once instead.
     struct ParkedLens {
         std::unique_ptr<CameraDeviceSession> session;
         std::unique_ptr<CameraRequestPipeline> requests;
@@ -151,7 +153,22 @@ struct NativeCameraController::Impl final : CameraEventSink {
         bool companionDetach = false;
         bool failed = false;
     };
-    std::unique_ptr<ParkedLens> parked;
+    std::vector<std::unique_ptr<ParkedLens>> parked;
+    size_t maxParked() const { return lensSwitchMode() >= 3 ? 2 : 1; }
+    ParkedLens* parkedLens(const std::string& lens) {
+        for (auto& p : parked)
+            if (p->lens == lens) return p.get();
+        return nullptr;
+    }
+    std::unique_ptr<ParkedLens> takeParked(const std::string& lens) {
+        for (auto it = parked.begin(); it != parked.end(); ++it)
+            if ((*it)->lens == lens) {
+                auto p = std::move(*it);
+                parked.erase(it);
+                return p;
+            }
+        return nullptr;
+    }
     std::optional<LensRoute> activeRoute;  // deviceSession's selected route
     CameraResultProcessor results;
 
@@ -366,11 +383,14 @@ struct NativeCameraController::Impl final : CameraEventSink {
         if (!plain(*from) || !plain(*to)) return skip("lens_mode");
         if (from->cameraId.empty() || to->cameraId.empty() || from->cameraId == to->cameraId)
             return skip("same_camera");
-        if (parked && parked->lens == value && !parked->failed) {
+        if (const ParkedLens* p = parkedLens(value); p && !p->failed) {
             if (prewarmOnly) return true;
             return unparkSwitchLocked(lock, value);
         }
-        if (parked) {
+        // Another mode of a parked lens's camera (its DCG beside its Normal): one camera opens once.
+        for (const auto& p : parked)
+            if (p->route.cameraId == to->cameraId) return skip("parked_same_camera");
+        if (parked.size() >= maxParked()) {
             // Two lenses run at most. On the 17U a lens that ran beside one that closed must restart too (resuming
             // it crashed the provider ~0.2 s later, Dec 15): the usual switch restarts everything. A prewarm leaves
             // the parked lens be. `debug.rawr.close_resume 1`: close the parked lens and resume (test).
@@ -472,12 +492,13 @@ struct NativeCameraController::Impl final : CameraEventSink {
         const int64_t warmAt = monotonicMs();
         if (prewarmOnly) {
             // Parked until the zoom reaches it (or the lens in use stops): its reader stays the standby.
-            parked = std::make_unique<ParkedLens>();
-            parked->session = std::move(next);
-            parked->requests = std::move(nextRequests);
-            parked->lens = value;
-            parked->route = route;
-            parked->companionDetach = recipe.companion.has_value() && recipe.companion->detach;
+            auto p = std::make_unique<ParkedLens>();
+            p->session = std::move(next);
+            p->requests = std::move(nextRequests);
+            p->lens = value;
+            p->route = route;
+            p->companionDetach = recipe.companion.has_value() && recipe.companion->detach;
+            parked.push_back(std::move(p));
             standbySession = nullptr;
             publishProfileLocked();  // the lens in use's again
             diag("CAMERA_PREWARM_DONE lens=" + value + " openMs=" + std::to_string(opened - t0) + " configureMs=" +
@@ -568,14 +589,15 @@ struct NativeCameraController::Impl final : CameraEventSink {
         if (promoted && in.resubmit && lensId == in.lens) (void)submitRepeatingLocked();
 
         // The old lens: parked beside this one, or closed behind it (its frames are dropped as stale).
-        const bool park = promoted && oldRoute && !shutDown && !parked && lensSwitchMode() == 2;
+        const bool park = promoted && oldRoute && !shutDown && parked.size() < maxParked() && lensSwitchMode() >= 2;
         if (park) {
-            parked = std::make_unique<ParkedLens>();
-            parked->session = std::move(old);
-            parked->requests = std::move(oldRequests);
-            parked->lens = in.fromLens;
-            parked->route = *oldRoute;
-            parked->companionDetach = oldCompanionDetach;
+            auto p = std::make_unique<ParkedLens>();
+            p->session = std::move(old);
+            p->requests = std::move(oldRequests);
+            p->lens = in.fromLens;
+            p->route = *oldRoute;
+            p->companionDetach = oldCompanionDetach;
+            parked.push_back(std::move(p));
             retiringSession = nullptr;
         } else {
             // Not parked (it failed to promote, or parking is off): it closes beside the new lens, which pauses, then
@@ -608,16 +630,17 @@ struct NativeCameraController::Impl final : CameraEventSink {
     // Back to the parked lens: it is streaming already, so only its controls (as they are now) and the swap.
     bool unparkSwitchLocked(std::unique_lock<std::mutex>& lock, const std::string& value) {
         const int64_t t0 = monotonicMs();
-        std::unique_ptr<ParkedLens> p = std::move(parked);
+        std::unique_ptr<ParkedLens> p = takeParked(value);
+        if (!p) return false;
         const std::string fromLens = lensId;
         const uint64_t generation = p->session->generation();
         lock.unlock();
         const bool marked = callbacks.unparkRawWindow && callbacks.unparkRawWindow(generation);
         lock.lock();
-        if (!marked || !active || shutDown || lensId != fromLens || parked) {
+        if (!marked || !active || shutDown || lensId != fromLens) {
             diag("CAMERA_UNPARK_REFUSED lens=" + value + " marked=" + (marked ? "1" : "0"));
-            if (!parked) parked = std::move(p);
-            return false;  // the usual switch, which closes the parked lens first
+            parked.push_back(std::move(p));
+            return false;  // the usual switch, which closes the parked lenses first
         }
         prepareControlForRouteLocked(p->route, *p->session);
         SwapIn in;
@@ -670,13 +693,22 @@ struct NativeCameraController::Impl final : CameraEventSink {
              " deviceClosed=" + (closed ? "1" : "timeout") + " ms=" + std::to_string(monotonicMs() - t0));
     }
 
-    // Closes the parked lens (closeBesideLocked); resume: the lens in use is not being retired.
+    // Closes the parked lenses (closeBesideLocked); resume: the lens in use is not being retired. Every parked lens
+    // stops streaming before any closes (a camera closing while another streamed crashed the 17U's provider).
     void dropParkedLocked(std::unique_lock<std::mutex>& lock, const char* reason, bool resume = false) {
-        if (!parked) return;
-        std::unique_ptr<ParkedLens> p = std::move(parked);
-        diag(std::string("CAMERA_PARKED_DROP lens=") + p->lens + " reason=" + reason +
-             " generation=" + std::to_string(p->session->generation()));
-        closeBesideLocked(lock, std::move(p->session), std::move(p->requests), "CAMERA_PARKED", resume);
+        if (parked.empty()) return;
+        const auto diagFn = [this](const std::string& line) { diag(line); };
+        std::vector<std::unique_ptr<ParkedLens>> all = std::move(parked);
+        parked.clear();
+        if (all.size() > 1)
+            for (auto& p : all)
+                if (p->session->hasSession()) (void)p->session->stopRepeating(diagFn);
+        for (auto& p : all) {
+            diag(std::string("CAMERA_PARKED_DROP lens=") + p->lens + " reason=" + reason +
+                 " generation=" + std::to_string(p->session->generation()));
+            closeBesideLocked(lock, std::move(p->session), std::move(p->requests), "CAMERA_PARKED",
+                              resume && &p == &all.back());
+        }
     }
 
     // A lens that ran beside one that closed is restarted (closed and opened again): resuming it crashed the 17U's
@@ -698,7 +730,7 @@ struct NativeCameraController::Impl final : CameraEventSink {
     int lensSwitchMode() const {
         if (systemProperty("debug.rawr.overlap_switch") == "0") return 0;
         const int mode = gLensSwitchMode.load(std::memory_order_relaxed);
-        if (mode == 2 && systemProperty("debug.rawr.park_lens") == "0") return 1;
+        if (mode >= 2 && systemProperty("debug.rawr.park_lens") == "0") return 1;
         return mode;
     }
 
@@ -706,8 +738,8 @@ struct NativeCameraController::Impl final : CameraEventSink {
     // switch to it is only the swap. Same camera worker as setLens, so never during a switch.
     void prewarmLens(const std::string& value) {
         std::unique_lock<std::mutex> lock(mutex);
-        if (lensSwitchMode() != 2 || value == lensId || !active || starting || shutDown) return;
-        if (parked && parked->lens == value && !parked->failed) return;
+        if (lensSwitchMode() < 2 || value == lensId || !active || starting || shutDown) return;
+        if (const ParkedLens* p = parkedLens(value); p && !p->failed) return;
         if (!overlapLensSwitchLocked(lock, value, /*prewarmOnly=*/true) && restartPending)
             restartCurrentLensLocked(lock, "CAMERA_PREWARM_RESTART");
     }
@@ -1987,7 +2019,7 @@ struct NativeCameraController::Impl final : CameraEventSink {
         // With a parked lens both cameras stopped streaming first: the session's close then completes at once on
         // this thread, and its onClosed (which takes this lock) runs inside ACameraCaptureSession_close. Closing
         // under the lock deadlocked the switch to a third lens (Dec 15, 17U); close with it let go.
-        const bool closeUnlocked = parked != nullptr;
+        const bool closeUnlocked = !parked.empty();
         dropParkedLocked(lock, prefix);
         // After a device error (onError) the HAL sends the session's onClosed only once the device
         // is closed (OPPO CPH2841: it arrived after teardown), so the full wait always timed out and
@@ -2223,11 +2255,12 @@ struct NativeCameraController::Impl final : CameraEventSink {
     void cameraDeviceFailed(uint64_t generation, bool deviceError) override {
         {
             std::lock_guard<std::mutex> lock(mutex);
-            if (parked && parked->session && generation == parked->session->generation()) {
-                parked->failed = true;  // the next switch closes it
-                diag("CAMERA_PARKED_FAILED lens=" + parked->lens + " generation=" + std::to_string(generation));
-                return;
-            }
+            for (auto& p : parked)
+                if (p->session && generation == p->session->generation()) {
+                    p->failed = true;  // the next switch closes it
+                    diag("CAMERA_PARKED_FAILED lens=" + p->lens + " generation=" + std::to_string(generation));
+                    return;
+                }
             if (generation != deviceSession->generation()) return;
             if (deviceError) failedDeviceGeneration = generation;
             // The restart that follows (acquisitionFailed below) uses the new step.
@@ -2292,7 +2325,8 @@ struct NativeCameraController::Impl final : CameraEventSink {
         // Each matches its own generation.
         if (standbySession) standbySession->sessionClosed(callbackGeneration, session);
         if (retiringSession) retiringSession->sessionClosed(callbackGeneration, session);
-        if (parked && parked->session) parked->session->sessionClosed(callbackGeneration, session);
+        for (auto& p : parked)
+            if (p->session) p->session->sessionClosed(callbackGeneration, session);
     }
     void cameraCaptureCompleted(uint64_t callbackGeneration, const CameraRequest* requestCopy,
                                 const ACameraMetadata* result) override {
@@ -3002,7 +3036,7 @@ struct NativeCameraController::Impl final : CameraEventSink {
         std::unique_lock<std::mutex> lock(mutex);
         cadencePolicy.setPhotoFloor(fps);
         if (!updatePreviewFloorLocked()) return;
-        if (parked) restartCurrentLensLocked(lock, "CAMERA_PARKED_MODE_RESTART");  // see setVideoModeValue
+        if (!parked.empty()) restartCurrentLensLocked(lock, "CAMERA_PARKED_MODE_RESTART");  // see setVideoModeValue
         else submitRepeatingLocked();
     }
     bool holdsShutter() const {
@@ -3030,7 +3064,7 @@ struct NativeCameraController::Impl final : CameraEventSink {
         applyHeldShutterLocked();
         // Rawr 17U fork: a new frame-rate range with a lens parked beside crashed the 17U's camera provider ~0.4 s
         // later (Dec 15, twice, on tapping Video): restart without the parked lens instead.
-        if (parked) {
+        if (!parked.empty()) {
             restartCurrentLensLocked(lock, "CAMERA_PARKED_MODE_RESTART");
             return;
         }
