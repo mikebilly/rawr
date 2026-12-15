@@ -136,6 +136,7 @@ class MainActivity : ComponentActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        com.rawr.camera.diagnostics.LogRecorder.start(applicationContext)  // Rawr 17U fork: debug builds log to file
         com.rawr.camera.i18n.I18n.init(this) // Rawr 17U fork: UI language
         com.rawr.camera.integration.GripSettings.load(this)  // Rawr 17U fork: Photography Kit settings
         com.rawr.camera.integration.LeitzRing.load(this)  // Rawr 17U fork: the Leitzphone's ring
