@@ -328,7 +328,7 @@ struct NativeCameraController::Impl final : CameraEventSink {
     // behind it. The usual switch showed a frozen or black viewfinder for ~660 ms on the 17U (close 245 ms, rebuild
     // 45, open and configure 90, first frame 190). Two cameras stream side by side there (Settings > Capture >
     // Dual-lens probe: main and tele at 60 + 60 fps). Only between plain lenses of two cameras (not the 50 MP, LOFIC,
-    // Java API or capture-stream lenses), not while recording, a photo, or RAW video's monitor; anything else, and any
+    // Java API or capture-stream lenses), not during a photo or RAW video's monitor (recording: yes); anything else, and any
     // failure before the swap, takes the usual switch. `adb shell setprop debug.rawr.overlap_switch 0` turns it off.
     static constexpr int kOverlapWarmResults = 3;
     static constexpr std::chrono::milliseconds kOverlapSettleWait{350};

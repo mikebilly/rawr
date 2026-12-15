@@ -784,10 +784,17 @@ class MainActivity : ComponentActivity() {
     /** Where the stock zoom stands, for the on-screen zoom dial: the same span gripStockZoom moves in. */
     private fun stockZoomSpan(): com.rawr.camera.ui.ZoomSpan? {
         val state = captureViewModel.controller.state.value
-        val optics = stockZoomOptics(state)
+        val optics = stockZoomOptics(state).let { all ->
+            if (captureViewModel.recording.state.value.recording) all.filter {
+                it.lens.id == state.selectedLensId || captureViewModel.previewCoordinator.videoLensFits(it.lens.id)
+            } else all
+        }
         if (optics.isEmpty()) return null
         val now = android.os.SystemClock.uptimeMillis()
         val recording = captureViewModel.recording.state.value.recording
+        // Rawr 17U fork: with a seamless Lens switch the zoom may change lens while recording too, to the lenses
+        // whose RAW fills the recording (as a tap); Classic keeps the lens in use.
+        val pinned = recording && !stockZoomLensFree()
         val rawVideo = state.captureMode == CaptureMode.Video &&
             com.rawr.camera.video.VideoCodecSettings.codec == com.rawr.camera.video.VideoCodecSettings.Codec.Raw
         val digital = !rawVideo && stockZoomDigital()
@@ -799,19 +806,30 @@ class MainActivity : ComponentActivity() {
             else current.base
             optical * (if (digital) com.rawr.camera.settings.model.DigitalZoomSettings.zoomOf(current.lens.id) else 1f)
         }
-        val low = if (recording) current.base else optics.first().base
-        val high = (if (recording) current.top else optics.last().top) *
+        val low = if (pinned) current.base else optics.first().base
+        val high = (if (pinned) current.top else optics.last().top) *
             (if (digital) com.rawr.camera.settings.model.DigitalZoomSettings.MAX.toDouble() else 1.0)
-        val marks = if (recording) listOf(current.base) else optics.map { it.base }
+        val marks = if (pinned) listOf(current.base) else optics.map { it.base }
         return com.rawr.camera.ui.ZoomSpan(zoom.coerceIn(low, high), low, high, marks)
     }
 
+    private fun stockZoomLensFree(): Boolean =
+        com.rawr.camera.settings.model.LensSwitchSettings.mode.value != com.rawr.camera.settings.model.LensSwitchSettings.Mode.Classic &&
+            com.rawr.camera.video.VideoCodecSettings.codec != com.rawr.camera.video.VideoCodecSettings.Codec.Raw
+
     private fun gripStockZoom(factor: Double) {
         val state = captureViewModel.controller.state.value
-        val optics = stockZoomOptics(state)
+        val optics = stockZoomOptics(state).let { all ->
+            if (captureViewModel.recording.state.value.recording) all.filter {
+                it.lens.id == state.selectedLensId || captureViewModel.previewCoordinator.videoLensFits(it.lens.id)
+            } else all
+        }
         if (optics.isEmpty()) return
         val now = android.os.SystemClock.uptimeMillis()
         val recording = captureViewModel.recording.state.value.recording
+        // Rawr 17U fork: with a seamless Lens switch the zoom may change lens while recording too, to the lenses
+        // whose RAW fills the recording (as a tap); Classic keeps the lens in use.
+        val pinned = recording && !stockZoomLensFree()
         val rawVideo = state.captureMode == CaptureMode.Video &&
             com.rawr.camera.video.VideoCodecSettings.codec == com.rawr.camera.video.VideoCodecSettings.Codec.Raw
         val digital = !rawVideo && stockZoomDigital()
@@ -825,13 +843,13 @@ class MainActivity : ComponentActivity() {
             else current.base
             optical * (if (digital) com.rawr.camera.settings.model.DigitalZoomSettings.zoomOf(current.lens.id) else 1f)
         }
-        val low = if (recording) current.base else optics.first().base
-        val high = (if (recording) current.top else optics.last().top) *
+        val low = if (pinned) current.base else optics.first().base
+        val high = (if (pinned) current.top else optics.last().top) *
             (if (digital) com.rawr.camera.settings.model.DigitalZoomSettings.MAX.toDouble() else 1.0)
         val zoom = (from * factor).coerceIn(low, high)
         stockZoom = zoom
         stockZoomAt = now
-        val target = if (recording) current else optics.lastOrNull { it.base <= zoom * 1.0001 } ?: optics.first()
+        val target = if (pinned) current else optics.lastOrNull { it.base <= zoom * 1.0001 } ?: optics.first()
         var rest = zoom / target.base
         if (target.movable) {
             val mm = Math.round(com.rawr.camera.model.TeleOpticalZoom.MIN_MM * rest).toInt()
