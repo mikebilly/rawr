@@ -62,6 +62,9 @@ class NativePreviewEngine {
     external fun combineRequestResult(): Boolean
     /** Rawr 17U fork: the next frames show the zoom as set, without easing toward it (camera/DigitalZoom.h). */
     external fun snapDigitalZoom()
+
+    /** Rawr 17U fork: holds the frames' zoom until the lens picked is switched in (camera/DigitalZoom.h). */
+    external fun holdDigitalZoom()
     /** Rawr 17U fork: HEVC / APV recordings follow the digital zoom live (the grip's zoom while recording). */
     external fun setVideoLiveZoom(on: Boolean)
     /** JPEG output primaries for the next shutters: false = sRGB, true = Display P3. Thread-safe. */

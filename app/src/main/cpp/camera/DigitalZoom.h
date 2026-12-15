@@ -39,7 +39,39 @@ inline void snapDigitalZoom() {
     std::lock_guard<std::mutex> lock(e.mutex);
     e.snap = true;
 }
+// Rawr 17U fork, mikebilly (Dec 15): the zoom held at a lens tap. The app sets the next lens's zoom as the lens is
+// picked, but the old lens stays on screen until the next one streams (NativeCameraController's seamless switch):
+// its frames keep the zoom they had. Let go when the switch is done (snapping to the new lens's zoom); a hold older
+// than 2.5 s is ignored, whatever happened to the switch.
+struct DigitalZoomHold {
+    std::atomic<float> zoom{0.0f};
+    std::atomic<std::int64_t> sinceNs{0};
+};
+inline DigitalZoomHold& digitalZoomHold() {
+    static DigitalZoomHold hold;
+    return hold;
+}
+inline std::int64_t digitalZoomNowNs() {
+    timespec now{};
+    clock_gettime(CLOCK_MONOTONIC, &now);
+    return std::int64_t(now.tv_sec) * 1'000'000'000 + now.tv_nsec;
+}
+inline float currentDigitalZoom();
+inline void holdDigitalZoom() {
+    auto& h = digitalZoomHold();
+    if (h.zoom.load(std::memory_order_acquire) > 0.0f &&
+        digitalZoomNowNs() - h.sinceNs.load(std::memory_order_relaxed) < 2'500'000'000) return;  // already held
+    const float z = currentDigitalZoom();
+    h.sinceNs.store(digitalZoomNowNs(), std::memory_order_relaxed);
+    h.zoom.store(z, std::memory_order_release);
+}
+inline void releaseDigitalZoomHold() {
+    if (digitalZoomHold().zoom.exchange(0.0f, std::memory_order_acq_rel) > 0.0f) snapDigitalZoom();
+}
 inline float currentDigitalZoom() {
+    if (const float held = digitalZoomHold().zoom.load(std::memory_order_acquire);
+        held > 0.0f && digitalZoomNowNs() - digitalZoomHold().sinceNs.load(std::memory_order_relaxed) < 2'500'000'000)
+        return held;
     const float raw = digitalZoomSetting().load(std::memory_order_relaxed);
     const double target = std::log2(double(raw > 1.001f ? std::min(raw, kDigitalZoomMax) : 1.0f));
     timespec now{};

@@ -44,6 +44,13 @@ std::mutex gPendingCloseMutex;
 std::condition_variable gPendingCloseCv;
 int gPendingCloses = 0;
 
+// Rawr 17U fork, mikebilly (Dec 15): one count for every session object, so the next lens brought up beside the
+// one in use (NativeCameraController overlapLensSwitchLocked) never shares a generation with it.
+uint64_t nextSessionGeneration() {
+    static std::atomic<uint64_t> next{0};
+    return next.fetch_add(1, std::memory_order_relaxed) + 1;
+}
+
 // Total time open() may spend waiting for closes and retrying an "in use" refusal.
 constexpr std::chrono::milliseconds kOpenBudget{3500};
 constexpr std::chrono::milliseconds kOpenRetryInitial{40};
@@ -332,7 +339,7 @@ std::optional<std::pair<uint32_t, uint32_t>> CameraDeviceSession::negotiatedRawS
     return std::make_pair(uint32_t(negotiated->width), uint32_t(negotiated->height));
 }
 std::optional<LensRoute> CameraDeviceSession::select(const LensRoute& requested, const Diagnostic& diag, bool retry) {
-    ++generation_;
+    generation_ = nextSessionGeneration();
     selectRejectedTransient_ = false;
     if (!retry) emitCameraDiscovery(manager_, diag);
     ACameraMetadata* chars = nullptr;
@@ -1218,7 +1225,7 @@ CameraReaderRetirement CameraDeviceSession::release(const Diagnostic& diag) {
     diag("CAMERA_NDK_TEARDOWN_BEGIN hasDevice=" + std::string(device_ ? "true" : "false") +
          " generation=" + std::to_string(generation_));
 
-    ++generation_;
+    generation_ = nextSessionGeneration();
     const bool minimal = forcedRetire_;
     forcedRetire_ = false;
     if (minimal) {
