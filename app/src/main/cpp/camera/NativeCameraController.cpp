@@ -380,9 +380,8 @@ struct NativeCameraController::Impl final : CameraEventSink {
             // Two lenses run at most: the parked one closes first (the lens in use pauses meanwhile), then the next
             // lens comes up beside the one in use as usual.
             const std::string before = lensId;
-            dropParkedLocked(lock, prewarmOnly ? "prewarm" : "third_lens");
+            dropParkedLocked(lock, prewarmOnly ? "prewarm" : "third_lens", /*resume=*/true);
             if (!active || shutDown || lensId != before || !deviceSession->hasSession()) return skip("state");
-            (void)submitRepeatingLocked();  // the lens in use streams again
         }
 
         const int64_t t0 = monotonicMs();
@@ -421,13 +420,15 @@ struct NativeCameraController::Impl final : CameraEventSink {
         const auto abandon = [&](const char* reason) {
             diag(std::string("CAMERA_OVERLAP_SWITCH_ABANDONED from=") + fromLens + " to=" + value + " reason=" + reason +
                  " afterMs=" + std::to_string(monotonicMs() - t0));
-            if (next->hasSession() &&
-                !next->retire(lock, std::chrono::milliseconds(1500), "CAMERA_OVERLAP_STANDBY", diagFn))
-                next->forceRetire("CAMERA_OVERLAP_STANDBY", diagFn);
-            (void)next->release(diagFn);
-            nextRequests->retire();
             standbySession = nullptr;
             captureChanged.notify_all();
+            if (next->hasSession()) {
+                closeBesideLocked(lock, std::move(next), std::move(nextRequests), "CAMERA_OVERLAP_STANDBY",
+                                  /*resume=*/true);
+            } else {
+                (void)next->release(diagFn);
+                nextRequests->retire();
+            }
             lock.unlock();
             if (window) callbacks.destroyRawWindow(standbyGeneration);
             lock.lock();
@@ -581,14 +582,8 @@ struct NativeCameraController::Impl final : CameraEventSink {
             parked->companionDetach = oldCompanionDetach;
             retiringSession = nullptr;
         } else {
-            if (!old->retire(lock, std::chrono::seconds(3), "CAMERA_OVERLAP_OLD", diagFn))
-                old->forceRetire("CAMERA_OVERLAP_OLD", diagFn);
-            const auto retired = old->release(diagFn);
-            oldRequests->retire();
-            retiringSession = nullptr;
-            lock.unlock();
-            if (retired.destroy) callbacks.destroyRawWindow(retired.generation);
-            lock.lock();
+            // Lens switch "Seamless" (not keeping it): it closes beside the new lens, which pauses meanwhile.
+            closeBesideLocked(lock, std::move(old), std::move(oldRequests), "CAMERA_OVERLAP_OLD", /*resume=*/true);
         }
         diag("CAMERA_OVERLAP_SWITCH_DONE from=" + in.fromLens + " to=" + in.lens + " generation=" +
              std::to_string(newGeneration) + in.timing + " swapMs=" + std::to_string(swappedAt - swapStart) +
@@ -638,30 +633,42 @@ struct NativeCameraController::Impl final : CameraEventSink {
         return swapInLocked(lock, std::move(in));
     }
 
-    // Closes the parked lens. The 17U's camera provider crashed closing one camera while another streamed: the one in
-    // use stops streaming first (every caller is retiring it anyway).
-    void dropParkedLocked(std::unique_lock<std::mutex>& lock, const char* reason) {
-        if (!parked) return;
+    // Closes a lens beside the one in use. The 17U's camera provider crashed (scene segmentation) closing one camera
+    // while another streamed: the lens in use pauses (its repeating request stops) while the other closes, with the
+    // lock let go (a session that has gone idle runs its onClosed, which takes this lock, inside the close), and its
+    // device closes (on its own thread, draining callbacks that take this lock: closing the lens in use under the lock
+    // meanwhile deadlocked). resume: the lens in use streams again after. `adb shell setprop debug.rawr.park_quiesce 0`
+    // keeps it streaming (a test of the crash).
+    void closeBesideLocked(std::unique_lock<std::mutex>& lock, std::unique_ptr<CameraDeviceSession> other,
+                           std::unique_ptr<CameraRequestPipeline> otherRequests, const char* prefix, bool resume) {
         const auto diagFn = [this](const std::string& line) { diag(line); };
-        std::unique_ptr<ParkedLens> p = std::move(parked);
-        diag(std::string("CAMERA_PARKED_DROP lens=") + p->lens + " reason=" + reason +
-             " generation=" + std::to_string(p->session->generation()));
-        // `adb shell setprop debug.rawr.park_quiesce 0`: the lens in use keeps streaming (a test of the crash).
-        if (deviceSession->hasSession() && systemProperty("debug.rawr.park_quiesce") != "0")
-            (void)deviceSession->stopRepeating(diagFn);
-        retiringSession = p->session.get();
-        if (!p->session->retire(lock, std::chrono::seconds(3), "CAMERA_PARKED", diagFn, /*closeUnlocked=*/true))
-            p->session->forceRetire("CAMERA_PARKED", diagFn);
-        const auto retired = p->session->release(diagFn);
-        p->requests->retire();
+        const bool pause = deviceSession->hasSession() && other->hasSession() &&
+                           systemProperty("debug.rawr.park_quiesce") != "0";
+        const int64_t t0 = monotonicMs();
+        if (pause) (void)deviceSession->stopRepeating(diagFn);
+        retiringSession = other.get();
+        if (!other->retire(lock, std::chrono::seconds(3), prefix, diagFn, /*closeUnlocked=*/true))
+            other->forceRetire(prefix, diagFn);
+        const auto retired = other->release(diagFn);
+        if (otherRequests) otherRequests->retire();
         retiringSession = nullptr;
         lock.unlock();
         if (retired.destroy && callbacks.destroyRawWindow) callbacks.destroyRawWindow(retired.generation);
-        // Its device closes on its own thread, draining callbacks that take this lock: closing the lens in use under
-        // the lock meanwhile deadlocked (Dec 15, 17U, third-lens switch). Wait for it with the lock let go.
         const bool closed = CameraDeviceSession::waitForDetachedCloses(std::chrono::seconds(3));
         lock.lock();
-        diag(std::string("CAMERA_PARKED_DEVICE_CLOSED waited=") + (closed ? "1" : "timeout"));
+        const bool resumed = pause && resume && active && !shutDown && deviceSession->hasSession() &&
+                             submitRepeatingLocked();
+        diag(std::string(prefix) + "_CLOSED_BESIDE paused=" + (pause ? "1" : "0") + " resumed=" + (resumed ? "1" : "0") +
+             " deviceClosed=" + (closed ? "1" : "timeout") + " ms=" + std::to_string(monotonicMs() - t0));
+    }
+
+    // Closes the parked lens (closeBesideLocked); resume: the lens in use is not being retired.
+    void dropParkedLocked(std::unique_lock<std::mutex>& lock, const char* reason, bool resume = false) {
+        if (!parked) return;
+        std::unique_ptr<ParkedLens> p = std::move(parked);
+        diag(std::string("CAMERA_PARKED_DROP lens=") + p->lens + " reason=" + reason +
+             " generation=" + std::to_string(p->session->generation()));
+        closeBesideLocked(lock, std::move(p->session), std::move(p->requests), "CAMERA_PARKED", resume);
     }
 
     // Settings > Capture > Lens switch (setLensSwitchMode); the debug props still override it.
