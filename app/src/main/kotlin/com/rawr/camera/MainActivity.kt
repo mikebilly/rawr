@@ -786,7 +786,7 @@ class MainActivity : ComponentActivity() {
         val state = captureViewModel.controller.state.value
         val optics = stockZoomOptics(state).let { all ->
             if (captureViewModel.recording.state.value.recording) all.filter {
-                it.lens.id == state.selectedLensId || captureViewModel.previewCoordinator.videoLensFits(it.lens.id)
+                it.lens.id == state.selectedLensId || stockZoomFits(it.lens.id)
             } else all
         }
         if (optics.isEmpty()) return null
@@ -813,6 +813,19 @@ class MainActivity : ComponentActivity() {
         return com.rawr.camera.ui.ZoomSpan(zoom.coerceIn(low, high), low, high, marks)
     }
 
+    // Whether a lens's RAW fills the recording, asked once per lens and recording: the native check takes the camera's
+    // lock, which a lens switch can hold, and the dial asks on every move.
+    private val stockZoomFitCache = HashMap<String, Boolean>()
+    private var stockZoomFitRecording = false
+    private fun stockZoomFits(lensId: String): Boolean {
+        val recording = captureViewModel.recording.state.value.recording
+        if (recording != stockZoomFitRecording) {
+            stockZoomFitCache.clear()
+            stockZoomFitRecording = recording
+        }
+        return stockZoomFitCache.getOrPut(lensId) { captureViewModel.previewCoordinator.videoLensFits(lensId) }
+    }
+
     private fun stockZoomLensFree(): Boolean =
         com.rawr.camera.settings.model.LensSwitchSettings.mode.value != com.rawr.camera.settings.model.LensSwitchSettings.Mode.Classic &&
             com.rawr.camera.video.VideoCodecSettings.codec != com.rawr.camera.video.VideoCodecSettings.Codec.Raw
@@ -821,7 +834,7 @@ class MainActivity : ComponentActivity() {
         val state = captureViewModel.controller.state.value
         val optics = stockZoomOptics(state).let { all ->
             if (captureViewModel.recording.state.value.recording) all.filter {
-                it.lens.id == state.selectedLensId || captureViewModel.previewCoordinator.videoLensFits(it.lens.id)
+                it.lens.id == state.selectedLensId || stockZoomFits(it.lens.id)
             } else all
         }
         if (optics.isEmpty()) return
