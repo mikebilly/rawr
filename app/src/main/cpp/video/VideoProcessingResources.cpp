@@ -358,14 +358,16 @@ void VideoProcessingResources::release() noexcept {
     for (auto& stage : dcp_) stage.reset();
     dynamicRange_.reset();
     lookSync_.reset();
-    tonemap_.reset();
     fast_.reset();
     fastBake_.reset();
     for (auto& stage : post_) stage.reset();
     {
         std::lock_guard<std::mutex> cacheLock(rawCacheMutex_);
+        // prebuildRaw reads the key under this lock: tonemap_ and the key change under it too.
+        tonemap_.reset();
         demosaic_.reset();
         rawCache_.clear();  // after the waitIdle above
+        processingKey_ = {};
     }
     if (device) {
         for (auto& monitor : monitor_) rawrcam::vulkan::destroyOwnedImage(device, monitor);
@@ -379,7 +381,6 @@ void VideoProcessingResources::release() noexcept {
     monitorPools_.fill(VK_NULL_HANDLE);
     monitorInitialized_.fill(false);
     dummyMonitorInitialized_ = false;
-    processingKey_ = {};
 }
 void VideoProcessingResources::updateRenderLut(const rawrcam::tonemap_integration::RenderTransformLut* renderLut, bool recording) {
     // Also refreshes cached processing between recordings.

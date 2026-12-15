@@ -544,12 +544,16 @@ struct NativeCameraController::Impl final : CameraEventSink {
         std::string lens, fromLens, timing;
         bool resubmit = false;  // a parked lens's request still carries the controls it was left with
         uint64_t rawrAeSeed = 0;  // a parked lens's Rawr AE pair (rawrAePending's packing), kept until AE solves anew
+        // The lens going out's Rawr AE, when control already holds the incoming lens's (unparkSwitchLocked).
+        bool outgoingSet = false, outgoingRawrAe = false;
+        int64_t outgoingExposureNs = 0;
+        int32_t outgoingSensitivity = 0;
     };
     bool swapInLocked(std::unique_lock<std::mutex>& lock, SwapIn in) {
         const int64_t swapStart = monotonicMs();
-        const bool oldRawrAe = control.rawrAeActive;
-        const int64_t oldRawrAeExposure = control.rawrAeExposureTimeNs;
-        const int32_t oldRawrAeSensitivity = control.rawrAeSensitivity;
+        const bool oldRawrAe = in.outgoingSet ? in.outgoingRawrAe : control.rawrAeActive;
+        const int64_t oldRawrAeExposure = in.outgoingSet ? in.outgoingExposureNs : control.rawrAeExposureTimeNs;
+        const int32_t oldRawrAeSensitivity = in.outgoingSet ? in.outgoingSensitivity : control.rawrAeSensitivity;
         std::unique_ptr<CameraDeviceSession> old = std::move(deviceSession);
         std::unique_ptr<CameraRequestPipeline> oldRequests = std::move(requests);
         const std::optional<LensRoute> oldRoute = activeRoute;
@@ -660,6 +664,9 @@ struct NativeCameraController::Impl final : CameraEventSink {
             parked.push_back(std::move(p));
             return false;  // the usual switch, which closes the parked lenses first
         }
+        const bool outRawrAe = control.rawrAeActive;
+        const int64_t outExposure = control.rawrAeExposureTimeNs;
+        const int32_t outSensitivity = control.rawrAeSensitivity;
         prepareControlForRouteLocked(p->route, *p->session);
         if (p->rawrAeActive && p->rawrAeExposureTimeNs > 0 && p->rawrAeSensitivity > 0 &&
             control.exposureMode != ExposureControlMode::Manual) {
@@ -668,6 +675,10 @@ struct NativeCameraController::Impl final : CameraEventSink {
             control.rawrAeSensitivity = p->rawrAeSensitivity;
         }
         SwapIn in;
+        in.outgoingSet = true;
+        in.outgoingRawrAe = outRawrAe;
+        in.outgoingExposureNs = outExposure;
+        in.outgoingSensitivity = outSensitivity;
         if (control.rawrAeActive)
             in.rawrAeSeed = (static_cast<uint64_t>(control.rawrAeExposureTimeNs) << 24) |
                             (static_cast<uint64_t>(control.rawrAeSensitivity) & 0xFFFFFFu);
@@ -699,6 +710,14 @@ struct NativeCameraController::Impl final : CameraEventSink {
         const int64_t t0 = monotonicMs();
         const uint64_t otherGeneration = other->generation();
         if (pause) (void)deviceSession->stopRepeating(diagFn);
+        // Lenses still parked (a prewarm given up, or an old lens not parked, beside them) stop too: a camera closing
+        // while any other streamed crashed the 17U's provider. They ran beside a close: the restart that follows drops
+        // them (restartPending; their retire closes them).
+        if (!parked.empty() && systemProperty("debug.rawr.park_quiesce") != "0") {
+            for (auto& p : parked)
+                if (p->session && p->session->hasSession()) (void)p->session->stopRepeating(diagFn);
+            restartPending = true;  // paused, they never stream again: the restart drops them
+        }
         retiringSession = other.get();
         if (!other->retire(lock, std::chrono::seconds(3), prefix, diagFn, /*closeUnlocked=*/true))
             other->forceRetire(prefix, diagFn);
@@ -706,13 +725,13 @@ struct NativeCameraController::Impl final : CameraEventSink {
         if (otherRequests) otherRequests->retire();
         retiringSession = nullptr;
         lock.unlock();
-        // Its reader goes even when the close was forced (release() then gives no destroy): a reader left in the
-        // other slot refused every later seamless switch.
-        if (callbacks.destroyRawWindow) {
-            if (retired.destroy) callbacks.destroyRawWindow(retired.generation);
-            if (!retired.destroy || retired.generation != otherGeneration) callbacks.destroyRawWindow(otherGeneration);
-        }
+        if (callbacks.destroyRawWindow && retired.destroy) callbacks.destroyRawWindow(retired.generation);
         const bool closed = CameraDeviceSession::waitForDetachedCloses(std::chrono::seconds(3));
+        // A forced close gives no destroy: its reader goes once the device is closed (a reader left in the other slot
+        // refused every later seamless switch). Still open after the wait, the camera may yet write to it: the next
+        // createRawWindow's stale sweep frees it at the restart.
+        if (callbacks.destroyRawWindow && closed && (!retired.destroy || retired.generation != otherGeneration))
+            callbacks.destroyRawWindow(otherGeneration);
         lock.lock();
         const bool resumed = pause && resume && active && !shutDown && deviceSession->hasSession() &&
                              submitRepeatingLocked();
