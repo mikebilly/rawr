@@ -175,6 +175,8 @@ class InMemoryCaptureScreenController(
                 update { CaptureTransitions.selectLens(it, action.id) }
             }
 
+            is PrewarmLens -> Unit
+
             is SetManualFocus -> {
                 update { CaptureTransitions.setManualFocus(it, action.normalized) }
             }
