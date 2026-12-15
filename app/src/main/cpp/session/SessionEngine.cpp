@@ -142,13 +142,25 @@ SessionEngine::SessionEngine(std::string filesDir) : filesDir_(std::move(filesDi
             rawReaderUsage_.readerCreated(
                 generation,
                 imaging::RawReaderUsageLadder::watchedUsage(profileReaderUsage_.has_value() && !profileReaderDemote_,
-                                                            rawFrameIngress_.requestedUsage() & kGpuUsage),
+                                                            rawFrameIngress().requestedUsage() & kGpuUsage),
                 steadyMillis());
         }
         return window;
     };
     callbacks.destroyRawWindow = [this](uint64_t generation) {
         std::lock_guard<std::mutex> lock(mu_);
+        // Rawr 17U fork, seamless lens switch: a standby given up, or the reader the switch left behind. Its frames
+        // were dropped as they came (held slot) or as stale; the GPU is idled first, as for the viewfinder's.
+        if (generation != 0 && (generation == standbyReaderGeneration_ || generation == retiringReaderGeneration_)) {
+            const bool retiring = generation == retiringReaderGeneration_;
+            if (retiring && vulkanContext_.device()) vulkanContext_.waitIdle();
+            rawIngressSlots_[1 - activeIngressSlot_].destroy();
+            heldIngressSlot_.store(-1, std::memory_order_release);
+            (retiring ? retiringReaderGeneration_ : standbyReaderGeneration_) = 0;
+            LOGI("RAW_READER_OTHER_SLOT_DESTROYED generation=%llu kind=%s", static_cast<unsigned long long>(generation),
+                 retiring ? "retiring" : "standby");
+            return;
+        }
         if (generation != cameraReaderGeneration_) return;
         if (videoSession_.ready() && !lensSwitchDropBase_) {
             // A camera restart while recording not announced by noteLensSwitch: its pause is set aside too.
@@ -233,6 +245,39 @@ SessionEngine::SessionEngine(std::string filesDir) : filesDir_(std::move(filesDi
             appendDiagnostic(std::string("FULL_SIZE_READER_FAILED error=") + e.what());
             return static_cast<ANativeWindow*>(nullptr);
         }
+    };
+    callbacks.createStandbyRawWindow = [this](uint64_t generation, uint32_t width, uint32_t height,
+                                              rawrcam::geometry::RawPixelFormat format) {
+        std::lock_guard<std::mutex> lock(mu_);
+        return createStandbyRawWindowLocked(generation, width, height, format);
+    };
+    callbacks.promoteStandbyRawWindow = [this](uint64_t generation) {
+        std::lock_guard<std::mutex> lock(mu_);
+        if (generation == 0 || generation != standbyReaderGeneration_ || generation != cameraSetupGeneration_ ||
+            !realtime_.configured() || realtime_.generation() != generation) {
+            LOGE("RAW_READER_STANDBY_PROMOTE_REFUSED generation=%llu standby=%llu setup=%llu",
+                 static_cast<unsigned long long>(generation), static_cast<unsigned long long>(standbyReaderGeneration_),
+                 static_cast<unsigned long long>(cameraSetupGeneration_));
+            return false;
+        }
+        const int previous = activeIngressSlot_;
+        if (cameraReaderGeneration_) rawReaderUsage_.readerDestroyed(cameraReaderGeneration_);
+        retiringReaderGeneration_ = cameraReaderGeneration_;
+        activeIngressSlot_ = 1 - previous;
+        // The reader left behind gets the old lens's last frames: drop them at once.
+        heldIngressSlot_.store(retiringReaderGeneration_ ? previous : -1, std::memory_order_release);
+        standbyReaderGeneration_ = 0;
+        cameraReaderGeneration_ = generation;
+        constexpr uint64_t kGpuUsage = AHARDWAREBUFFER_USAGE_GPU_SAMPLED_IMAGE | AHARDWAREBUFFER_USAGE_GPU_DATA_BUFFER |
+                                       AHARDWAREBUFFER_USAGE_GPU_COLOR_OUTPUT;
+        rawReaderUsage_.readerCreated(
+            generation,
+            imaging::RawReaderUsageLadder::watchedUsage(profileReaderUsage_.has_value() && !profileReaderDemote_,
+                                                        rawFrameIngress().requestedUsage() & kGpuUsage),
+            steadyMillis());
+        LOGI("RAW_READER_STANDBY_PROMOTED generation=%llu retiring=%llu slot=%d", static_cast<unsigned long long>(generation),
+             static_cast<unsigned long long>(retiringReaderGeneration_), activeIngressSlot_);
+        return true;
     };
     callbacks.destroyCaptureWindow = [this](uint64_t generation) {
         std::lock_guard<std::mutex> lock(mu_);
@@ -648,6 +693,50 @@ bool SessionEngine::submitMetadata(const metadata::FrameMetadataSnapshot& metada
     return ingressQueue_.enqueue(metadata);
 }
 void SessionEngine::enqueueRawFrame(imaging::AcquiredRawFrame frame) { ingressQueue_.enqueue(std::move(frame)); }
+// Rawr 17U fork, mikebilly (Dec 15): a held reader's frames (the next lens warming up, or the lens left behind) go
+// straight back to the camera; the viewfinder's go on as before.
+void SessionEngine::onRawIngressFrame(int slot, imaging::AcquiredRawFrame frame) {
+    if (heldIngressSlot_.load(std::memory_order_acquire) == slot) {
+        if (frame.acquireFenceFd >= 0) close(frame.acquireFenceFd);
+        if (frame.image) AImage_delete(frame.image);
+        return;
+    }
+    enqueueRawFrame(std::move(frame));
+}
+// The next lens's reader, beside the viewfinder's: the same usage (it works on this phone), the size of that lens.
+// Not while recording (the recording rebuilds its RAW stage at a switch) or while another switch is still settling.
+ANativeWindow* SessionEngine::createStandbyRawWindowLocked(uint64_t generation, uint32_t width, uint32_t height,
+                                                           rawrcam::geometry::RawPixelFormat format) {
+    const uint64_t usage = rawFrameIngress().requestedUsage();
+    const char* refused = generation == 0                    ? "generation"
+                          : standbyReaderGeneration_ != 0    ? "standby_pending"
+                          : retiringReaderGeneration_ != 0   ? "retiring_pending"
+                          : cameraReaderGeneration_ == 0     ? "no_reader"
+                          : usage == 0                       ? "no_usage"
+                          : videoSession_.ready()            ? "recording"
+                          : profileReaderUsage_.has_value()  ? "profile_usage"
+                                                             : nullptr;
+    if (refused) {
+        LOGI("RAW_READER_STANDBY_REFUSED generation=%llu reason=%s", static_cast<unsigned long long>(generation), refused);
+        return nullptr;
+    }
+    const int slot = 1 - activeIngressSlot_;
+    heldIngressSlot_.store(slot, std::memory_order_release);
+    const std::size_t maxImages =
+        imaging::realtimeRawReaderMaxImages(0, std::uint64_t(width) * height * 2u);
+    try {
+        ANativeWindow* window =
+            rawIngressSlots_[slot].create(generation, width, height, format, usage, uint32_t(maxImages));
+        standbyReaderGeneration_ = generation;
+        LOGI("RAW_READER_STANDBY_CREATED generation=%llu %ux%u usage=0x%llx slot=%d",
+             static_cast<unsigned long long>(generation), width, height, static_cast<unsigned long long>(usage), slot);
+        return window;
+    } catch (const std::exception& e) {
+        heldIngressSlot_.store(-1, std::memory_order_release);
+        LOGE("RAW_READER_STANDBY_FAILED generation=%llu reason=%s", static_cast<unsigned long long>(generation), e.what());
+        return nullptr;
+    }
+}
 void SessionEngine::stopIngress() { ingressQueue_.stop(); }
 void SessionEngine::tickRawReaderUsage() {
     const auto failed = failedCameraGeneration_.exchange(0);
@@ -666,7 +755,7 @@ void SessionEngine::tickRawReaderUsage() {
         std::ostringstream out;
         out << "RAW_READER_USAGE_DEMOTED to=cpu_read_only noRawFrameWithinMs="
             << imaging::RawReaderUsageLadder::kFirstFrameDeadlineMs << " requestedUsage=0x" << std::hex
-            << rawFrameIngress_.requestedUsage();
+            << rawFrameIngress().requestedUsage();
         const std::string line = out.str();
         LOGE("%s", line.c_str());
         appendDiagnostic(line);

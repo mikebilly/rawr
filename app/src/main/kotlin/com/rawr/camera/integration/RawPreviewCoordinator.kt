@@ -290,7 +290,12 @@ class RawPreviewCoordinator(application: Application) : AutoCloseable {
 
 
     /** Semantic UI lens ID only; camera-ID/geometry mapping is native-owned. */
-    fun selectLens(lensId: String) = postNative { native.selectLens(nativeHandle, lensId) }
+    fun selectLens(lensId: String) {
+        // Rawr 17U fork: the old lens stays on screen until the new one streams; its frames keep their zoom (the
+        // app sets the new lens's zoom right away). The native switch lets go.
+        native.holdDigitalZoom()
+        postNative { native.selectLens(nativeHandle, lensId) }
+    }
     /** Rawr 17U fork: a lens switch while recording needs a RAW that fills the recording (Open Gate: not the tele). */
     fun videoLensFits(lensId: String): Boolean =
         if (synchronized(this) { closed }) true else native.videoLensFits(nativeHandle, lensId)

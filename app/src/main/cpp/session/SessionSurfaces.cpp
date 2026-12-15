@@ -109,7 +109,7 @@ ANativeWindow* SessionEngine::createRawReader(uint64_t generation, uint32_t widt
         SESSION_LOGI("RAW_READER_LOFIC_PAIRING maxImages=%zu ingress=%zu pairer=3", maxImages, ingressImages);
     }
     ingressQueue_.setMaxImages(ingressImages);
-    return rawFrameIngress_.create(generation, width, height, format, usage, uint32_t(maxImages));
+    return rawFrameIngress().create(generation, width, height, format, usage, uint32_t(maxImages));
 }
 
 // Whether the allocator takes a RAW buffer of this size with the given usage plus what the camera adds.
@@ -374,7 +374,7 @@ void SessionEngine::destroyRawInput() {
 }
 void SessionEngine::destroyRawInputInternal() noexcept {
     realtime_.coordinator().clearPairing();
-    rawFrameIngress_.destroy();
+    rawFrameIngress().destroy();
 }
 bool SessionEngine::hqStillDetachedWorkActive() const noexcept { return capture_.detachedWorkActive(); }
 void SessionEngine::detachPresentationSurface() noexcept {
