@@ -268,6 +268,10 @@ class NativeCaptureScreenController(
                 selectLens(action.id)
             }
 
+            is PrewarmLens -> {
+                if (action.id != state.value.selectedLensId) coordinator.prewarmLens(action.id)
+            }
+
             is SetManualFocus -> {
                 setManualFocus(action.normalized)
             }

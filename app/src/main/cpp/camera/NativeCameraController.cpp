@@ -109,6 +109,9 @@ std::string describeRoute(const LensRoute& route) { return serializeCameraProfil
 
 }  // namespace
 
+// Settings > Capture > Lens switch: 0 classic, 1 seamless, 2 seamless keeping the last lens (setLensSwitchMode).
+std::atomic<int> gLensSwitchMode{2};
+
 struct NativeCameraController::Impl final : CameraEventSink {
     explicit Impl(PreviewCallbacks cb)
         : callbacks(std::move(cb)),
@@ -336,13 +339,15 @@ struct NativeCameraController::Impl final : CameraEventSink {
     static constexpr int kOverlapWarmResults = 3;
     static constexpr std::chrono::milliseconds kOverlapSettleWait{350};
     static constexpr std::chrono::milliseconds kOverlapMaxWait{1200};
-    bool overlapLensSwitchLocked(std::unique_lock<std::mutex>& lock, const std::string& value) {
+    // prewarmOnly: the next lens is brought up and parked, not swapped in (prewarmLens: the zoom nears it).
+    bool overlapLensSwitchLocked(std::unique_lock<std::mutex>& lock, const std::string& value, bool prewarmOnly = false) {
         const auto diagFn = [this](const std::string& line) { diag(line); };
         const auto skip = [&](const char* reason) {
-            diag(std::string("CAMERA_OVERLAP_SWITCH_SKIP from=") + lensId + " to=" + value + " reason=" + reason);
+            diag(std::string(prewarmOnly ? "CAMERA_PREWARM_SKIP" : "CAMERA_OVERLAP_SWITCH_SKIP") + " from=" + lensId +
+                 " to=" + value + " reason=" + reason);
             return false;
         };
-        if (systemProperty("debug.rawr.overlap_switch") == "0") return skip("off");
+        if (lensSwitchMode() == 0) return skip("off");
         if (!callbacks.createStandbyRawWindow || !callbacks.promoteStandbyRawWindow || !callbacks.configurePreview ||
             !callbacks.destroyRawWindow)
             return skip("callbacks");
@@ -367,9 +372,17 @@ struct NativeCameraController::Impl final : CameraEventSink {
         if (!plain(*from) || !plain(*to)) return skip("lens_mode");
         if (from->cameraId.empty() || to->cameraId.empty() || from->cameraId == to->cameraId)
             return skip("same_camera");
+        if (parked && parked->lens == value && !parked->failed) {
+            if (prewarmOnly) return true;
+            return unparkSwitchLocked(lock, value);
+        }
         if (parked) {
-            if (parked->lens == value && !parked->failed) return unparkSwitchLocked(lock, value);
-            return skip(parked->lens == value ? "parked_failed" : "third_lens");
+            // Two lenses run at most: the parked one closes first (the lens in use pauses meanwhile), then the next
+            // lens comes up beside the one in use as usual.
+            const std::string before = lensId;
+            dropParkedLocked(lock, prewarmOnly ? "prewarm" : "third_lens");
+            if (!active || shutDown || lensId != before || !deviceSession->hasSession()) return skip("state");
+            (void)submitRepeatingLocked();  // the lens in use streams again
         }
 
         const int64_t t0 = monotonicMs();
@@ -459,6 +472,20 @@ struct NativeCameraController::Impl final : CameraEventSink {
         if (!stillCurrent()) return abandon("superseded");
         if (standbyResults == 0) return abandon("no_frames");
         const int64_t warmAt = monotonicMs();
+        if (prewarmOnly) {
+            // Parked until the zoom reaches it (or the lens in use stops): its reader stays the standby.
+            parked = std::make_unique<ParkedLens>();
+            parked->session = std::move(next);
+            parked->requests = std::move(nextRequests);
+            parked->lens = value;
+            parked->route = route;
+            parked->companionDetach = recipe.companion.has_value() && recipe.companion->detach;
+            standbySession = nullptr;
+            publishProfileLocked();  // the lens in use's again
+            diag("CAMERA_PREWARM_DONE lens=" + value + " openMs=" + std::to_string(opened - t0) + " configureMs=" +
+                 std::to_string(configuredAt - opened) + " warmMs=" + std::to_string(warmAt - configuredAt));
+            return true;
+        }
 
         SwapIn in;
         in.session = std::move(next);
@@ -544,8 +571,7 @@ struct NativeCameraController::Impl final : CameraEventSink {
         if (promoted && in.resubmit && lensId == in.lens) (void)submitRepeatingLocked();
 
         // The old lens: parked beside this one, or closed behind it (its frames are dropped as stale).
-        const bool park = promoted && oldRoute && !shutDown && !parked &&
-                          systemProperty("debug.rawr.park_lens") != "0";
+        const bool park = promoted && oldRoute && !shutDown && !parked && lensSwitchMode() == 2;
         if (park) {
             parked = std::make_unique<ParkedLens>();
             parked->session = std::move(old);
@@ -620,7 +646,9 @@ struct NativeCameraController::Impl final : CameraEventSink {
         std::unique_ptr<ParkedLens> p = std::move(parked);
         diag(std::string("CAMERA_PARKED_DROP lens=") + p->lens + " reason=" + reason +
              " generation=" + std::to_string(p->session->generation()));
-        if (deviceSession->hasSession()) (void)deviceSession->stopRepeating(diagFn);
+        // `adb shell setprop debug.rawr.park_quiesce 0`: the lens in use keeps streaming (a test of the crash).
+        if (deviceSession->hasSession() && systemProperty("debug.rawr.park_quiesce") != "0")
+            (void)deviceSession->stopRepeating(diagFn);
         retiringSession = p->session.get();
         if (!p->session->retire(lock, std::chrono::seconds(3), "CAMERA_PARKED", diagFn, /*closeUnlocked=*/true))
             p->session->forceRetire("CAMERA_PARKED", diagFn);
@@ -634,6 +662,23 @@ struct NativeCameraController::Impl final : CameraEventSink {
         const bool closed = CameraDeviceSession::waitForDetachedCloses(std::chrono::seconds(3));
         lock.lock();
         diag(std::string("CAMERA_PARKED_DEVICE_CLOSED waited=") + (closed ? "1" : "timeout"));
+    }
+
+    // Settings > Capture > Lens switch (setLensSwitchMode); the debug props still override it.
+    int lensSwitchMode() const {
+        if (systemProperty("debug.rawr.overlap_switch") == "0") return 0;
+        const int mode = gLensSwitchMode.load(std::memory_order_relaxed);
+        if (mode == 2 && systemProperty("debug.rawr.park_lens") == "0") return 1;
+        return mode;
+    }
+
+    // The zoom nears another lens (the dial or the grip lever): bring it up beside the one in use, parked, so the
+    // switch to it is only the swap. Same camera worker as setLens, so never during a switch.
+    void prewarmLens(const std::string& value) {
+        std::unique_lock<std::mutex> lock(mutex);
+        if (lensSwitchMode() != 2 || value == lensId || !active || starting || shutDown) return;
+        if (parked && parked->lens == value && !parked->failed) return;
+        (void)overlapLensSwitchLocked(lock, value, /*prewarmOnly=*/true);
     }
 
     void setLens(const std::string& value) {
@@ -3524,6 +3569,8 @@ NativeCameraController::NativeCameraController(PreviewCallbacks callbacks)
 NativeCameraController::~NativeCameraController() = default;
 void NativeCameraController::setActive(bool active) { impl_->setActive(active); }
 void NativeCameraController::setLensId(const std::string& lensId) { impl_->setLens(lensId); }
+void NativeCameraController::prewarmLens(const std::string& lensId) { impl_->prewarmLens(lensId); }
+void setLensSwitchMode(int mode) { gLensSwitchMode.store(mode, std::memory_order_relaxed); }
 const CameraProfile& deviceBuiltInCameraProfile() { return builtInCameraProfile(activeProfileId(deviceProfileMatch())); }
 
 bool NativeCameraController::setProfile(CameraProfile profile) { return impl_->setProfile(std::move(profile)); }

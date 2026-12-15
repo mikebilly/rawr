@@ -114,6 +114,9 @@ class NativePreviewEngine {
     external fun setSensedFlickerPeriodNs(handle: Long, periodNs: Long)
 
     external fun selectLens(handle: Long, lensId: String)
+    // Rawr 17U fork: the zoom nears this lens (bring it up early); Settings > Capture > Lens switch (0, 1, 2).
+    external fun prewarmLens(handle: Long, lensId: String)
+    external fun setLensSwitchMode(mode: Int)
     /** Rawr 17U fork: whether the lens's RAW fills the running recording's frame (true when not recording). */
     external fun videoLensFits(handle: Long, lensId: String): Boolean
 
