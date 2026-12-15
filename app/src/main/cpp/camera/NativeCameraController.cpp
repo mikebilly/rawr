@@ -152,6 +152,11 @@ struct NativeCameraController::Impl final : CameraEventSink {
         LensRoute route;
         bool companionDetach = false;
         bool failed = false;
+        // The exposure Rawr AE gave it when it was the lens in use (its request still carries it): back in use it
+        // starts from that. Handing it back to the HAL's AE restarted that AE from dark (~7 black frames, Dec 15).
+        bool rawrAeActive = false;
+        int64_t rawrAeExposureTimeNs = 0;
+        int32_t rawrAeSensitivity = 0;
     };
     std::vector<std::unique_ptr<ParkedLens>> parked;
     size_t maxParked() const { return lensSwitchMode() >= 3 ? 2 : 1; }
@@ -532,9 +537,13 @@ struct NativeCameraController::Impl final : CameraEventSink {
         bool halShutter = false, halIso = false, companionDetach = false;
         std::string lens, fromLens, timing;
         bool resubmit = false;  // a parked lens's request still carries the controls it was left with
+        uint64_t rawrAeSeed = 0;  // a parked lens's Rawr AE pair (rawrAePending's packing), kept until AE solves anew
     };
     bool swapInLocked(std::unique_lock<std::mutex>& lock, SwapIn in) {
         const int64_t swapStart = monotonicMs();
+        const bool oldRawrAe = control.rawrAeActive;
+        const int64_t oldRawrAeExposure = control.rawrAeExposureTimeNs;
+        const int32_t oldRawrAeSensitivity = control.rawrAeSensitivity;
         std::unique_ptr<CameraDeviceSession> old = std::move(deviceSession);
         std::unique_ptr<CameraRequestPipeline> oldRequests = std::move(requests);
         const std::optional<LensRoute> oldRoute = activeRoute;
@@ -551,7 +560,7 @@ struct NativeCameraController::Impl final : CameraEventSink {
         lensId = in.lens;
         results.reset();
         sensitivityStartup.reset();
-        rawrAePending.store(0, std::memory_order_relaxed);
+        rawrAePending.store(in.rawrAeSeed, std::memory_order_relaxed);
         focusControls.reset(control);
         fullSizeSequence.reset();
         fullSizeMoreExposures = false;
@@ -597,6 +606,9 @@ struct NativeCameraController::Impl final : CameraEventSink {
             p->lens = in.fromLens;
             p->route = *oldRoute;
             p->companionDetach = oldCompanionDetach;
+            p->rawrAeActive = oldRawrAe;
+            p->rawrAeExposureTimeNs = oldRawrAeExposure;
+            p->rawrAeSensitivity = oldRawrAeSensitivity;
             parked.push_back(std::move(p));
             retiringSession = nullptr;
         } else {
@@ -643,7 +655,16 @@ struct NativeCameraController::Impl final : CameraEventSink {
             return false;  // the usual switch, which closes the parked lenses first
         }
         prepareControlForRouteLocked(p->route, *p->session);
+        if (p->rawrAeActive && p->rawrAeExposureTimeNs > 0 && p->rawrAeSensitivity > 0 &&
+            control.exposureMode != ExposureControlMode::Manual) {
+            control.rawrAeActive = true;
+            control.rawrAeExposureTimeNs = p->rawrAeExposureTimeNs;
+            control.rawrAeSensitivity = p->rawrAeSensitivity;
+        }
         SwapIn in;
+        if (control.rawrAeActive)
+            in.rawrAeSeed = (static_cast<uint64_t>(control.rawrAeExposureTimeNs) << 24) |
+                            (static_cast<uint64_t>(control.rawrAeSensitivity) & 0xFFFFFFu);
         in.session = std::move(p->session);
         in.requests = std::move(p->requests);
         in.route = p->route;
