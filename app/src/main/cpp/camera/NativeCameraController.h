@@ -53,6 +53,9 @@ class NativeCameraController {
 
     void setActive(bool active);
     void setLensId(const std::string& lensId);
+    // Rawr 17U fork: the zoom nears this lens; with the lens switch keeping the last lens, it is brought up beside the
+    // one in use (parked) so the switch to it is only the swap.
+    void prewarmLens(const std::string& lensId);
     // Replaces the lens profile (user configuration). Returns false when a
     // debug setprop pins a built-in profile.
     bool setProfile(CameraProfile profile);
@@ -250,5 +253,9 @@ class NativeCameraController {
 // This device's built-in lens profile (system-property match, or the
 // debug.rawr.camera_profile override); the Lens settings start from it.
 [[nodiscard]] const CameraProfile& deviceBuiltInCameraProfile();
+
+// Rawr 17U fork: Settings > Capture > Lens switch: 0 classic, 1 seamless, 2 seamless keeping the last lens
+// (and bringing the next one up as the zoom nears it). Global, set by the app at start and on change.
+void setLensSwitchMode(int mode);
 
 }  // namespace rawrcam::camera

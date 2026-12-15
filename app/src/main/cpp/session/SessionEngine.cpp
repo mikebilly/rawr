@@ -254,7 +254,10 @@ SessionEngine::SessionEngine(std::string filesDir) : filesDir_(std::move(filesDi
     };
     callbacks.unparkRawWindow = [this](uint64_t generation) {
         std::lock_guard<std::mutex> lock(mu_);
-        if (generation == 0 || generation != retiringReaderGeneration_ || standbyReaderGeneration_ != 0) {
+        // A lens brought up early (prewarmLens) was never promoted: its reader is the standby already.
+        if (generation != 0 && generation == standbyReaderGeneration_ && !videoSession_.ready()) return true;
+        if (generation == 0 || generation != retiringReaderGeneration_ || standbyReaderGeneration_ != 0 ||
+            videoSession_.ready()) {
             LOGE("RAW_READER_UNPARK_REFUSED generation=%llu retiring=%llu standby=%llu",
                  static_cast<unsigned long long>(generation), static_cast<unsigned long long>(retiringReaderGeneration_),
                  static_cast<unsigned long long>(standbyReaderGeneration_));

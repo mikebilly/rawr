@@ -384,6 +384,11 @@ class CaptureViewModel(application: Application) : AndroidViewModel(application)
             com.rawr.camera.settings.model.TapFocusSettings.holdMs.collect { previewCoordinator.setTapFocusHold(it) }
         }
         viewModelScope.launch {
+            // Rawr 17U fork: Settings > Capture > Lens switch.
+            com.rawr.camera.settings.model.LensSwitchSettings.load(getApplication())
+            com.rawr.camera.settings.model.LensSwitchSettings.mode.collect { previewCoordinator.setLensSwitchMode(it.id) }
+        }
+        viewModelScope.launch {
             // Rawr 17U fork: digital zoom (DigitalZoomSettings) - the lens in use's zoom in photo mode, 1 otherwise.
             com.rawr.camera.settings.model.DigitalZoomSettings.load(getApplication())
             // Video too, except RAW video (its frames are stored whole).

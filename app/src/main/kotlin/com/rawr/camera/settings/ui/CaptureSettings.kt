@@ -123,6 +123,18 @@ internal fun CaptureSettings(state: SettingsUiState, dispatch: SettingsDispatch)
                     }
                 )
                 SettingDivider()
+                // Rawr 17U fork: how a lens switch runs (LensSwitchSettings).
+                androidx.compose.runtime.LaunchedEffect(Unit) { com.rawr.camera.settings.model.LensSwitchSettings.load(context) }
+                val lensSwitch by com.rawr.camera.settings.model.LensSwitchSettings.mode.collectAsState()
+                DropdownChoiceRow(
+                    title = "Lens switch",
+                    selected = lensSwitch,
+                    values = com.rawr.camera.settings.model.LensSwitchSettings.Mode.entries,
+                    label = { it.label },
+                    supportingText = lensSwitch.detail,
+                    testTag = SettingsTestTags.row("Capture", "lens_switch")
+                ) { com.rawr.camera.settings.model.LensSwitchSettings.set(it) }
+                SettingDivider()
                 // Rawr 17U fork: dual-lens probe (test), for seamless lens changes while recording.
                 SettingsRow(
                     title = "Dual-lens probe (test)",

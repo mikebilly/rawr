@@ -299,6 +299,17 @@ class RawPreviewCoordinator(application: Application) : AutoCloseable {
         postNative { pendingLens.getAndSet(null)?.let { native.selectLens(nativeHandle, it) } }
     }
     private val pendingLens = java.util.concurrent.atomic.AtomicReference<String?>(null)
+
+    /** Rawr 17U fork: the zoom nears this lens; brings it up beside the one in use (Lens switch: keep last lens). */
+    fun prewarmLens(lensId: String) {
+        pendingPrewarm.set(lensId)
+        postNative {
+            val id = pendingPrewarm.getAndSet(null) ?: return@postNative
+            if (pendingLens.get() == null) native.prewarmLens(nativeHandle, id)  // a switch waiting goes first
+        }
+    }
+    private val pendingPrewarm = java.util.concurrent.atomic.AtomicReference<String?>(null)
+    fun setLensSwitchMode(mode: Int) = native.setLensSwitchMode(mode)
     /** Rawr 17U fork: a lens switch while recording needs a RAW that fills the recording (Open Gate: not the tele). */
     fun videoLensFits(lensId: String): Boolean =
         if (synchronized(this) { closed }) true else native.videoLensFits(nativeHandle, lensId)

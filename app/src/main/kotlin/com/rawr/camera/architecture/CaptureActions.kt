@@ -173,6 +173,8 @@ data class SyncToneControls(
 }
 
 data class SelectLens(val id: String) : ApplicationCaptureAction
+/** Rawr 17U fork: the zoom nears this lens; it may start early (Settings > Capture > Lens switch). */
+data class PrewarmLens(val id: String) : ApplicationCaptureAction
 
 data class SetManualFocus(val normalized: Float) : ApplicationCaptureAction
 

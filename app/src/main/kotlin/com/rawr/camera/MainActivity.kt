@@ -738,6 +738,8 @@ class MainActivity : ComponentActivity() {
     private var stockZoomAt = 0L
     private var stockZoomSwitchTo: String? = null
     private var stockZoomSwitchAt = 0L
+    private var stockZoomPrewarm: String? = null
+    private var stockZoomPrewarmAt = 0L
 
     private class ZoomOptic(val base: Double, val lens: com.rawr.camera.model.LensCapability, val movable: Boolean) {
         val top: Double get() = if (movable) {
@@ -837,6 +839,18 @@ class MainActivity : ComponentActivity() {
             if (mm != state.teleZoomMm) captureViewModel.controller.dispatch(com.rawr.camera.architecture.SetTeleZoomMm(mm))
             rest /= mm.toDouble() / com.rawr.camera.model.TeleOpticalZoom.MIN_MM
             if (mm < com.rawr.camera.model.TeleOpticalZoom.MAX_MM) rest = 1.0  // the optics cover it, to the millimetre
+        }
+        // Rawr 17U fork: the zoom nears the next optic in the way it moves: that lens may start early, so the switch
+        // to it is instant (Settings > Capture > Lens switch: keep last lens). Within 30% of its switch point.
+        if (!recording && factor != 1.0) {
+            val at = optics.indexOf(target)
+            val next = if (factor > 1.0) optics.getOrNull(at + 1)?.takeIf { zoom >= it.base * 0.7 }
+                else optics.getOrNull(at - 1)?.takeIf { zoom <= target.base * 1.4 }
+            if (next != null && (next.lens.id != stockZoomPrewarm || now - stockZoomPrewarmAt > 1000)) {
+                stockZoomPrewarm = next.lens.id
+                stockZoomPrewarmAt = now
+                captureViewModel.controller.dispatch(com.rawr.camera.architecture.PrewarmLens(next.lens.id))
+            }
         }
         if (target.lens.id != current.lens.id) {
             // The optic left behind goes back to 1x, as the stock camera does.
