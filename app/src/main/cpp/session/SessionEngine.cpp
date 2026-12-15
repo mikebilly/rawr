@@ -101,7 +101,8 @@ SessionEngine::SessionEngine(std::string filesDir) : filesDir_(std::move(filesDi
         LOGI("CONFIGURE_PREVIEW_ENTER generation=%llu", static_cast<unsigned long long>(generation));
         std::lock_guard<std::mutex> lock(mu_);
         LOGI("CONFIGURE_PREVIEW_LOCKED generation=%llu", static_cast<unsigned long long>(generation));
-        if (generation < cameraSetupGeneration_) return false;
+        // A parked lens comes back with its own, older generation (marked standby by unparkRawWindow).
+        if (generation < cameraSetupGeneration_ && generation != standbyReaderGeneration_) return false;
         cameraSetupGeneration_ = generation;
         capture_.multiframe().setFullSizeExpected(metadata.photoStream);
         const bool configured = realtime_.configureCamera(generation, metadata);
@@ -255,6 +256,19 @@ SessionEngine::SessionEngine(std::string filesDir) : filesDir_(std::move(filesDi
                                               rawrcam::geometry::RawPixelFormat format) {
         std::lock_guard<std::mutex> lock(mu_);
         return createStandbyRawWindowLocked(generation, width, height, format);
+    };
+    callbacks.unparkRawWindow = [this](uint64_t generation) {
+        std::lock_guard<std::mutex> lock(mu_);
+        if (generation == 0 || generation != retiringReaderGeneration_ || standbyReaderGeneration_ != 0) {
+            LOGE("RAW_READER_UNPARK_REFUSED generation=%llu retiring=%llu standby=%llu",
+                 static_cast<unsigned long long>(generation), static_cast<unsigned long long>(retiringReaderGeneration_),
+                 static_cast<unsigned long long>(standbyReaderGeneration_));
+            return false;
+        }
+        standbyReaderGeneration_ = generation;
+        retiringReaderGeneration_ = 0;
+        LOGI("RAW_READER_UNPARKED generation=%llu", static_cast<unsigned long long>(generation));
+        return true;
     };
     callbacks.promoteStandbyRawWindow = [this](uint64_t generation) {
         std::lock_guard<std::mutex> lock(mu_);

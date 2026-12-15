@@ -35,7 +35,8 @@ public:
     // levels: what the frame was judged on, for the refusal log ("floor=... black=... white=...").
     void observe(uint64_t generation, Exposure exposure, int64_t nowMs, bool agrees, std::string levels = {}) {
         std::lock_guard<std::mutex> lock(mutex_);
-        if (generation < generation_ || (generation == generation_ && exposure.timestampNs <= exposure_.timestampNs)) return;
+        // Any generation change starts over: a parked lens comes back with its own, older one.
+        if (generation == generation_ && exposure.timestampNs <= exposure_.timestampNs) return;
         generation_ = generation;
         exposure_ = exposure;
         observedMs_ = nowMs;
