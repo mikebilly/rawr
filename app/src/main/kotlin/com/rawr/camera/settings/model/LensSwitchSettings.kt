@@ -13,8 +13,8 @@ import kotlinx.coroutines.flow.asStateFlow
 object LensSwitchSettings {
     enum class Mode(val id: Int, val label: String, val detail: String) {
         Classic(0, "Classic", "Closes the lens, then opens the next: the viewfinder stops for about 0.6 s"),
-        Seamless(1, "Seamless", "The next lens starts beside the one in use, which closes after the switch (about 0.4 s later than a tap, no freeze)"),
-        Keep(2, "Seamless, keep last lens", "The lens you left keeps running, and the next one starts as the zoom nears it: switching is instant. Two lenses run at once, so it uses more battery"),
+        // A "seamless, close the old lens" mode (1) is gone: on the 17U the lens in use must restart after any close.
+        Keep(2, "Seamless", "The lens you left keeps running, and the next one starts as the zoom nears it: switching between two lenses is instant, a third one blinks. Two lenses run at once, so it uses more battery"),
     }
 
     private var prefs: SharedPreferences? = null
@@ -25,7 +25,7 @@ object LensSwitchSettings {
         if (prefs != null) return
         val p = context.applicationContext.getSharedPreferences("rawr_lens_switch", Context.MODE_PRIVATE)
         prefs = p
-        modeFlow.value = Mode.entries.firstOrNull { it.id == p.getInt("mode", Mode.Keep.id) } ?: Mode.Keep
+        modeFlow.value = Mode.entries.firstOrNull { it.id == p.getInt("mode", Mode.Keep.id) } ?: Mode.Keep  // 1 -> Keep
     }
 
     fun set(mode: Mode) {
