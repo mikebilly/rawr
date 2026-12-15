@@ -286,6 +286,8 @@ class SessionEngine {
     void finalizeDeferredSurfaceDetach();
     void recreateSwapchainAfterOutOfDate();
     void enqueueRawFrame(rawrcam::imaging::AcquiredRawFrame frame);
+    ANativeWindow* createStandbyRawWindowLocked(uint64_t generation, uint32_t width, uint32_t height,
+                                                rawrcam::geometry::RawPixelFormat format);
     void consumeIngress(imaging::FrameIngressQueue::Event event, imaging::FrameIngressQueue::Drops drops);
     void stopIngress();
     // Schedules the requested prewarm again (camera reconfigured, recording ended).
@@ -392,10 +394,21 @@ class SessionEngine {
                                          [this](const std::string& line) { appendDiagnostic(line); },
                                          [this](const std::string& line) { recordPipelineAuditLine(line); }};
 
-    imaging::RawFrameIngress rawFrameIngress_{
-        [this](imaging::AcquiredRawFrame frame) { enqueueRawFrame(std::move(frame)); },
-        [this](const std::string& line) { appendDiagnostic(line); },
-        [this](const std::string& line) { recordPipelineAuditLine(line); }};
+    // Rawr 17U fork, mikebilly (Dec 15): two RAW readers, so the next lens can stream into one while the viewfinder
+    // shows the other (PreviewCallbacks::createStandbyRawWindow). rawFrameIngress() is the viewfinder's.
+    imaging::RawFrameIngress rawIngressSlots_[2] = {
+        {[this](imaging::AcquiredRawFrame frame) { onRawIngressFrame(0, std::move(frame)); },
+         [this](const std::string& line) { appendDiagnostic(line); },
+         [this](const std::string& line) { recordPipelineAuditLine(line); }},
+        {[this](imaging::AcquiredRawFrame frame) { onRawIngressFrame(1, std::move(frame)); },
+         [this](const std::string& line) { appendDiagnostic(line); },
+         [this](const std::string& line) { recordPipelineAuditLine(line); }}};
+    int activeIngressSlot_ = 0;                // guarded by mu_
+    std::atomic<int> heldIngressSlot_{-1};      // its frames are dropped at once (standby, or left behind)
+    uint64_t standbyReaderGeneration_ = 0;      // guarded by mu_; in the other slot
+    uint64_t retiringReaderGeneration_ = 0;     // guarded by mu_; in the other slot
+    imaging::RawFrameIngress& rawFrameIngress() noexcept { return rawIngressSlots_[activeIngressSlot_]; }
+    void onRawIngressFrame(int slot, imaging::AcquiredRawFrame frame);
     // Full-size stills of a capture-stream lens (vivo seamless route); its
     // frames bypass the viewfinder.
     imaging::RawFrameIngress captureFrameIngress_{

@@ -22,6 +22,12 @@ struct PreviewCallbacks {
         configurePreview;
     std::function<ANativeWindow*(uint64_t, uint32_t, uint32_t, geometry::RawPixelFormat)> createRawWindow;
     std::function<void(uint64_t)> destroyRawWindow;
+    // Rawr 17U fork, mikebilly (Dec 15), seamless lens switch: the next lens's RAW reader, made beside the one in use
+    // (same buffer usage) before its preview is configured; its frames are dropped until promoteStandbyRawWindow,
+    // called after configurePreview of that generation, makes it the viewfinder's reader. destroyRawWindow takes
+    // either generation (a standby given up, or the reader left behind).
+    std::function<ANativeWindow*(uint64_t, uint32_t, uint32_t, geometry::RawPixelFormat)> createStandbyRawWindow;
+    std::function<bool(uint64_t)> promoteStandbyRawWindow;
     // Full-size still reader of a LensRoute::photoStream route (same
     // generation lifecycle as the RAW window).
     std::function<ANativeWindow*(uint64_t, uint32_t, uint32_t, geometry::RawPixelFormat)> createCaptureWindow;

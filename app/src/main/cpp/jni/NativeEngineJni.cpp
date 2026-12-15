@@ -231,6 +231,10 @@ extern "C" JNIEXPORT void JNICALL Java_com_rawr_camera_integration_NativePreview
                                                                                                      jfloat zoom) {
     rawrcam::camera::digitalZoomSetting().store(zoom, std::memory_order_relaxed);
 }
+// Rawr 17U fork: a lens tap holds the frames' zoom until the lens is switched (camera/DigitalZoom.h).
+extern "C" JNIEXPORT void JNICALL Java_com_rawr_camera_integration_NativePreviewEngine_holdDigitalZoom(JNIEnv*, jobject) {
+    rawrcam::camera::holdDigitalZoom();
+}
 // Rawr 17U fork: the next frames take the zoom as set, without easing toward it (another lens). Thread-safe.
 extern "C" JNIEXPORT void JNICALL Java_com_rawr_camera_integration_NativePreviewEngine_snapDigitalZoom(JNIEnv*,
                                                                                                       jobject) {
