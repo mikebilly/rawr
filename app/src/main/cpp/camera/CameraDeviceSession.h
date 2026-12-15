@@ -183,6 +183,13 @@ class CameraDeviceSession final {
     SessionRecipeFacts recipeFacts(const std::optional<LensRoute>& selected, const SessionRecipe& recipe,
                                    RequestTemplate repeatingTemplate) const;
     void closeDeviceDetached(std::function<void()> afterClose);
+
+   public:
+    // Waits, bounded, for every detached device close; true when none is left. Call without the controller lock:
+    // a close drains callbacks that take it.
+    static bool waitForDetachedCloses(std::chrono::milliseconds timeout);
+
+   private:
     // Releases a vendor gate taken for a device that never opened or is already gone.
     void releaseHeldGate() noexcept;
     ACameraManager* manager_ = nullptr;

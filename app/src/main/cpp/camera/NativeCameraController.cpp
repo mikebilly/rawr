@@ -629,7 +629,11 @@ struct NativeCameraController::Impl final : CameraEventSink {
         retiringSession = nullptr;
         lock.unlock();
         if (retired.destroy && callbacks.destroyRawWindow) callbacks.destroyRawWindow(retired.generation);
+        // Its device closes on its own thread, draining callbacks that take this lock: closing the lens in use under
+        // the lock meanwhile deadlocked (Dec 15, 17U, third-lens switch). Wait for it with the lock let go.
+        const bool closed = CameraDeviceSession::waitForDetachedCloses(std::chrono::seconds(3));
         lock.lock();
+        diag(std::string("CAMERA_PARKED_DEVICE_CLOSED waited=") + (closed ? "1" : "timeout"));
     }
 
     void setLens(const std::string& value) {

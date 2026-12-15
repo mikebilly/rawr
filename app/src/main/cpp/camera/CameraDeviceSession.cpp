@@ -326,6 +326,11 @@ void CameraDeviceSession::closeDeviceDetached(std::function<void()> afterClose) 
     }).detach();
 }
 
+bool CameraDeviceSession::waitForDetachedCloses(std::chrono::milliseconds timeout) {
+    std::unique_lock<std::mutex> lock(gPendingCloseMutex);
+    return gPendingCloseCv.wait_for(lock, timeout, [] { return gPendingCloses == 0; });
+}
+
 std::optional<std::pair<uint32_t, uint32_t>> CameraDeviceSession::negotiatedRawSize(const LensRoute& route) const {
     if (!manager_) return std::nullopt;
     if (route.highResLive && route.preferredStream.width && route.preferredStream.height)
