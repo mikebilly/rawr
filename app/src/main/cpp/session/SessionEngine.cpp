@@ -134,6 +134,17 @@ SessionEngine::SessionEngine(std::string filesDir) : filesDir_(std::move(filesDi
                                        rawrcam::geometry::RawPixelFormat format) {
         std::lock_guard<std::mutex> lock(mu_);
         if (generation != cameraSetupGeneration_) return static_cast<ANativeWindow*>(nullptr);
+        // Rawr 17U fork: a camera start runs with no other lens (every retire closes a parked one first): a reader
+        // still in the other slot was left by a close that never finished (forced after a provider crash) and kept
+        // every later seamless switch refused (retiring_pending, Dec 15). Drop it.
+        if (standbyReaderGeneration_ || retiringReaderGeneration_) {
+            if (vulkanContext_.device()) vulkanContext_.waitIdle();
+            rawIngressSlots_[1 - activeIngressSlot_].destroy();
+            heldIngressSlot_.store(-1, std::memory_order_release);
+            LOGI("RAW_READER_OTHER_SLOT_STALE standby=%llu retiring=%llu", static_cast<unsigned long long>(standbyReaderGeneration_),
+                 static_cast<unsigned long long>(retiringReaderGeneration_));
+            standbyReaderGeneration_ = retiringReaderGeneration_ = 0;
+        }
         auto* window = createRawInputWindow(generation, width, height, format);
         if (window) {
             cameraReaderGeneration_ = generation;

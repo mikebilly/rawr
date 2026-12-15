@@ -647,6 +647,7 @@ struct NativeCameraController::Impl final : CameraEventSink {
         const bool pause = deviceSession->hasSession() && other->hasSession() &&
                            systemProperty("debug.rawr.park_quiesce") != "0";
         const int64_t t0 = monotonicMs();
+        const uint64_t otherGeneration = other->generation();
         if (pause) (void)deviceSession->stopRepeating(diagFn);
         retiringSession = other.get();
         if (!other->retire(lock, std::chrono::seconds(3), prefix, diagFn, /*closeUnlocked=*/true))
@@ -655,7 +656,12 @@ struct NativeCameraController::Impl final : CameraEventSink {
         if (otherRequests) otherRequests->retire();
         retiringSession = nullptr;
         lock.unlock();
-        if (retired.destroy && callbacks.destroyRawWindow) callbacks.destroyRawWindow(retired.generation);
+        // Its reader goes even when the close was forced (release() then gives no destroy): a reader left in the
+        // other slot refused every later seamless switch.
+        if (callbacks.destroyRawWindow) {
+            if (retired.destroy) callbacks.destroyRawWindow(retired.generation);
+            if (!retired.destroy || retired.generation != otherGeneration) callbacks.destroyRawWindow(otherGeneration);
+        }
         const bool closed = CameraDeviceSession::waitForDetachedCloses(std::chrono::seconds(3));
         lock.lock();
         const bool resumed = pause && resume && active && !shutDown && deviceSession->hasSession() &&
