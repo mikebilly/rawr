@@ -387,7 +387,11 @@ void VideoProcessingResources::updateRenderLut(const rawrcam::tonemap_integratio
     if (!tonemap_) return;
     if (recording) check(context_.waitIdle(), "video LUT wait");
     lookSync_.reset();
-    tonemap_ = makeTonemap(context_, processingKey_.outputFormat, renderLut);
+    auto tonemap = makeTonemap(context_, processingKey_.outputFormat, renderLut);
+    {
+        std::lock_guard<std::mutex> cacheLock(rawCacheMutex_);  // prebuildRaw reads tonemap_ under it
+        tonemap_ = std::move(tonemap);
+    }
     if (fastBake_) fastBake_ = makeTonemap(context_, VK_FORMAT_R16G16B16A16_SFLOAT, renderLut);
     lookSync_ = makeLookSync(*tonemap_, renderLut);
 }

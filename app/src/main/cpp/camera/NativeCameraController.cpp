@@ -449,17 +449,19 @@ struct NativeCameraController::Impl final : CameraEventSink {
                  " afterMs=" + std::to_string(monotonicMs() - t0));
             standbySession = nullptr;
             captureChanged.notify_all();
-            if (next->hasSession()) {
+            // An opened device closes beside the lens in use like a session would (a camera closing while another
+            // streamed crashed the 17U's provider); closeBesideLocked frees its reader once the device has closed.
+            if (next->hasSession() || next->hasDevice()) {
                 closeBesideLocked(lock, std::move(next), std::move(nextRequests), "CAMERA_OVERLAP_STANDBY",
                                   resumeAfterClose());
                 if (!resumeAfterClose()) restartPending = true;  // prewarmLens or the usual switch restarts it
             } else {
                 (void)next->release(diagFn);
                 nextRequests->retire();
+                lock.unlock();
+                if (window) callbacks.destroyRawWindow(standbyGeneration);
+                lock.lock();
             }
-            lock.unlock();
-            if (window) callbacks.destroyRawWindow(standbyGeneration);
-            lock.lock();
             control.capabilities = liveControl.capabilities;  // what Kotlin was last shown is the live lens's
             publishProfileLocked();
             return false;
@@ -705,7 +707,7 @@ struct NativeCameraController::Impl final : CameraEventSink {
     void closeBesideLocked(std::unique_lock<std::mutex>& lock, std::unique_ptr<CameraDeviceSession> other,
                            std::unique_ptr<CameraRequestPipeline> otherRequests, const char* prefix, bool resume) {
         const auto diagFn = [this](const std::string& line) { diag(line); };
-        const bool pause = deviceSession->hasSession() && other->hasSession() &&
+        const bool pause = deviceSession->hasSession() && (other->hasSession() || other->hasDevice()) &&
                            systemProperty("debug.rawr.park_quiesce") != "0";
         const int64_t t0 = monotonicMs();
         const uint64_t otherGeneration = other->generation();
