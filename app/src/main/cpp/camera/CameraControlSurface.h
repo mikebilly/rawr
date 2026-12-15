@@ -63,6 +63,7 @@ class CameraControlSurface final {
     bool setRawVideoMonitorActive(bool on);
     void setShutterAngleDegrees(double degrees);
     void selectLens(const std::string& lensId);
+    void prewarmLens(const std::string& lensId);
     // Lens profile JSON (CameraProfileJson); false when it is malformed or
     // a debug setprop pins a built-in profile.
     bool setCameraProfile(const std::string& json);

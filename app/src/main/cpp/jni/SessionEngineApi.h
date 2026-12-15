@@ -42,6 +42,8 @@ void setRawrAutoExposure(EngineHandle handle, bool enabled, int nightLook, int i
                          int64_t shutterStartNs, int64_t shutterMaxNs, float balanceEv, float maxDigitalGainEv,
                          int speed, int metering) noexcept;
 void selectLens(EngineHandle handle, const std::string& lensId) noexcept;
+// Rawr 17U fork: the zoom nears this lens (NativeCameraController::prewarmLens).
+void prewarmLens(EngineHandle handle, const std::string& lensId) noexcept;
 // Rawr 17U fork: whether the lens's RAW fills the running recording (true when not recording).
 bool videoLensFits(EngineHandle handle, const std::string& lensId) noexcept;
 bool setCameraProfile(EngineHandle handle, const std::string& json) noexcept;
