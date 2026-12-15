@@ -1642,6 +1642,23 @@ constexpr const char* kOpticalZoomTag = "xiaomi.zoomRatio.debug.setZoomRatioCode
 
 std::vector<CameraKeySetting> CameraDeviceSession::keysForLens(const LensRoute& route) const {
     auto keys = route.vendorKeys;
+    // Rawr 17U fork, Dec 15 (test): Xiaomi's camera service turns scene detection on for apps
+    // (CameraImpl executeSceneIdentify, MiStreamUsecase 2, trdCloudSwitch 120), and its CamX TrackerNode scene
+    // segmentation crashed the provider whenever one of two cameras closed. These props set those keys ourselves,
+    // on the session and every request: debug.rawr.xm_usecase, debug.rawr.xm_cloud, debug.rawr.tracker (0/1).
+    const auto debugKey = [&](const char* prop, const char* tag, CameraKeySetting::Type type) {
+        char value[PROP_VALUE_MAX] = {};
+        if (__system_property_get(prop, value) <= 0) return;
+        CameraKeySetting key;
+        key.tag = tag;
+        key.type = type;
+        key.scope = CameraKeySetting::Scope::SessionAndRequest;
+        key.values = {std::strtod(value, nullptr)};
+        keys.push_back(std::move(key));
+    };
+    debugKey("debug.rawr.xm_usecase", "com.xiaomi.sessionparams.MiStreamUsecase", CameraKeySetting::Type::Int32);
+    debugKey("debug.rawr.xm_cloud", "com.xiaomi.sessionparams.trdCloudSwitch", CameraKeySetting::Type::Int64);
+    debugKey("debug.rawr.tracker", "org.quic.camera2.objectTrackingResults.TrackerEnable", CameraKeySetting::Type::Byte);
     if (!opticalZoomCode_) return keys;
     for (auto& key : keys)
         if (key.enabled && key.tag == kOpticalZoomTag && !key.values.empty()) key.values = {*opticalZoomCode_};
