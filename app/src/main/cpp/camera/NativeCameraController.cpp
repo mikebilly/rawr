@@ -2994,9 +2994,11 @@ struct NativeCameraController::Impl final : CameraEventSink {
         return true;
     }
     void setAutoMinFpsValue(int fps) {
-        std::lock_guard<std::mutex> lock(mutex);
+        std::unique_lock<std::mutex> lock(mutex);
         cadencePolicy.setPhotoFloor(fps);
-        if (updatePreviewFloorLocked()) submitRepeatingLocked();
+        if (!updatePreviewFloorLocked()) return;
+        if (parked) restartCurrentLensLocked(lock, "CAMERA_PARKED_MODE_RESTART");  // see setVideoModeValue
+        else submitRepeatingLocked();
     }
     bool holdsShutter() const {
         return control.exposureMode == ExposureControlMode::Manual ||
@@ -3021,6 +3023,12 @@ struct NativeCameraController::Impl final : CameraEventSink {
                                       control.capabilities.exposureTimeMaxNs);
         updatePreviewFloorLocked();
         applyHeldShutterLocked();
+        // Rawr 17U fork: a new frame-rate range with a lens parked beside crashed the 17U's camera provider ~0.4 s
+        // later (Dec 15, twice, on tapping Video): restart without the parked lens instead.
+        if (parked) {
+            restartCurrentLensLocked(lock, "CAMERA_PARKED_MODE_RESTART");
+            return;
+        }
         submitRepeatingLocked();
         if (!video) restartForSensitivityCalibrationLocked(lock);
     }
