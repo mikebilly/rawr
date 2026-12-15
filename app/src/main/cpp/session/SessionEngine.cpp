@@ -260,9 +260,8 @@ SessionEngine::SessionEngine(std::string filesDir) : filesDir_(std::move(filesDi
     callbacks.unparkRawWindow = [this](uint64_t generation) {
         std::lock_guard<std::mutex> lock(mu_);
         // A lens brought up early (prewarmLens) was never promoted: its reader is the standby already.
-        if (generation != 0 && generation == standbyReaderGeneration_ && !videoSession_.ready()) return true;
-        if (generation == 0 || generation != retiringReaderGeneration_ || standbyReaderGeneration_ != 0 ||
-            videoSession_.ready()) {
+        if (generation != 0 && generation == standbyReaderGeneration_) return true;
+        if (generation == 0 || generation != retiringReaderGeneration_ || standbyReaderGeneration_ != 0) {
             LOGE("RAW_READER_UNPARK_REFUSED generation=%llu retiring=%llu standby=%llu",
                  static_cast<unsigned long long>(generation), static_cast<unsigned long long>(retiringReaderGeneration_),
                  static_cast<unsigned long long>(standbyReaderGeneration_));
@@ -744,7 +743,8 @@ void SessionEngine::onRawIngressFrame(int slot, imaging::AcquiredRawFrame frame)
     enqueueRawFrame(std::move(frame));
 }
 // The next lens's reader, beside the viewfinder's: the same usage (it works on this phone), the size of that lens.
-// Not while recording (the recording rebuilds its RAW stage at a switch) or while another switch is still settling.
+// Not while another switch is still settling. While recording too (Dec 15): the swap's configurePreview rebuilds the
+// recording's RAW stage for the new lens (videoSession_.switchLens), as the usual switch's does.
 ANativeWindow* SessionEngine::createStandbyRawWindowLocked(uint64_t generation, uint32_t width, uint32_t height,
                                                            rawrcam::geometry::RawPixelFormat format) {
     const uint64_t usage = rawFrameIngress().requestedUsage();
@@ -753,7 +753,6 @@ ANativeWindow* SessionEngine::createStandbyRawWindowLocked(uint64_t generation, 
                           : retiringReaderGeneration_ != 0   ? "retiring_pending"
                           : cameraReaderGeneration_ == 0     ? "no_reader"
                           : usage == 0                       ? "no_usage"
-                          : videoSession_.ready()            ? "recording"
                           : profileReaderUsage_.has_value()  ? "profile_usage"
                                                              : nullptr;
     if (refused) {
