@@ -144,20 +144,23 @@ internal fun CameraRowContent(
     ) {
         TraySlot(context, ControlSlot.CameraRowStart, editing, Modifier.size(CameraRowHeight))
         if (!startFilled && endFilled) Spacer(Modifier.size(CameraRowHeight))
-        LensRail(
-            state = context.state,
-            groups = lensGroups,
-            preferredVariants = preferredLensVariants,
-            enabled = !context.videoLocked && editing == null,
-            overPreview = context.overPreview,
-            pickerOpen = lensPickerOpen,
-            onOpenPicker = onOpenLensPicker,
-            onClosePicker = onCloseLensPicker,
-            onPickVariant = onPickLensVariant,
-            onSelectLens = { context.dispatch(SelectLens(it)) },
-            onOpenLensSettings = onOpenLensSettings,
-            modifier = Modifier.weight(1f)
-        )
+        Box(Modifier.weight(1f)) {
+            com.rawr.camera.ui.ZoomDialPopup()
+            LensRail(
+                state = context.state,
+                groups = lensGroups,
+                preferredVariants = preferredLensVariants,
+                enabled = !context.videoLocked && editing == null,
+                overPreview = context.overPreview,
+                pickerOpen = lensPickerOpen,
+                onOpenPicker = onOpenLensPicker,
+                onClosePicker = onCloseLensPicker,
+                onPickVariant = onPickLensVariant,
+                onSelectLens = { context.dispatch(SelectLens(it)) },
+                onOpenLensSettings = onOpenLensSettings,
+                modifier = Modifier.fillMaxWidth()
+            )
+        }
         if (startFilled && !endFilled) Spacer(Modifier.size(CameraRowHeight))
         TraySlot(context, ControlSlot.CameraRowEnd, editing, Modifier.size(CameraRowHeight))
     }

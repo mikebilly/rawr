@@ -29,6 +29,8 @@ import com.rawr.camera.ui.CaptureButton
 import com.rawr.camera.ui.CaptureTestTags
 import com.rawr.camera.ui.CaptureText
 import com.rawr.camera.ui.MutedLabelColor
+import com.rawr.camera.ui.ZoomDialState
+import com.rawr.camera.ui.zoomDialDrag
 
 private val TrailingNormal = Regex("""^(\d+(?:\.\d+)?[x×])\s+Normal$""", RegexOption.IGNORE_CASE)
 
@@ -89,9 +91,12 @@ internal fun LensRail(
         val center = (viewport.viewportStartOffset + viewport.viewportEndOffset) / 2f
         rail.animateScrollBy(item.offset + item.size / 2f - center)
     }
+    val haptics = com.rawr.camera.ui.LocalCaptureHaptics.current
     LazyRow(
         state = rail,
+        // Rawr 17U fork: a sideways drag opens the zoom dial (ui/ZoomDial.kt); a tap still picks a lens.
         modifier = modifier.height(CameraRowHeight).testTag(CaptureTestTags.LENS_RAIL)
+            .zoomDialDrag(enabled || ZoomDialState.dragging) { haptics.detent() }
             .graphicsLayer { compositingStrategy = CompositingStrategy.Offscreen }
             .drawWithCache {
                 val fadeWidth = minOf(14.dp.toPx(), size.width / 2f)
