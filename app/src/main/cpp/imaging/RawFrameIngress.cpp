@@ -171,16 +171,18 @@ void RawFrameIngress::drainLocked(AImageReader* reader) {
         // upload, which drops frames under load (the debug build's unoptimised unpack kept ~1 Long in 18, so none
         // met the Shorts' timestamps: LOFIC_NO_PAIR, video 49261). Only while a photo waits (LoficGrab::wanted).
 #ifdef __ANDROID__  // (the host reader test builds this file with stubs, without LoficGrab)
-        if (LoficGrab::instance().wanted()) offerLoficLong(image, ahb, fenceFd, timestamp);
+        const bool tapped = !tapGate_ || tapGate_();  // a parked lens's frames: neither RAW video nor LOFIC
+        if (!tapped) {
+        } else if (LoficGrab::instance().wanted()) offerLoficLong(image, ahb, fenceFd, timestamp);
         // The LOFIC lens's rows (module check, LoficModule.watch), every 90th frame: the Long is unpacked on the GPU,
         // so the CPU upload that counted them no longer sees it.
         else if (LoficGrab::instance().active() && (loficRowsCounter_++ % 90u) == 0u) offerLoficLong(image, ahb, fenceFd, -1);
         // Rawr 17U fork: RAW video copies every frame here, in sensor order, before the viewfinder takes it.
-        if (video::RawVideoWriter::instance().active())
+        if (tapped && video::RawVideoWriter::instance().active())
             video::RawVideoWriter::instance().offerFrame(image, ahb, fenceFd, timestamp);
         // Rawr 17U fork: RAW video above 30 fps - the viewfinder takes every other frame (debug.rawr.rawvideo.vfskip) (half its GPU and memory work;
         // the camera missed frames while both took 60 fps), the recorder every frame.
-        if (video::RawVideoWriter::instance().active() && video::RawVideoWriter::instance().viewfinderEvery() > 1 &&
+        if (tapped && video::RawVideoWriter::instance().active() && video::RawVideoWriter::instance().viewfinderEvery() > 1 &&
             (rawVideoViewfinderSkip_++ % video::RawVideoWriter::instance().viewfinderEvery()) != 0u) {
             if (fenceFd >= 0) close(fenceFd);
             AImage_delete(image);

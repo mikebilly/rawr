@@ -84,6 +84,9 @@ std::string jsonEscape(const std::string& value) {
 }  // namespace
 
 SessionEngine::SessionEngine(std::string filesDir) : filesDir_(std::move(filesDir)) {
+    for (int slot = 0; slot < kRawSlots; ++slot)
+        rawIngressSlots_[slot].setTapGate(
+            [this, slot] { return frameIngressSlot_.load(std::memory_order_acquire) == slot; });
     diagnosticSink_ = std::make_unique<rawrcam::diagnostics::DiagnosticSink>(filesDir_);
     rawrcam::diagnostics::RuntimeTraceRecorder::instance().configureOutputPath(filesDir_ +
                                                                                "/rawrcam_internal_runtime_trace.txt");
@@ -299,6 +302,8 @@ SessionEngine::SessionEngine(std::string filesDir) : filesDir_(std::move(filesDi
         otherSlotShown_[next] = false;
         activeIngressSlot_ = next;
         frameIngressSlot_.store(next, std::memory_order_release);
+        // The ingress queue's depth fits the reader now shown (a bigger lens has fewer images to spare).
+        if (slotIngressImages_[next] != 0) ingressQueue_.setMaxImages(slotIngressImages_[next]);
         cameraReaderGeneration_ = generation;
         constexpr uint64_t kGpuUsage = AHARDWAREBUFFER_USAGE_GPU_SAMPLED_IMAGE | AHARDWAREBUFFER_USAGE_GPU_DATA_BUFFER |
                                        AHARDWAREBUFFER_USAGE_GPU_COLOR_OUTPUT;
@@ -761,6 +766,7 @@ ANativeWindow* SessionEngine::createStandbyRawWindowLocked(uint64_t generation, 
             rawIngressSlots_[slot].create(generation, width, height, format, usage, uint32_t(maxImages));
         otherSlotGeneration_[slot] = generation;
         otherSlotShown_[slot] = false;
+        slotIngressImages_[slot] = imaging::ingressImageCapacity(maxImages);
         LOGI("RAW_READER_STANDBY_CREATED generation=%llu %ux%u usage=0x%llx slot=%d",
              static_cast<unsigned long long>(generation), width, height, static_cast<unsigned long long>(usage), slot);
         return window;

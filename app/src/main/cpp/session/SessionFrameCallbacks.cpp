@@ -117,10 +117,11 @@ void SessionFrameCallbacks::updateRawrAe(const image_scopes::SceneExposureStatsD
         rawrAeCameraGeneration_ = generation;
         return;
     }
-    (void)selectRawrAeLocked(generation);
-    // One-shot bracket/probe exposures say nothing about the repeating scene.
+    // One-shot bracket/probe exposures say nothing about the repeating scene (and a late one from another lens must not
+    // switch the controller in use, nor push a parked lens's out of the stash).
     if (!stats || !(clipLuma > 0.0f) || (metadata.optimizedStillRequestId && *metadata.optimizedStillRequestId != 0))
         return;
+    (void)selectRawrAeLocked(generation);
     const auto exposure = rawrFrameExposure(metadata, context.reportedPerRequest);
     if (!exposure) return;
     ae::Settings settings;
