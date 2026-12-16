@@ -112,6 +112,7 @@ SessionEngine::SessionEngine(std::string filesDir) : filesDir_(std::move(filesDi
         lastCameraContext_ = std::make_shared<const rawrcam::metadata::CameraContextMetadata>(metadata);
         // Recordings frame inside the image area: padded raw edges stay out.
         videoSession_.setKeptArea(videoKeptAreaLocked(metadata));
+        (void)frameFromActiveShiftLocked();  // the metering bias reads its cache
         // Rawr 17U fork, lens switch while recording: the recording keeps its encoder and rebuilds its RAW stage
         // for this lens (and turns a front/back frame to the orientation it began with).
         videoSession_.setSensorOrientation(metadata.geometry.sensorOrientationDegrees);
@@ -495,6 +496,7 @@ void SessionEngine::setVideoHighFps(bool high) {
     const auto kept = videoKeptAreaLocked(*lastCameraContext_);
     LOGI("VIDEO_KEPT_AREA highFps=%d kept=%u,%u %ux%u", high ? 1 : 0, kept.x, kept.y, kept.width, kept.height);
     videoSession_.setKeptArea(kept);
+    (void)frameFromActiveShiftLocked();  // a kept tap outlives the fps change: the metering bias reads the cache
     applyVideoCropLocked();
 }
 
@@ -567,16 +569,23 @@ void SessionEngine::applyVideoCropLocked() {
 
 rawrcam::geometry::NormalizedPoint SessionEngine::frameFromActiveShiftLocked() const {
     rawrcam::geometry::NormalizedPoint shift{0.0f, 0.0f};
-    if (!lastCameraContext_ || !realtime_.configured()) return shift;
+    const auto none = [&] {
+        frameShiftX_.store(0.0f, std::memory_order_relaxed);
+        frameShiftY_.store(0.0f, std::memory_order_relaxed);
+        return shift;
+    };
+    if (!lastCameraContext_ || !realtime_.configured()) return none();
     const uint32_t rawW = realtime_.rawWidth();
     const uint32_t rawH = realtime_.rawHeight();
-    if (rawW < 2 || rawH < 2) return shift;
+    if (rawW < 2 || rawH < 2) return none();
     const auto kept = videoKeptAreaLocked(*lastCameraContext_);
-    if (!kept.valid()) return shift;
+    if (!kept.valid()) return none();
     // The image area holds the sensor's centre (a higher frame rate reads fewer rows, from the middle): its offset
     // from where a centred area of that size would sit. Symmetric edges give none.
     shift.x = (float(kept.x) - 0.5f * float(rawW - kept.width)) / float(rawW);
     shift.y = (float(kept.y) - 0.5f * float(rawH - kept.height)) / float(rawH);
+    frameShiftX_.store(shift.x, std::memory_order_relaxed);
+    frameShiftY_.store(shift.y, std::memory_order_relaxed);
     return shift;
 }
 
