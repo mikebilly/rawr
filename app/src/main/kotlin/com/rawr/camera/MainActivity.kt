@@ -173,7 +173,13 @@ class MainActivity : ComponentActivity() {
                     com.rawr.camera.settings.model.LensSwitchSettings.mode,
                     captureViewModel.recording.state.map { it.recording }.distinctUntilChanged()
                 ) { lens, mode, recording -> Triple(lens, mode, recording) }.collectLatest { (_, mode, recording) ->
-                    if (mode != com.rawr.camera.settings.model.LensSwitchSettings.Mode.KeepAll) return@collectLatest
+                    if (mode != com.rawr.camera.settings.model.LensSwitchSettings.Mode.KeepAll) {
+                        // A lower setting stops the lenses over its limit (native prewarmLens trims first).
+                        captureViewModel.controller.dispatch(
+                            com.rawr.camera.architecture.PrewarmLens(captureViewModel.controller.state.value.selectedLensId)
+                        )
+                        return@collectLatest
+                    }
                     // Again every 2 s: a restart the app does not see (a frame-rate change restarts the lens in use
                     // alone) closes the others. While recording too, or every first switch of it opens a lens (a
                     // click in the file). A lens already running costs nothing.
@@ -188,6 +194,11 @@ class MainActivity : ComponentActivity() {
                         kotlinx.coroutines.delay(2000)
                     }
                 }
+            }
+        }
+        lifecycleScope.launch {
+            captureViewModel.recording.state.map { it.recording }.distinctUntilChanged().collect {
+                stockZoomFitCache.clear()
             }
         }
         lifecycleScope.launch {
@@ -860,6 +871,8 @@ class MainActivity : ComponentActivity() {
 
     // Whether a lens's RAW fills the recording, asked once per lens and recording: the native check takes the camera's
     // lock, which a lens switch can hold, and the dial asks on every move.
+    // Cleared as each recording starts and stops (recordingFitWatch in onCreate): stockZoomFits is only asked while
+    // recording, so a lazy check kept one recording's answers for the next (4K, then Open Gate).
     private val stockZoomFitCache = HashMap<String, Boolean>()
     private var stockZoomFitRecording = false
     private fun stockZoomFits(lensId: String): Boolean {

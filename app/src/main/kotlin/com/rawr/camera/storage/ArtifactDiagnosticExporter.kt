@@ -160,8 +160,10 @@ class ArtifactDiagnosticExporter(private val context: Context) {
                     }
                     // Rawr 17U fork: the debug build's own log on file (diagnostics/LogRecorder), oldest part first.
                     for (part in com.rawr.camera.diagnostics.LogRecorder.files(context).reversed()) {
+                        // logcat may rotate a part away meanwhile: skip it rather than lose the whole bundle.
+                        val input = runCatching { part.inputStream() }.getOrNull() ?: continue
                         z.putNextEntry(java.util.zip.ZipEntry("recorded_log/${part.name}"))
-                        part.inputStream().buffered().use { it.copyTo(z) }
+                        input.buffered().use { it.copyTo(z) }
                         z.closeEntry()
                     }
                     if (logcat != null) {

@@ -107,7 +107,7 @@ class VideoProcessingResources final {
     };
     std::mutex rawCacheMutex_;  // rawCache_, and processingKey_'s RAW fields as prebuildRaw reads them
     std::vector<CachedRawStage> rawCache_;
-    static constexpr size_t kRawCacheSize = 3;
+    static constexpr size_t kRawCacheSize = 2;  // the other rear lenses (17U: 3 in all); ~250 MB a stage at 4K
     std::unique_ptr<tonemap::TonemapEngine> fastBake_;
     std::unique_ptr<VideoFastPath> fast_;
     bool fastLogged_ = false;

@@ -411,7 +411,8 @@ class SessionEngine {
     int activeIngressSlot_ = 0;                  // guarded by mu_
     std::atomic<int> frameIngressSlot_{0};       // activeIngressSlot_, for the readers' threads
     uint64_t otherSlotGeneration_[kRawSlots]{};  // guarded by mu_; the lens in each slot but the active one (0: none)
-    bool otherSlotShown_[kRawSlots]{};           // guarded by mu_; the viewfinder used it (GPU idled before freeing)
+    bool otherSlotShown_[kRawSlots]{};
+    std::size_t slotIngressImages_[kRawSlots]{};  // guarded by mu_; each reader's ingress queue depth, set on promote           // guarded by mu_; the viewfinder used it (GPU idled before freeing)
     int otherSlotOf(uint64_t generation) const {
         for (int i = 0; i < kRawSlots; ++i)
             if (i != activeIngressSlot_ && generation != 0 && otherSlotGeneration_[i] == generation) return i;

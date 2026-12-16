@@ -230,6 +230,13 @@ void VideoProcessingResources::prebuildRaw(uint32_t rawWidth, uint32_t rawHeight
     if (!demosaic_ || processingKey_.width != width || processingKey_.height != height || processingKey_.zoom != zoom)
         return;
     if (rawCache_.size() >= kRawCacheSize) return;  // never evicts here: an evicted stage needs the GPU idle
+    // Built meanwhile (the stage in use, or another prebuild for the same lens): no second copy.
+    if (processingKey_.rawWidth == rawWidth && processingKey_.rawHeight == rawHeight && processingKey_.kept == kept)
+        return;
+    for (const auto& c : rawCache_)
+        if (c.rawWidth == rawWidth && c.rawHeight == rawHeight && c.kept == kept && c.width == width &&
+            c.height == height && c.zoom == zoom)
+            return;
     rawCache_.push_back({rawWidth, rawHeight, kept, width, height, zoom, std::move(built)});
     __android_log_print(ANDROID_LOG_INFO, "RawrNativeVideo", "VIDEO_RAW_STAGE_PREBUILT raw=%ux%u out=%ux%u", rawWidth,
                         rawHeight, width, height);
