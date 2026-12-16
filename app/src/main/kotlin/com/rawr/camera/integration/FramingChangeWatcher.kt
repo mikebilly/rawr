@@ -21,7 +21,7 @@ internal fun attitudeChangeDeg(a: FloatArray, b: FloatArray): Float {
 /**
  * Releases a tap-to-focus point once the camera has turned to a new framing, as stock cameras do:
  * [arm] at a tap records the phone's attitude (game rotation vector: gyro + accelerometer, no compass),
- * and [onFramingChanged] runs once, on the main thread, when the phone has turned more than
+ * and [onFramingChanged] runs once (on the main thread, or the snapshot thread from [kept]) when the phone has turned more than
  * [thresholdDeg] from it in any direction (pan, tilt or roll). Small hand sway stays under it.
  * Off when the capture screen is in the background or the phone has no such sensor.
  */
@@ -58,12 +58,21 @@ class FramingChangeWatcher(
     }
 
     /**
-     * Native kept the tap past its dwell. Without a rotation sensor nothing could ever release it (and
-     * faces would stay blocked), so it is released here instead: the tap then ends with its dwell.
+     * Native kept the tap past its dwell (called with every snapshot while it does). If the watcher is not
+     * armed (it was paused, or a stale snapshot disarmed it), it re-arms from the current framing. Without a
+     * rotation sensor nothing could ever release the tap (faces would stay blocked), so it is released here
+     * instead: the tap then ends with its dwell. Any thread.
      */
     fun kept() {
         val release = synchronized(this) {
-            if (!active || !armed || !sensorMissing) return
+            if (!active) return
+            if (!armed) {
+                armed = true
+                armedAtNs = android.os.SystemClock.elapsedRealtimeNanos()
+                reference = null
+                updateListener()
+            }
+            if (!sensorMissing) return
             armed = false
             reference = null
             true
