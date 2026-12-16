@@ -109,6 +109,7 @@ ANativeWindow* SessionEngine::createRawReader(uint64_t generation, uint32_t widt
         SESSION_LOGI("RAW_READER_LOFIC_PAIRING maxImages=%zu ingress=%zu pairer=3", maxImages, ingressImages);
     }
     ingressQueue_.setMaxImages(ingressImages);
+    slotIngressImages_[activeIngressSlot_] = ingressImages;
     return rawFrameIngress().create(generation, width, height, format, usage, uint32_t(maxImages));
 }
 

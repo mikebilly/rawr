@@ -186,6 +186,11 @@ void SessionFrameCallbacks::updateRawrAe(const image_scopes::SceneExposureStatsD
         rawrAeCameraGeneration_ = generation;
         return;
     }
+    // One-shot bracket/probe exposures say nothing about the repeating scene (and a late one from another lens must not
+    // switch the controller in use, nor push a parked lens's out of the stash).
+    if (!stats || !(clipLuma > 0.0f) || metadata.loficExposureTransient ||
+        (metadata.optimizedStillRequestId && *metadata.optimizedStillRequestId != 0))
+        return;
     // LOFIC's own exposure state belongs to the camera it metered: another camera starts it over.
     if (generation != rawrAeCameraGeneration_) {
         if (loficAe_.primed()) loficAe_.reset();
@@ -193,10 +198,6 @@ void SessionFrameCallbacks::updateRawrAe(const image_scopes::SceneExposureStatsD
         loficNormal_.reset();
     }
     (void)selectRawrAeLocked(generation);
-    // One-shot bracket/probe exposures say nothing about the repeating scene.
-    if (!stats || !(clipLuma > 0.0f) || metadata.loficExposureTransient ||
-        (metadata.optimizedStillRequestId && *metadata.optimizedStillRequestId != 0))
-        return;
     const auto exposure = rawrFrameExposure(metadata, context.reportedPerRequest);
     if (!exposure) return;
     const bool loficActive = rawrcam::imaging::LoficGrab::instance().active();

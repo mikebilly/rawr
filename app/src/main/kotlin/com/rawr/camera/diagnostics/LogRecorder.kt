@@ -28,8 +28,12 @@ object LogRecorder {
                 "-f", File(context.filesDir, FILE).path, "-r", "8192", "-n", "3"
             ).redirectErrorStream(true).start()
         }.getOrNull()
-        startHangWatch()
+        if (!hangWatchStarted) {
+            hangWatchStarted = true  // one watch per process, however often the screen is recreated
+            startHangWatch()
+        }
     }
+    private var hangWatchStarted = false
 
     /** A main thread stuck for 3 s logs every thread's stack once (a hang shows where it waits, not only that it does). */
     private fun startHangWatch() {

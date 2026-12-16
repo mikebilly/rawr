@@ -69,8 +69,9 @@ class DualLensProbeActivity : Activity() {
     }
 
     override fun onDestroy() {
+        // The probe thread stops at its next step and quits the camera thread itself (runAll's finally): quitting it
+        // here left a camera opened meanwhile with no callback, never closed.
         cancelled = true
-        thread?.quitSafely()
         super.onDestroy()
     }
 
@@ -126,6 +127,7 @@ class DualLensProbeActivity : Activity() {
             line("!! probe stopped: ${e.javaClass.simpleName}: ${e.message}")
         } finally {
             save()
+            thread?.quitSafely()
         }
     }
 
@@ -181,12 +183,19 @@ class DualLensProbeActivity : Activity() {
 
     private fun open(manager: CameraManager, id: String): CameraDevice? {
         repeat(6) { attempt ->
+            // Closed screen: no more cameras (the main screen has its own open again).
+            if (cancelled) return null
             val latch = CountDownLatch(1)
             var device: CameraDevice? = null
             var error = 0
+            val abandoned = java.util.concurrent.atomic.AtomicBoolean(false)
             try {
                 manager.openCamera(id, object : CameraDevice.StateCallback() {
-                    override fun onOpened(d: CameraDevice) { device = d; latch.countDown() }
+                    override fun onOpened(d: CameraDevice) {
+                        // Opened after the wait gave up, or after the screen closed: nobody would close it.
+                        if (abandoned.get() || cancelled) d.close() else device = d
+                        latch.countDown()
+                    }
                     override fun onDisconnected(d: CameraDevice) { d.close(); error = -1; latch.countDown() }
                     override fun onError(d: CameraDevice, e: Int) { d.close(); error = e; latch.countDown() }
                 }, handler)
@@ -195,7 +204,7 @@ class DualLensProbeActivity : Activity() {
                 Thread.sleep(500)
                 return@repeat
             }
-            latch.await(5, TimeUnit.SECONDS)
+            if (!latch.await(5, TimeUnit.SECONDS)) abandoned.set(true)
             device?.let { return it }
             line("   open $id failed error=$error (attempt ${attempt + 1})")
             Thread.sleep(500)
