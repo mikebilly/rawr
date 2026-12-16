@@ -332,7 +332,17 @@ std::array<float, 4> SessionFrameCallbacks::sceneMeteringFocus() {
     // Matrix only: a spot meters the tapped area itself, the averages and
     // highlight-weighted keep their whole-frame meaning.
     if (!context.engaged || context.spotActive || context.config.metering != 0 || !context.focusArea) return {};
-    return *context.focusArea;
+    // The AF region is in active-array coordinates; a 60 fps mode holds the sensor centre in part of the frame
+    // (SessionEngine::frameFromActiveShiftLocked, as the tap was mapped): back onto the frame.
+    const float sx = engine_->frameShiftX_.load(std::memory_order_relaxed);
+    const float sy = engine_->frameShiftY_.load(std::memory_order_relaxed);
+    auto area = *context.focusArea;
+    area[0] = std::clamp(area[0] + sx, 0.0f, 1.0f);
+    area[1] = std::clamp(area[1] + sy, 0.0f, 1.0f);
+    area[2] = std::clamp(area[2] + sx, 0.0f, 1.0f);
+    area[3] = std::clamp(area[3] + sy, 0.0f, 1.0f);
+    if (!(area[2] > area[0] && area[3] > area[1])) return {};  // off the frame entirely
+    return area;
 }
 
 namespace {
