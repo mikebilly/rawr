@@ -226,6 +226,12 @@ bool RealtimePipeline::configureGeometry(uint64_t generation, uint32_t width, ui
             !capturePort_.detachedCaptureActive()) {
             char reuse[PROP_VALUE_MAX]{};
             if (!(__system_property_get("debug.rawr.vf_reuse", reuse) > 0 && reuse[0] == '0')) {
+                // The GPU still waits idle (~15 ms, not the ~50 ms rebuild): realtime_.configure resets the
+                // multiframe ring that in-flight frames copy into, and the old lens's imported camera buffers are
+                // let go (they pinned ~25 MB each).
+                vulkanContext_.waitIdle();
+                realtime_.releaseCompletedSlots(true);
+                if (rawAhbImporter_) rawAhbImporter_->forgetAll();
                 capturePort_.resetStillProcessing();
                 generation_ = generation;
                 cfa_ = cfa;
