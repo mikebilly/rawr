@@ -265,6 +265,9 @@ class SessionEngine {
     // part of the buffer (image.cropEdgesHighFps) with the centre of the sensor, while faces and AF regions are in
     // full active-array coordinates.
     rawrcam::geometry::NormalizedPoint frameFromActiveShiftLocked() const;
+    // The last shift frameFromActiveShiftLocked computed, for threads that cannot take mu_ (the rawr AE metering bias
+    // maps the active-array AF region back onto the frame: SessionFrameCallbacks::sceneMeteringFocus).
+    mutable std::atomic<float> frameShiftX_{0.0f}, frameShiftY_{0.0f};
     void shutdown();
     bool setPresentationSurface(JNIEnv* env, jobject surfaceObj, int displayRotationDegrees);
     uint64_t cameraSetupGeneration_ = 0;
