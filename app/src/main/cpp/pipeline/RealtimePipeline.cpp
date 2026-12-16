@@ -218,6 +218,38 @@ bool RealtimePipeline::configureGeometry(uint64_t generation, uint32_t width, ui
             throw std::runtime_error("Unsupported RAW geometry (needs even sides within limits)");
         }
 
+        // Rawr 17U fork (Dec 16): a seamless lens switch to a lens with the same RAW size keeps the viewfinder's
+        // images and stages (none of them depend on the lens) and only retargets the frame submit: the GPU wait,
+        // teardown and rebuild took ~50 ms, 1-3 frames dropped from a recording at every switch.
+        // `adb shell setprop debug.rawr.vf_reuse 0` rebuilds as before.
+        if (configured_ && width == rawWidth_ && height == rawHeight_ && generation != generation_ &&
+            !capturePort_.detachedCaptureActive()) {
+            char reuse[PROP_VALUE_MAX]{};
+            if (!(__system_property_get("debug.rawr.vf_reuse", reuse) > 0 && reuse[0] == '0')) {
+                capturePort_.resetStillProcessing();
+                generation_ = generation;
+                cfa_ = cfa;
+                cfaBlock_ = cfaBlock;
+                cfaQuality_ = cfaQuality;
+                black_ = black;
+                white_ = white;
+                sensorOrientationDegrees_ = sensorOrientationDegrees;
+                capturePort_.configureStillSnapshot(width, height, generation);
+                realtime_.clearPairing();
+                realtime_.configure(pipeline::FrameSubmitConfiguration{
+                    generation_, rawWidth_, rawHeight_, previewWidth_, previewHeight_, cfa_, cfaBlock_, cfaQuality_,
+                    sensorOrientationDegrees_, realtime_.diagnosticMode(), realtime_.experimentalZeroCopy(),
+                    realtime_.lensShadingCorrectionEnabled(),
+                    0.25f * (black_[0] + black_[1] + black_[2] + black_[3])});
+                realtime_.setDisplayRotationDegrees(displayRotationDegrees_);
+                realtime_.setScopeDeviceRotationDegrees(scopeDeviceRotationDegrees_);
+                SESSION_LOGI("configured generation=%llu RAW=%ux%u reused=1 CFA=%u",
+                             static_cast<unsigned long long>(generation_), rawWidth_, rawHeight_, cfa_);
+                emit("CAMERA_CONFIG generation=" + std::to_string(generation_) + " reused=1");
+                return true;
+            }
+        }
+
         preserveHqStillAcrossReconfigure = capturePort_.detachedCaptureActive();
         if (preserveHqStillAcrossReconfigure) {
             emit("STILL_FOREGROUND_CAMERA_RECONFIG_PRESERVE hqStillPreserved=true generation=" +
