@@ -31,6 +31,10 @@ void FrameIngressQueue::setLowPowerIdle(bool idle) {
     }
     changed_.notify_one();
 }
+void FrameIngressQueue::setActiveGeneration(uint64_t generation) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    active_ = generation;
+}
 void FrameIngressQueue::setMaxImages(std::size_t count) {
     std::lock_guard<std::mutex> lock(mutex_);
     maxImages_ = std::max<std::size_t>(count, 1);
@@ -40,8 +44,11 @@ void FrameIngressQueue::enqueue(AcquiredRawFrame frame) {
     {
         std::lock_guard<std::mutex> lock(mutex_);
         if (stopped_) return;
-        if (generation_ != frame.generation) {
+        // A newer camera takes over, and so does the lens a seamless swap made active (a parked lens keeps its own,
+        // older generation); a late frame of the lens left behind does not.
+        if (generation_ != frame.generation && (frame.generation > highest_ || frame.generation == active_)) {
             generation_ = frame.generation;
+            highest_ = std::max(highest_, frame.generation);
             latestTimestamp_ = 0;
         }
         if (generation_ == frame.generation) latestTimestamp_ = std::max(latestTimestamp_, frame.timestampNs);

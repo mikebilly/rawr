@@ -580,6 +580,7 @@ struct NativeCameraController::Impl final : CameraEventSink {
         deviceSession = std::move(in.session);
         requests = std::move(in.requests);
         pausedBeside = false;  // the lens paused (if any) is the old one now
+        stillExposureGuard.setActive(deviceSession->generation());
         activeRoute = in.route;
         standbySession = nullptr;
         retiringSession = old.get();
@@ -2736,7 +2737,10 @@ struct NativeCameraController::Impl final : CameraEventSink {
     }
 
     bool setExposureModeValue(ExposureControlMode mode) {
-        std::lock_guard<std::mutex> lock(mutex);
+        std::unique_lock<std::mutex> lock(mutex);
+        // Auto <-> S/I changes the frame-rate range in Photo: beside a parked lens that crashed the 17U's provider
+        // (setVideoModeValue), so the lens in use then restarts alone.
+        const auto rangeBefore = currentFpsRangeLocked();
         if (mode == ExposureControlMode::Manual && !control.capabilities.manualExposureSupported) {
             diag("CAMERA_CONTROL_REQUEST exposureMode=M rejected=unsupported");
             return false;
@@ -2800,6 +2804,10 @@ struct NativeCameraController::Impl final : CameraEventSink {
                                : mode == ExposureControlMode::IsoPriority     ? "I"
                                                                               : "A";
         diag(std::string("CAMERA_CONTROL_REQUEST exposureMode=") + modeName);
+        if (!parked.empty() && active && currentFpsRangeLocked() != rangeBefore) {
+            restartCurrentLensLocked(lock, "CAMERA_PARKED_MODE_RESTART");
+            return true;
+        }
         submitRepeatingLocked();
         return true;
     }

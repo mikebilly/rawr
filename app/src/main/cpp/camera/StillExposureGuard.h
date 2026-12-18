@@ -35,13 +35,24 @@ public:
     // levels: what the frame was judged on, for the refusal log ("floor=... black=... white=...").
     void observe(uint64_t generation, Exposure exposure, int64_t nowMs, bool agrees, std::string levels = {}) {
         std::lock_guard<std::mutex> lock(mutex_);
-        // Any generation change starts over: a parked lens comes back with its own, older one.
-        if (generation == generation_ && exposure.timestampNs <= exposure_.timestampNs) return;
+        if (generation == generation_) {
+            if (exposure.timestampNs <= exposure_.timestampNs) return;
+        } else if (generation != active_ && generation <= highest_) {
+            // A late frame of a lens left behind (parked or closing): it must not take over. A newer camera does,
+            // and so does the lens a swap made active, whose generation is older (a parked lens keeps its own).
+            return;
+        }
+        highest_ = std::max(highest_, generation);
         generation_ = generation;
         exposure_ = exposure;
         observedMs_ = nowMs;
         agrees_ = agrees;
         levels_ = std::move(levels);
+    }
+    // A seamless lens swap made [generation] (possibly older than the newest) the lens in use.
+    void setActive(uint64_t generation) {
+        std::lock_guard<std::mutex> lock(mutex_);
+        active_ = generation;
     }
     // The last observation as log fields, so a refused still says why.
     std::string describe(uint64_t generation, int64_t nowMs) const {
@@ -79,6 +90,7 @@ public:
 private:
     mutable std::mutex mutex_;
     uint64_t generation_ = 0;
+    uint64_t active_ = 0, highest_ = 0;
     int64_t observedMs_ = 0;
     Exposure exposure_;
     bool agrees_ = false;
