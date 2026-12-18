@@ -310,6 +310,7 @@ SessionEngine::SessionEngine(std::string filesDir) : filesDir_(std::move(filesDi
         frameIngressSlot_.store(next, std::memory_order_release);
         // The ingress queue's depth fits the reader now shown (a bigger lens has fewer images to spare).
         if (slotIngressImages_[next] != 0) ingressQueue_.setMaxImages(slotIngressImages_[next]);
+        ingressQueue_.setActiveGeneration(generation);
         cameraReaderGeneration_ = generation;
         constexpr uint64_t kGpuUsage = AHARDWAREBUFFER_USAGE_GPU_SAMPLED_IMAGE | AHARDWAREBUFFER_USAGE_GPU_DATA_BUFFER |
                                        AHARDWAREBUFFER_USAGE_GPU_COLOR_OUTPUT;
