@@ -808,7 +808,9 @@ struct StabilizerGeometryInput {
     plan.centerX = float(g.cropX) + halfW;
     plan.centerY = float(g.cropY) + halfH;
     plan.focalPx = g.focalPx;
-    plan.invOutHeight = 1.0f / std::max(float(sw > 0 ? g.outputHeight : 1u), 1.0f);
+    // Over the source window's rows, as the shader walks them (the 2x pass reads twice the output's rows: at
+    // 1/outputHeight the bottom half of a warped 1080p frame took the last slice's rolling-shutter correction).
+    plan.invOutHeight = 1.0f / std::max(float(sh), 1.0f);
     plan.maxRollRad = levelling ? maxRoll : outRoomRollRad;
 
     // Initialize identity scaled homography rows.
@@ -1016,8 +1018,16 @@ struct PresentStabilizerWarp {
     bool active = false;
     float cu = 0.5f, cv = 0.5f;  // record window centre (source UV)
     float fu = 1.0f, fv = 1.0f;  // focal length / source width, / source height
+    float scale = 1.0f;          // the zoom in rows, as a sampling scale (1/zoom)
     std::array<float, 9> rows{1.0f, 0.0f, 0.0f, 0.0f, 1.0f, 0.0f, 0.0f, 0.0f, 1.0f};
 };
+// The sampling scale (1/zoom) the idle or live video viewfinder was last shown with, Level horizon's zoom included;
+// -1 = no stabilised viewfinder frame shown yet. Tap-to-focus and face boxes map through it
+// (SessionEngine::previewVideoCropRectLocked).
+inline std::atomic<float>& stabilizerViewfinderScale() noexcept {
+    static std::atomic<float> value{-1.0f};
+    return value;
+}
 // Set and cleared around one present on the render thread.
 inline PresentStabilizerWarp& presentStabilizerWarp() noexcept {
     thread_local PresentStabilizerWarp warp;
