@@ -618,9 +618,13 @@ rawrcam::geometry::SourceCropRect SessionEngine::previewVideoCropRectLocked() co
     // as before (not the 2x reduction).
     const int reach = rawrcam::geometry::stabilizerReachHint().load(std::memory_order_relaxed);
     const bool zooms = reach == 2 || (reach < 0 && !full.reduceCfa);
-    if (engine.enabled() && mirror == 0u && !undistorted && !full.resample && zooms &&
-        rawrcam::geometry::stabilizerZoomInUse(engine.stabZoom()) > 1.0f) {
-        const float z = std::min(rawrcam::geometry::stabilizerZoomInUse(engine.stabZoom()), 1.25f);
+    // The zoom the viewfinder was last shown with (Level horizon's included, up to 1.25x); before any stabilised
+    // frame was shown, the mode's zoom where the take zooms.
+    const float shownScale = rawrcam::geometry::stabilizerViewfinderScale().load(std::memory_order_relaxed);
+    const float zoomIn = shownScale > 0.0f ? 1.0f / std::max(shownScale, 0.5f)
+                                           : (zooms ? rawrcam::geometry::stabilizerZoomInUse(engine.stabZoom()) : 1.0f);
+    if (engine.enabled() && mirror == 0u && !undistorted && !full.resample && zoomIn > 1.0f) {
+        const float z = std::min(zoomIn, 1.25f);
         const uint32_t w = uint32_t(float(scaled.width) / z) & ~1u;
         const uint32_t h = uint32_t(float(scaled.height) / z) & ~1u;
         if (w >= 2 && h >= 2) {

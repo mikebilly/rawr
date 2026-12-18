@@ -246,6 +246,7 @@ bool idleStabilizerWarp(uint32_t rawWidth, uint32_t rawHeight, const rawrcam::vi
     out.cv = plan.centerY / float(rawHeight);
     out.fu = plan.focalPx / float(rawWidth);
     out.fv = plan.focalPx / float(rawHeight);
+    out.scale = plan.subpixel ? plan.scale : 1.0f;  // even crop shifts do not zoom
     if (plan.subpixel) {
         // The middle slice: the screen has no rolling-shutter rows to correct one by one.
         constexpr std::size_t mid = (kStabilizerSlices / 2) * 3;
@@ -1037,6 +1038,11 @@ RawDevelopRecordResult RawDevelopRecorder::record(const RawDevelopRecordInput& i
         (void)idleStabilizerWarp(in.rawWidth, in.rawHeight, recordKept, recordWindow, in.videoCropOutWidth,
                                  in.videoCropOutHeight, stab, in.stabilizeOwnsEngine);
     }
+    // Only for frames shown stabilised or not by the viewfinder's own choice: a recording's frame outside the live
+    // pass (one the encoder refused) leaves it, so the screen's zoom stands.
+    if (in.idleVideoStabilize)
+        rawrcam::geometry::stabilizerViewfinderScale().store(stab.active ? stab.scale : 1.0f,
+                                                             std::memory_order_relaxed);
     monitor_.present(presented, previewCrop.x, previewCrop.y, previewCrop.width, previewCrop.height);
     stab.active = false;
     performance_.markPresentationDone(slot.command, in.slotIndex);
