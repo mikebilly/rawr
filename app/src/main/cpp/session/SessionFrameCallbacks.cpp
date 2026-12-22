@@ -131,6 +131,11 @@ static int64_t steadyClockNowNs() {
 
 bool SessionFrameCallbacks::selectRawrAeLocked(std::uint64_t generation) {
     if (generation == rawrAeCameraGeneration_) return true;
+    // LOFIC's own exposure state belongs to the camera it metered: another camera starts it over. Here, where the
+    // camera changes: postGainFor (the render) switches before updateRawrAe sees the frame.
+    if (loficAe_.primed()) loficAe_.reset();
+    loficPreviewIso_.reset();
+    loficNormal_.reset();
     auto found = std::find_if(rawrAeStash_.begin(), rawrAeStash_.end(),
                               [generation](const auto& e) { return e.first == generation; });
     std::unique_ptr<rawrcam::color::rawr_ae::Controller> next;
@@ -191,12 +196,6 @@ void SessionFrameCallbacks::updateRawrAe(const image_scopes::SceneExposureStatsD
     if (!stats || !(clipLuma > 0.0f) || metadata.loficExposureTransient ||
         (metadata.optimizedStillRequestId && *metadata.optimizedStillRequestId != 0))
         return;
-    // LOFIC's own exposure state belongs to the camera it metered: another camera starts it over.
-    if (generation != rawrAeCameraGeneration_) {
-        if (loficAe_.primed()) loficAe_.reset();
-        loficPreviewIso_.reset();
-        loficNormal_.reset();
-    }
     (void)selectRawrAeLocked(generation);
     const auto exposure = rawrFrameExposure(metadata, context.reportedPerRequest);
     if (!exposure) return;

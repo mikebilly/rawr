@@ -299,6 +299,9 @@ class RawPreviewCoordinator(application: Application) : AutoCloseable {
     fun setOisEnabled(enabled: Boolean) = postNative { native.setOisEnabled(nativeHandle, enabled) }
 
 
+    /** Freezes the zoom the lens on screen shows until the native switch lets go (camera/DigitalZoom.h). */
+    fun holdDigitalZoom() = native.holdDigitalZoom()
+
     /** Semantic UI lens ID only; camera-ID/geometry mapping is native-owned. */
     fun selectLens(lensId: String) {
         // Rawr 17U fork: the old lens stays on screen until the new one streams; its frames keep their zoom (the
@@ -321,7 +324,11 @@ class RawPreviewCoordinator(application: Application) : AutoCloseable {
     }
     // Each lens once in the queue (Seamless, all lenses brings up every other lens in turn).
     private val pendingPrewarm = LinkedHashSet<String>()
-    fun setLensSwitchMode(mode: Int) = native.setLensSwitchMode(mode)
+    fun setLensSwitchMode(mode: Int) {
+        native.setLensSwitchMode(mode)
+        // Lenses over the new limit stop now (the native trim), not at the next zoom: parked, they kept streaming.
+        postNative { if (pendingLens.get() == null) native.prewarmLens(nativeHandle, "") }
+    }
     /** Rawr 17U fork: a lens switch while recording needs a RAW that fills the recording (Open Gate: not the tele). */
     fun videoLensFits(lensId: String): Boolean =
         if (synchronized(this) { closed }) true else native.videoLensFits(nativeHandle, lensId)

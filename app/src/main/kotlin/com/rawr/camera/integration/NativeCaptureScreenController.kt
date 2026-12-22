@@ -545,6 +545,10 @@ class NativeCaptureScreenController(
             if (!coordinator.videoLensFits(lensId)) return
             if (com.rawr.camera.video.FrontPip.enabled && target.isFrontLens()) return
         }
+        // Rawr 17U fork (Dec 22): the old lens's zoom is held before the state names the new lens: the zoom collector
+        // runs inline on that update and sends the new lens's zoom, which the hold (taken after it) froze on the old
+        // lens's frames for the whole switch.
+        coordinator.holdDigitalZoom()
         snapshotPresentation.invalidate()
         // Invalidate pending gestures and acknowledge their clear before the
         // new lens is selected. Older tap snapshots cannot reopen its box.

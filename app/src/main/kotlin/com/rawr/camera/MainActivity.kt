@@ -1036,8 +1036,10 @@ class MainActivity : ComponentActivity() {
             stockZoomSwitchAt = now
             captureViewModel.controller.dispatch(com.rawr.camera.architecture.SelectLens(target.lens.id))
             // The optic left behind goes back to 1x, as the stock camera does: after the switch, so the old lens's
-            // frames don't glide back to 1x before the switch holds them.
-            if (digital) com.rawr.camera.settings.model.DigitalZoomSettings.set(current.lens.id, 1f)
+            // frames don't glide back to 1x before the switch holds them; and only once the switch is taken (a
+            // deferred one, during a burst, or a refused one would show that glide on the lens still in use).
+            if (digital && captureViewModel.controller.state.value.selectedLensId == target.lens.id)
+                com.rawr.camera.settings.model.DigitalZoomSettings.set(current.lens.id, 1f)
         } else if (!switching) {
             stockZoomSwitchTo = null
         }

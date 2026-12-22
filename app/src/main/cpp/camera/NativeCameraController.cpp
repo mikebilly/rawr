@@ -179,6 +179,29 @@ struct NativeCameraController::Impl final : CameraEventSink {
     // closes first: parked, it is dropped first; in use, it retires before the parked lenses close.
     static bool closesFirst(const std::string& lens) { return lens.rfind("Tele", 0) == 0; }
     std::string parkedDropAfterTeardown;  // the retire's prefix, while the lens in use closes before the parked ones
+    // An open tele beside a camera that would close alone (closeBesideLocked): the lens in use or a parked one.
+    bool teleOpenBesideLocked() {
+        if (closesFirst(lensId) && (deviceSession->hasSession() || deviceSession->hasDevice())) return true;
+        for (const auto& p : parked)
+            if (closesFirst(p->lens) && p->session && (p->session->hasSession() || p->session->hasDevice())) return true;
+        return false;
+    }
+    // Instead of closing beside an open tele: paused and kept as a failed parked lens, so the restart that follows
+    // (restartPending) closes it after the tele (dropParkedLocked, finishDeferredParkedDropLocked).
+    void setAsideForRestartLocked(std::unique_ptr<CameraDeviceSession> session,
+                                  std::unique_ptr<CameraRequestPipeline> sessionRequests, const std::string& lens,
+                                  const std::optional<LensRoute>& route) {
+        if (session->hasSession()) (void)session->stopRepeating([this](const std::string& l) { diag(l); });
+        diag("CAMERA_TELE_OPEN_CLOSE_DEFERRED lens=" + lens + " generation=" + std::to_string(session->generation()));
+        auto p = std::make_unique<ParkedLens>();
+        p->session = std::move(session);
+        p->requests = std::move(sessionRequests);
+        p->lens = lens;
+        if (route) p->route = *route;
+        p->failed = true;
+        parked.push_back(std::move(p));
+        restartPending = true;
+    }
     void finishDeferredParkedDropLocked(std::unique_lock<std::mutex>& lock) {
         if (parkedDropAfterTeardown.empty()) return;
         const std::string reason = std::move(parkedDropAfterTeardown);
@@ -491,7 +514,9 @@ struct NativeCameraController::Impl final : CameraEventSink {
             captureChanged.notify_all();
             // An opened device closes beside the lens in use like a session would (a camera closing while another
             // streamed crashed the 17U's provider); closeBesideLocked frees its reader once the device has closed.
-            if (next->hasSession() || next->hasDevice()) {
+            if ((next->hasSession() || next->hasDevice()) && !closesFirst(value) && teleOpenBesideLocked()) {
+                setAsideForRestartLocked(std::move(next), std::move(nextRequests), value, route);
+            } else if (next->hasSession() || next->hasDevice()) {
                 closeBesideLocked(lock, std::move(next), std::move(nextRequests), "CAMERA_OVERLAP_STANDBY",
                                   resumeAfterClose());
                 if (!resumeAfterClose()) restartPending = true;  // prewarmLens or the usual switch restarts it
@@ -681,6 +706,9 @@ struct NativeCameraController::Impl final : CameraEventSink {
             p->rawrAeSensitivity = oldRawrAeSensitivity;
             p->fpsRange = oldFpsRange;
             parked.push_back(std::move(p));
+            retiringSession = nullptr;
+        } else if (!closesFirst(in.fromLens) && teleOpenBesideLocked()) {
+            setAsideForRestartLocked(std::move(old), std::move(oldRequests), in.fromLens, oldRoute);
             retiringSession = nullptr;
         } else {
             // Not parked (it failed to promote, or parking is off): it closes beside the new lens, which pauses, then
@@ -875,6 +903,7 @@ struct NativeCameraController::Impl final : CameraEventSink {
             restartCurrentLensLocked(lock, "CAMERA_PARKED_MODE_TRIM");
             return;
         }
+        if (value.empty()) return;  // only the trim (the Lens switch setting changed)
         if (lensSwitchMode() < 2 || value == lensId || !active || starting || shutDown) return;
         if (const ParkedLens* p = parkedLens(value); !p || p->failed) {
             if (!overlapLensSwitchLocked(lock, value, /*prewarmOnly=*/true)) {
