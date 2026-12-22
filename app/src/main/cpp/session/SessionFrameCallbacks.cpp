@@ -368,7 +368,8 @@ float SessionFrameCallbacks::postGainFor(const rawrcam::metadata::FrameMetadataS
         if (const std::uint64_t generation =
                 metadata.cameraContext ? metadata.cameraContext->cameraContextGeneration : 0;
             generation != 0 && generation != rawrAeCameraGeneration_) {
-            if (tagged) {
+            // Nor does a frame from a lens that is not the one in use (an untagged ZSL reference finishing late).
+            if (tagged || (context.generation != 0 && generation != context.generation)) {
                 otherLens = true;
             } else {
                 (void)selectRawrAeLocked(generation);

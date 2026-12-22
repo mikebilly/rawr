@@ -43,9 +43,14 @@ inline void snapDigitalZoom() {
 // picked, but the old lens stays on screen until the next one streams (NativeCameraController's seamless switch):
 // its frames keep the zoom they had. Let go when the switch is done (snapping to the new lens's zoom); a hold older
 // than 2.5 s is ignored, whatever happened to the switch.
+// Dec 22: one hold, many taps. A second lens picked while the first switch runs keeps the hold (the lens on screen
+// has not changed); each tap is numbered, and a switch lets go only if no tap came after its own. An earlier one
+// instead moves the hold to the zoom of the lens it brought in: the setting as the next tap found it.
 struct DigitalZoomHold {
     std::atomic<float> zoom{0.0f};
     std::atomic<std::int64_t> sinceNs{0};
+    std::atomic<std::uint32_t> taps{0};
+    std::atomic<float> settingAtTap[8]{};
 };
 inline DigitalZoomHold& digitalZoomHold() {
     static DigitalZoomHold hold;
@@ -57,16 +62,29 @@ inline std::int64_t digitalZoomNowNs() {
     return std::int64_t(now.tv_sec) * 1'000'000'000 + now.tv_nsec;
 }
 inline float currentDigitalZoom();
+inline std::uint32_t digitalZoomHoldTaps() { return digitalZoomHold().taps.load(std::memory_order_acquire); }
 inline void holdDigitalZoom() {
     auto& h = digitalZoomHold();
-    if (h.zoom.load(std::memory_order_acquire) > 0.0f &&
-        digitalZoomNowNs() - h.sinceNs.load(std::memory_order_relaxed) < 2'500'000'000) return;  // already held
-    const float z = currentDigitalZoom();
+    const float z = currentDigitalZoom();  // the held one while held
+    const std::uint32_t tap = h.taps.load(std::memory_order_relaxed) + 1;
+    h.settingAtTap[tap & 7u].store(digitalZoomSetting().load(std::memory_order_relaxed), std::memory_order_relaxed);
     h.sinceNs.store(digitalZoomNowNs(), std::memory_order_relaxed);
     h.zoom.store(z, std::memory_order_release);
+    h.taps.store(tap, std::memory_order_release);
 }
-inline void releaseDigitalZoomHold() {
-    if (digitalZoomHold().zoom.exchange(0.0f, std::memory_order_acq_rel) > 0.0f) snapDigitalZoom();
+// tap: digitalZoomHoldTaps() as the switch began.
+inline void releaseDigitalZoomHold(std::uint32_t tap) {
+    auto& h = digitalZoomHold();
+    const std::uint32_t now = h.taps.load(std::memory_order_acquire);
+    if (now != tap && now - tap < 8u) {
+        if (h.zoom.load(std::memory_order_acquire) > 0.0f) {
+            const float next = h.settingAtTap[(tap + 1u) & 7u].load(std::memory_order_relaxed);
+            h.zoom.store(std::clamp(next, 1.0f, kDigitalZoomMax), std::memory_order_release);
+            h.sinceNs.store(digitalZoomNowNs(), std::memory_order_relaxed);
+        }
+        return;
+    }
+    if (h.zoom.exchange(0.0f, std::memory_order_acq_rel) > 0.0f) snapDigitalZoom();
 }
 inline float currentDigitalZoom() {
     if (const float held = digitalZoomHold().zoom.load(std::memory_order_acquire);

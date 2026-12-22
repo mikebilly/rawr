@@ -178,6 +178,7 @@ struct NativeCameraController::Impl final : CameraEventSink {
     // ~12 closes; the tele's own close beside the others never did, 0 of 5). Whenever lenses close together, the tele
     // closes first: parked, it is dropped first; in use, it retires before the parked lenses close.
     static bool closesFirst(const std::string& lens) { return lens.rfind("Tele", 0) == 0; }
+    uint32_t zoomHoldTap = 0;  // setLens's tap, for the swap's release (DigitalZoom.h)
     std::string parkedDropAfterTeardown;  // the retire's prefix, while the lens in use closes before the parked ones
     // An open tele beside a camera that would close alone (closeBesideLocked): the lens in use or a parked one.
     bool teleOpenBesideLocked() {
@@ -684,7 +685,7 @@ struct NativeCameraController::Impl final : CameraEventSink {
             promoted = configured && callbacks.promoteStandbyRawWindow(newGeneration);
         } catch (...) {
         }
-        releaseDigitalZoomHold();
+        releaseDigitalZoomHold(zoomHoldTap);
         lock.lock();
         const int64_t swappedAt = monotonicMs();
         // The tele's optical zoom as it is now (it may have changed while the lens was parked).
@@ -924,10 +925,14 @@ struct NativeCameraController::Impl final : CameraEventSink {
     void setLens(const std::string& value) {
         // Rawr 17U fork: the app holds the frames' digital zoom from the tap (RawPreviewCoordinator.selectLens) so the
         // old lens does not jump to the new one's zoom while it is still on screen; let go once this lens is in.
+        // The tap this switch answers (a later one keeps the hold: DigitalZoom.h).
+        const uint32_t tap = digitalZoomHoldTaps();
         struct ZoomHoldRelease {
-            ~ZoomHoldRelease() { releaseDigitalZoomHold(); }
-        } zoomHoldRelease;
+            uint32_t tap;
+            ~ZoomHoldRelease() { releaseDigitalZoomHold(tap); }
+        } zoomHoldRelease{tap};
         std::unique_lock<std::mutex> lock(mutex);
+        zoomHoldTap = tap;
         if (lensId == value) return;
         startLadder.resetGivenUp();
         clearSelectRetryLocked();

@@ -213,6 +213,17 @@ class MainActivity : ComponentActivity() {
                 refreshAutoTrigger()
             }
         }
+        // Rawr 17U fork (Dec 22): a grip-lever switch deferred (a burst running) resets the optic it left once it
+        // actually changes lens.
+        lifecycleScope.launch {
+            captureViewModel.controller.state.map { it.selectedLensId }.distinctUntilChanged().collect { lens ->
+                val left = stockZoomResetLens ?: return@collect
+                if (lens != left) {
+                    stockZoomResetLens = null
+                    com.rawr.camera.settings.model.DigitalZoomSettings.set(left, 1f)
+                }
+            }
+        }
         lifecycleScope.launch {
             com.rawr.camera.night.NightSettings.modeOn.collect { refreshAutoTrigger() }
         }
@@ -878,6 +889,7 @@ class MainActivity : ComponentActivity() {
     private var stockZoom = 0.0
     private var stockZoomAt = 0L
     private var stockZoomSwitchTo: String? = null
+    private var stockZoomResetLens: String? = null  // the optic to set back to 1x once a deferred switch is taken
     private var stockZoomSwitchAt = 0L
     private var stockZoomPrewarm: String? = null
     private var stockZoomPrewarmAt = 0L
@@ -1038,8 +1050,14 @@ class MainActivity : ComponentActivity() {
             // The optic left behind goes back to 1x, as the stock camera does: after the switch, so the old lens's
             // frames don't glide back to 1x before the switch holds them; and only once the switch is taken (a
             // deferred one, during a burst, or a refused one would show that glide on the lens still in use).
-            if (digital && captureViewModel.controller.state.value.selectedLensId == target.lens.id)
-                com.rawr.camera.settings.model.DigitalZoomSettings.set(current.lens.id, 1f)
+            if (captureViewModel.controller.state.value.selectedLensId == target.lens.id) {
+                if (digital) com.rawr.camera.settings.model.DigitalZoomSettings.set(current.lens.id, 1f)
+            } else {
+                // Not taken yet (deferred while a burst runs, or refused): the lever keeps driving the lens in use,
+                // and the one left goes back to 1x when the switch does happen (collector above).
+                stockZoomSwitchTo = null
+                if (digital) stockZoomResetLens = current.lens.id
+            }
         } else if (!switching) {
             stockZoomSwitchTo = null
         }
