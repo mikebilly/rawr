@@ -268,7 +268,12 @@ class MainActivity : ComponentActivity() {
                         val state = captureViewModel.controller.state.value
                         val now = android.os.SystemClock.uptimeMillis()
                         val lastActive = maxOf(lastInteractionAt, stockZoomAt, loopStart)
-                        if (!recording && now - lastActive > PARKED_IDLE_MS) {
+                        // Nobody touching is not idle while the camera shoots by itself (INTERVAL, AUTO TRIGGER, a
+                        // timer, a capture still being taken).
+                        val shooting = com.rawr.camera.burst.BurstDrive.run.value != null ||
+                            autoTriggerJob?.isActive == true || state.selfTimerRemainingMs != null ||
+                            state.pendingCaptures.isNotEmpty()
+                        if (!recording && !shooting && now - lastActive > PARKED_IDLE_MS) {
                             if (!idleParked) {
                                 idleParked = true
                                 captureViewModel.controller.dispatch(com.rawr.camera.architecture.PrewarmLens(PARKED_IDLE_LENS))
@@ -1068,7 +1073,8 @@ class MainActivity : ComponentActivity() {
             if (next != null && (next.lens.id != stockZoomPrewarm || now - stockZoomPrewarmAt > 1000)) {
                 stockZoomPrewarm = next.lens.id
                 stockZoomPrewarmAt = now
-                captureViewModel.controller.dispatch(com.rawr.camera.architecture.PrewarmLens(next.lens.id))
+                // '+': the zoom is heading there; in Video (one lens parks) it may replace the parked one (native).
+                captureViewModel.controller.dispatch(com.rawr.camera.architecture.PrewarmLens("+" + next.lens.id))
             }
         }
         if (target.lens.id != current.lens.id) {

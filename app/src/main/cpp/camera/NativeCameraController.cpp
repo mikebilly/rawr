@@ -179,6 +179,12 @@ struct NativeCameraController::Impl final : CameraEventSink {
     // ~12 closes; the tele's own close beside the others never did, 0 of 5). Whenever lenses close together, the tele
     // closes first: parked, it is dropped first; in use, it retires before the parked lenses close.
     static bool closesFirst(const std::string& lens) { return lens.rfind("Tele", 0) == 0; }
+    // A capture or its preparation under way: no lens restarts for power (CAMERA_PARKED_IDLE / _SWAP).
+    bool captureBusyLocked() {
+        return fullSizeSequence.busy() || photoSessionBusyLocked() || deviceSession->photoSessionOpen() ||
+               deviceSession->viewfinderSessionDown() || deviceSession->monitorConfigured() || fullSizeRestorePending ||
+               fullSizeRestoreInProgress || retainFullSizeFocus || preparingFocus;
+    }
     uint32_t zoomHoldTap = 0;  // setLens's tap, for the swap's release (DigitalZoom.h)
     std::string parkedDropAfterTeardown;  // the retire's prefix, while the lens in use closes before the parked ones
     // An open tele beside a camera that would close alone (closeBesideLocked): the lens in use or a parked one.
@@ -420,7 +426,10 @@ struct NativeCameraController::Impl final : CameraEventSink {
     static constexpr std::chrono::milliseconds kOverlapSettleWait{350};
     static constexpr std::chrono::milliseconds kOverlapMaxWait{1200};
     // prewarmOnly: the next lens is brought up and parked, not swapped in (prewarmLens: the zoom nears it).
-    bool overlapLensSwitchLocked(std::unique_lock<std::mutex>& lock, const std::string& value, bool prewarmOnly = false) {
+    // swapParked: a prewarm from the zoom nearing this lens (MainActivity sends it with a '+'): in Video, where one
+    // lens parks, it may replace the parked one.
+    bool overlapLensSwitchLocked(std::unique_lock<std::mutex>& lock, const std::string& value, bool prewarmOnly = false,
+                                 bool swapParked = false) {
         const auto diagFn = [this](const std::string& line) { diag(line); };
         const auto skip = [&](const char* reason) {
             diag(std::string(prewarmOnly ? "CAMERA_PREWARM_SKIP" : "CAMERA_OVERLAP_SWITCH_SKIP") + " from=" + lensId +
@@ -463,7 +472,18 @@ struct NativeCameraController::Impl final : CameraEventSink {
             // Two lenses run at most. On the 17U a lens that ran beside one that closed must restart too (resuming
             // it crashed the provider ~0.2 s later, Dec 15): the usual switch restarts everything. A prewarm leaves
             // the parked lens be. `debug.rawr.close_resume 1`: close the parked lens and resume (test).
-            if (!resumeAfterClose()) return skip(prewarmOnly ? "parked_full" : "third_lens");
+            if (!resumeAfterClose()) {
+                // Rawr 17U fork (Dec 22): one lens parks in Video; the zoom heading the other way asks for the other
+                // neighbour. Not recording and nothing being shot, the lens in use restarts alone (dropping the
+                // parked one, the way a closing lens must) and the next prewarm parks the one asked for; recording,
+                // that lens comes by the usual switch.
+                if (prewarmOnly && swapParked && cadencePolicy.videoMode() && !cadencePolicy.recording() &&
+                    !captureBusyLocked()) {
+                    restartCurrentLensLocked(lock, "CAMERA_PARKED_SWAP");
+                    return false;
+                }
+                return skip(prewarmOnly ? "parked_full" : "third_lens");
+            }
             const std::string before = lensId;
             dropParkedLocked(lock, prewarmOnly ? "prewarm" : "third_lens", /*resume=*/true);
             if (!active || shutDown || lensId != before || !deviceSession->hasSession()) return skip("state");
@@ -896,7 +916,9 @@ struct NativeCameraController::Impl final : CameraEventSink {
 
     // The zoom nears another lens (the dial or the grip lever): bring it up beside the one in use, parked, so the
     // switch to it is only the swap. Same camera worker as setLens, so never during a switch.
-    void prewarmLens(const std::string& value) {
+    void prewarmLens(const std::string& asked) {
+        const bool approach = !asked.empty() && asked[0] == '+';
+        const std::string value = approach ? asked.substr(1) : asked;
         std::unique_lock<std::mutex> lock(mutex);
         // The Lens switch setting lowered (Classic, or two lenses after all): the lenses over the new limit stop now,
         // not at the next switch. The lens in use restarts alone (a lens closing beside it crashed the provider).
@@ -909,13 +931,14 @@ struct NativeCameraController::Impl final : CameraEventSink {
         // Rawr 17U fork (Dec 22, power): the app is idle (MainActivity, a minute without a touch or a zoom): the
         // parked lenses stop, through the restart a closing lens needs. Never while recording (a gap in the file).
         if (value == "-idle") {
-            if (!parked.empty() && active && !starting && !shutDown && !cadencePolicy.recording())
+            if (!parked.empty() && active && !starting && !shutDown && !cadencePolicy.recording() &&
+                !captureBusyLocked())
                 restartCurrentLensLocked(lock, "CAMERA_PARKED_IDLE");
             return;
         }
         if (lensSwitchMode() < 2 || value == lensId || !active || starting || shutDown) return;
         if (const ParkedLens* p = parkedLens(value); !p || p->failed) {
-            if (!overlapLensSwitchLocked(lock, value, /*prewarmOnly=*/true)) {
+            if (!overlapLensSwitchLocked(lock, value, /*prewarmOnly=*/true, /*swapParked=*/approach)) {
                 if (restartPending) restartCurrentLensLocked(lock, "CAMERA_PREWARM_RESTART");
                 return;
             }
