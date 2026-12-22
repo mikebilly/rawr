@@ -246,12 +246,15 @@ class MainActivity : ComponentActivity() {
                     com.rawr.camera.settings.model.LensSwitchSettings.mode,
                     captureViewModel.recording.state.map { it.recording }.distinctUntilChanged()
                 ) { lens, mode, recording -> Triple(lens, mode, recording) }.collectLatest { (_, mode, recording) ->
-                    if (mode != com.rawr.camera.settings.model.LensSwitchSettings.Mode.KeepAll) {
+                    val keepAll = mode == com.rawr.camera.settings.model.LensSwitchSettings.Mode.KeepAll
+                    if (!keepAll) {
                         // A lower setting stops the lenses over its limit (native prewarmLens trims first).
                         captureViewModel.controller.dispatch(
                             com.rawr.camera.architecture.PrewarmLens(captureViewModel.controller.state.value.selectedLensId)
                         )
-                        return@collectLatest
+                        // Classic parks nothing; "Seamless, two lenses" keeps the lens a switch left: the idle stop
+                        // below covers it too (Dec 23 audit: it streamed until the next restart).
+                        if (mode == com.rawr.camera.settings.model.LensSwitchSettings.Mode.Classic) return@collectLatest
                     }
                     // Again every 2 s: a restart the app does not see (a frame-rate change restarts the lens in use
                     // alone) closes the others. While recording too, or every first switch of it opens a lens (a
@@ -264,6 +267,7 @@ class MainActivity : ComponentActivity() {
                     kotlinx.coroutines.delay(1500)
                     val loopStart = android.os.SystemClock.uptimeMillis()
                     var idleParked = false
+                    var trimmed = false
                     while (true) {
                         val state = captureViewModel.controller.state.value
                         val now = android.os.SystemClock.uptimeMillis()
@@ -283,6 +287,21 @@ class MainActivity : ComponentActivity() {
                         }
                         idleParked = false
                         val optics = stockZoomOptics(state)
+                        // Dec 23 audit: no rear lens runs beside the front camera (selected, or the PIP/DUAL one the
+                        // native side cannot see: its closes would break the close-ordering rules). They stop once.
+                        if (com.rawr.camera.video.FrontPip.enabled || optics.none { it.lens.id == state.selectedLensId }) {
+                            if (!trimmed) {
+                                trimmed = true
+                                captureViewModel.controller.dispatch(com.rawr.camera.architecture.PrewarmLens(PARKED_IDLE_LENS))
+                            }
+                            kotlinx.coroutines.delay(1000)
+                            continue
+                        }
+                        trimmed = false
+                        if (!keepAll) {
+                            kotlinx.coroutines.delay(1000)
+                            continue
+                        }
                         val fits = !recording || optics.size <= 1
                         val others = optics.filter { it.lens.id != state.selectedLensId && (fits || stockZoomFits(it.lens.id)) }
                         val wanted = if (state.captureMode != CaptureMode.Video || others.size <= 1) others else {
@@ -1066,7 +1085,7 @@ class MainActivity : ComponentActivity() {
         }
         // Rawr 17U fork: the zoom nears the next optic in the way it moves: that lens may start early, so the switch
         // to it is instant (Settings > Capture > Lens switch: keep last lens). Within 30% of its switch point.
-        if (!recording && factor != 1.0) {
+        if (!recording && factor != 1.0 && !com.rawr.camera.video.FrontPip.enabled) {
             val at = optics.indexOf(target)
             val next = if (factor > 1.0) optics.getOrNull(at + 1)?.takeIf { zoom >= it.base * 0.7 }
                 else optics.getOrNull(at - 1)?.takeIf { zoom <= target.base * 1.4 }
