@@ -1027,11 +1027,17 @@ class MainActivity : ComponentActivity() {
             }
         }
         if (target.lens.id != current.lens.id) {
-            // The optic left behind goes back to 1x, as the stock camera does.
-            if (digital) com.rawr.camera.settings.model.DigitalZoomSettings.set(current.lens.id, 1f)
+            // The next lens's zoom is in place before the lens changes: selected first, its first frames took the zoom
+            // it was left with (1x: the 0.6x lens's whole width), then glided in to this one, a zoom out-in on every
+            // switch (Dec 22 video, 4K60: x0.60 at the switch, then +20% over ~100 ms).
+            // (The zoom collector runs inline on Main.immediate: each of these steps reaches the native side at once.)
+            if (digital) com.rawr.camera.settings.model.DigitalZoomSettings.set(target.lens.id, rest.toFloat())
             stockZoomSwitchTo = target.lens.id
             stockZoomSwitchAt = now
             captureViewModel.controller.dispatch(com.rawr.camera.architecture.SelectLens(target.lens.id))
+            // The optic left behind goes back to 1x, as the stock camera does: after the switch, so the old lens's
+            // frames don't glide back to 1x before the switch holds them.
+            if (digital) com.rawr.camera.settings.model.DigitalZoomSettings.set(current.lens.id, 1f)
         } else if (!switching) {
             stockZoomSwitchTo = null
         }
