@@ -200,6 +200,7 @@ void VideoDemosaic::setLiveZoom(float zoom) noexcept {
     if (zoom < kBaseSnap) zoom = 1.0f;
     const VideoSourceRect window = videoZoomRect(base_, std::clamp(zoom, 1.0f, 28.1f));
     if (window.width == 0 || window.height == 0 || window.width > base_.width || window.height > base_.height) return;
+    liveZoomFactor_ = window.width == base_.width ? 1.0f : std::clamp(zoom, 1.0f, 28.1f);
     cropX_ = window.x;
     cropY_ = window.y;
     sourceWidth_ = window.width;

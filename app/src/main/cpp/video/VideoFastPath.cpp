@@ -532,6 +532,10 @@ void VideoFastPath::record(VkCommandBuffer command, uint32_t frameSlot, const Vi
             warpedPipeline = turnPipeline_;
     }
     const bool turned = warpedPipeline != VK_NULL_HANDLE;
+    // Rawr 17U fork (Dec 22): a recording that follows the zoom renders from its whole record area; a zoom window is
+    // the plan's homography (VideoRecorder's zoom plan), not a moved crop.
+    const uint32_t fastCropX = geometry.liveZoom() ? geometry.baseRect().x : geometry.cropX();
+    const uint32_t fastCropY = geometry.liveZoom() ? geometry.baseRect().y : geometry.cropY();
     const int32_t cropShiftX = (warp != nullptr && warp->active && !turned) ? (warp->evenShiftX & ~1) : 0;
     const int32_t cropShiftY = (warp != nullptr && warp->active && !turned) ? (warp->evenShiftY & ~1) : 0;
     if (turned) {
@@ -543,8 +547,8 @@ void VideoFastPath::record(VkCommandBuffer command, uint32_t frameSlot, const Vi
             for (std::size_t c = 0; c < 4; ++c) params.warpRows[r][c] = warp->warpRows[r][c];
     } else {
         // Identity (unused by the regular pass).
-        params.warp[0] = float(geometry.cropX()) + 0.5f * float(half_ ? 2u * width_ : width_);
-        params.warp[1] = float(geometry.cropY()) + 0.5f * float(half_ ? 2u * height_ : height_);
+        params.warp[0] = float(fastCropX) + 0.5f * float(half_ ? 2u * width_ : width_);
+        params.warp[1] = float(fastCropY) + 0.5f * float(half_ ? 2u * height_ : height_);
         params.warp[2] = 1.0f;
         params.warp[3] = 1.0f / float(std::max(1u, half_ ? 2u * height_ : height_));
         for (std::size_t k = 0; k < 5; ++k) {
@@ -606,8 +610,8 @@ void VideoFastPath::record(VkCommandBuffer command, uint32_t frameSlot, const Vi
     push.outWidth = sourceWidth;
     push.outHeight = sourceHeight;
     // The caller keeps the shifted crop, or the warped window, inside the margin.
-    push.cropX = uint32_t(int32_t(geometry.cropX()) + cropShiftX);
-    push.cropY = uint32_t(int32_t(geometry.cropY()) + cropShiftY);
+    push.cropX = uint32_t(int32_t(fastCropX) + cropShiftX);
+    push.cropY = uint32_t(int32_t(fastCropY) + cropShiftY);
     push.pattern = frame.cfa;
     push.stridePixels = frame.rawStridePixels;
     push.bufferEnabled = useBuffer ? 1u : 0u;
@@ -655,8 +659,8 @@ void VideoFastPath::record(VkCommandBuffer command, uint32_t frameSlot, const Vi
             meterPush.stridePixels = meterFrame->rawStridePixels;
             meterPush.bufferEnabled = 1u;
             // The stabiliser's crop shift belongs to the rendered frame, not this one.
-            meterPush.cropX = geometry.cropX();
-            meterPush.cropY = geometry.cropY();
+            meterPush.cropX = fastCropX;
+            meterPush.cropY = fastCropY;
             meteredLive_ = true;
         }
         vkUpdateDescriptorSets(device_, uint32_t(meterWrites.size()), meterWrites.data(), 0, nullptr);

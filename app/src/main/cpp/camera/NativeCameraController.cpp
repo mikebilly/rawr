@@ -167,11 +167,12 @@ struct NativeCameraController::Impl final : CameraEventSink {
     };
     std::vector<std::unique_ptr<ParkedLens>> parked;
     std::optional<double> opticalZoomCode;  // the tele's optics position, for every session of it
-    // Rawr 17U fork (Dec 22): in Video at 60 fps every parked lens streams full RAW at 60 fps too; three at once heated
-    // the 17U (CPU 77-90 C) and each reader missed 18-39 sensor frames in 2 s while recording 4K60. One lens parks there.
+    // Rawr 17U fork (Dec 22): in Video every parked lens streams full RAW at the video's rate too; three at once at
+    // 60 fps heated the 17U (CPU 77-90 C) and each reader missed 18-39 sensor frames in 2 s while recording 4K60. One
+    // lens parks in Video (at 30 fps too: ~0.75 GB/s of RAW each), the neighbour the zoom moves toward (MainActivity).
+    // Not tied to recording itself: the limit changing at REC would trim, and a trim restarts the lens in use.
     size_t maxParked() const {
-        const bool fastVideo = cadencePolicy.videoMode() && cadencePolicy.videoFps() >= 50;
-        return lensSwitchMode() >= 3 && !fastVideo ? 2 : 1;
+        return lensSwitchMode() >= 3 && !cadencePolicy.videoMode() ? 2 : 1;
     }
     // Rawr 17U fork (Dec 22): on the 17U the tele's pipeline runs Xiaomi's scene segmentation (CamX TrackerNode,
     // libLMSceneSeg_SOT), and another camera closing while the tele was open crashed the provider there (SIGSEGV, 4 of
@@ -905,6 +906,13 @@ struct NativeCameraController::Impl final : CameraEventSink {
             return;
         }
         if (value.empty()) return;  // only the trim (the Lens switch setting changed)
+        // Rawr 17U fork (Dec 22, power): the app is idle (MainActivity, a minute without a touch or a zoom): the
+        // parked lenses stop, through the restart a closing lens needs. Never while recording (a gap in the file).
+        if (value == "-idle") {
+            if (!parked.empty() && active && !starting && !shutDown && !cadencePolicy.recording())
+                restartCurrentLensLocked(lock, "CAMERA_PARKED_IDLE");
+            return;
+        }
         if (lensSwitchMode() < 2 || value == lensId || !active || starting || shutDown) return;
         if (const ParkedLens* p = parkedLens(value); !p || p->failed) {
             if (!overlapLensSwitchLocked(lock, value, /*prewarmOnly=*/true)) {

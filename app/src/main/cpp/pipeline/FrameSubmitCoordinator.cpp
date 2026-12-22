@@ -1,3 +1,4 @@
+#include "video/VideoPathState.h"
 #include "pipeline/BracketPreview.h"
 #include "capture/single/AutoTrigger.h"
 #include "pipeline/FrameSubmitCoordinator.h"
@@ -1985,6 +1986,18 @@ bool FrameSubmitCoordinator::submitAhb(uint64_t timestampNs, rawrcam::imaging::R
                      (unsigned long long)r.submitFail, (unsigned long long)r.geometry,
                      (long long)lookaheadBuildMs_, startDiagLine_.c_str());
             }
+        }
+        // Rawr 17U fork (Dec 22): the reasons for the whole recording, every 2 s (running totals; only the first
+        // 1.5 s were logged, so ~280 render-loop drops in a 4K60 take could not be told apart).
+        if (startDiagDone_ && wallNs - dropDiagNs_ > 2'000'000'000) {
+            dropDiagNs_ = wallNs;
+            const auto& r = videoDropReasons_;
+            LOGI("VIDEO_DROP_REASONS noSlot=%llu encoderBusy=%llu presentFail=%llu pairer=%llu stale=%llu "
+                 "submitFail=%llu geometry=%llu submitted=%llu path=%s",
+                 (unsigned long long)r.noSlot, (unsigned long long)r.encoderBusy, (unsigned long long)r.presentFail,
+                 (unsigned long long)r.pairer, (unsigned long long)r.stale, (unsigned long long)r.submitFail,
+                 (unsigned long long)r.geometry, (unsigned long long)videoSubmitted_,
+                 rawrcam::video::videoPathState().load(std::memory_order_relaxed));
         }
     }
     const SubmitParams params{timestampNs, ahb, acquireFenceFd, &lease,    black,

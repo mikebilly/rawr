@@ -256,12 +256,37 @@ class MainActivity : ComponentActivity() {
                     // Again every 2 s: a restart the app does not see (a frame-rate change restarts the lens in use
                     // alone) closes the others. While recording too, or every first switch of it opens a lens (a
                     // click in the file). A lens already running costs nothing.
+                    // Rawr 17U fork (Dec 22, power): a parked lens streams full RAW (~0.75-1.5 GB/s, its own ISP, 3A,
+                    // segmentation) and nothing stopped it. Idle for a minute (no touch, no zoom, not recording), the
+                    // lens in use restarts alone (CAMERA_PARKED_IDLE) and the loop waits; the next touch brings
+                    // them back (~0.45 s; the zoom's approach prewarm too). In Video one lens parks (native
+                    // maxParked): the neighbour the zoom last moved toward.
                     kotlinx.coroutines.delay(1500)
+                    val loopStart = android.os.SystemClock.uptimeMillis()
+                    var idleParked = false
                     while (true) {
                         val state = captureViewModel.controller.state.value
+                        val now = android.os.SystemClock.uptimeMillis()
+                        val lastActive = maxOf(lastInteractionAt, stockZoomAt, loopStart)
+                        if (!recording && now - lastActive > PARKED_IDLE_MS) {
+                            if (!idleParked) {
+                                idleParked = true
+                                captureViewModel.controller.dispatch(com.rawr.camera.architecture.PrewarmLens(PARKED_IDLE_LENS))
+                            }
+                            kotlinx.coroutines.delay(1000)
+                            continue
+                        }
+                        idleParked = false
                         val optics = stockZoomOptics(state)
                         val fits = !recording || optics.size <= 1
-                        optics.filter { it.lens.id != state.selectedLensId && (fits || stockZoomFits(it.lens.id)) }.forEach {
+                        val others = optics.filter { it.lens.id != state.selectedLensId && (fits || stockZoomFits(it.lens.id)) }
+                        val wanted = if (state.captureMode != CaptureMode.Video || others.size <= 1) others else {
+                            val at = optics.indexOfFirst { it.lens.id == state.selectedLensId }
+                            val toward = optics.getOrNull(at + stockZoomDirection)?.takeIf { it in others }
+                                ?: optics.getOrNull(at - stockZoomDirection)?.takeIf { it in others }
+                            listOfNotNull(toward ?: others.firstOrNull())
+                        }
+                        wanted.forEach {
                             captureViewModel.controller.dispatch(com.rawr.camera.architecture.PrewarmLens(it.lens.id))
                         }
                         kotlinx.coroutines.delay(2000)
@@ -888,6 +913,13 @@ class MainActivity : ComponentActivity() {
     // off, or RAW video) only the lens changes and the tele's optics move. While recording the lens stays.
     private var stockZoom = 0.0
     private var stockZoomAt = 0L
+    private var stockZoomDirection = 1  // +1 toward the tele, -1 toward the wide: the way the zoom last moved
+    @Volatile private var lastInteractionAt = 0L
+
+    override fun onUserInteraction() {
+        super.onUserInteraction()
+        lastInteractionAt = android.os.SystemClock.uptimeMillis()
+    }
     private var stockZoomSwitchTo: String? = null
     private var stockZoomResetLens: String? = null  // the optic to set back to 1x once a deferred switch is taken
     private var stockZoomSwitchAt = 0L
@@ -1017,6 +1049,7 @@ class MainActivity : ComponentActivity() {
         val zoom = (from * factor).coerceIn(low, high)
         stockZoom = zoom
         stockZoomAt = now
+        if (factor != 1.0) stockZoomDirection = if (factor > 1.0) 1 else -1
         val target = if (pinned) current else optics.lastOrNull { it.base <= zoom * 1.0001 } ?: optics.first()
         var rest = zoom / target.base
         if (target.movable) {
@@ -1275,6 +1308,9 @@ class MainActivity : ComponentActivity() {
         // Zoom like the stock camera: 2% per lever repeat (60 ms: 0.6x to 4.3x in about 6 s held), 6% per dial click.
         const val STOCK_ZOOM_STEP = 1.02
         const val STOCK_ZOOM_CLICK = 1.06
+        // Parked lenses stop after this long without a touch or a zoom (not while recording).
+        const val PARKED_IDLE_MS = 60_000L
+        const val PARKED_IDLE_LENS = "-idle"  // native NativeCameraController.prewarmLens: stop the parked lenses
         const val EXTRA_CAMERA_ROUTE = "camera_route"
         const val EXTRA_DIAGNOSTIC_MODE = "diagnostic_mode"
         const val EXTRA_CPU_RAW_COPY_PROBE_FRAMES = "cpu_raw_copy_probe_frames"

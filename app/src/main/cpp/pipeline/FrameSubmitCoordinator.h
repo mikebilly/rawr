@@ -406,6 +406,7 @@ class FrameSubmitCoordinator final {
     void drainThumbnails() noexcept;
     // VIDEO_START_DIAG (submit): the first 1.5 s of each recording.
     int64_t startDiagRecording_ = -1, startDiagBeginNs_ = 0, startDiagLastNs_ = 0, lookaheadBuildMs_ = -1;
+    int64_t dropDiagNs_ = 0;  // Rawr 17U fork: VIDEO_DROP_REASONS every 2 s while recording
     bool startDiagDone_ = true;
     std::string startDiagLine_;
     // RAW16 through GLES when the driver's Vulkan refuses the camera buffer (vulkan/GlesRawBridge.h).
