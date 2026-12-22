@@ -290,7 +290,7 @@ class MainActivity : ComponentActivity() {
                         // native side cannot see: its closes would break the close-ordering rules). They stop once.
                         // Asked again every second: native refuses it while recording or shooting (nothing parked:
                         // a no-op), and maxParked is 0 while PIP / DUAL runs, so a switch parks nothing there.
-                        if (com.rawr.camera.video.FrontPip.enabled || optics.none { it.lens.id == state.selectedLensId }) {
+                        if (frontPipRunning(state) || optics.none { it.lens.id == state.selectedLensId }) {
                             captureViewModel.controller.dispatch(com.rawr.camera.architecture.PrewarmLens(PARKED_IDLE_LENS))
                             kotlinx.coroutines.delay(1000)
                             continue
@@ -937,6 +937,12 @@ class MainActivity : ComponentActivity() {
     private var stockZoomDirection = 1  // +1 toward the tele, -1 toward the wide: the way the zoom last moved
     @Volatile private var lastInteractionAt = 0L
 
+    // The front PIP / DUAL camera actually runs: the setting on, in Video with a non-RAW codec (CaptureViewfinder,
+    // FrontPipOverlay). The setting alone left on in Photo restarted the camera after every switch (Dec 23 review).
+    private fun frontPipRunning(state: com.rawr.camera.model.CaptureUiState): Boolean =
+        com.rawr.camera.video.FrontPip.enabled && state.captureMode == CaptureMode.Video &&
+            com.rawr.camera.video.VideoCodecSettings.codec != com.rawr.camera.video.VideoCodecSettings.Codec.Raw
+
     override fun onUserInteraction() {
         super.onUserInteraction()
         lastInteractionAt = android.os.SystemClock.uptimeMillis()
@@ -1082,7 +1088,7 @@ class MainActivity : ComponentActivity() {
         }
         // Rawr 17U fork: the zoom nears the next optic in the way it moves: that lens may start early, so the switch
         // to it is instant (Settings > Capture > Lens switch: keep last lens). Within 30% of its switch point.
-        if (!recording && factor != 1.0 && !com.rawr.camera.video.FrontPip.enabled) {
+        if (!recording && factor != 1.0 && !frontPipRunning(state)) {
             val at = optics.indexOf(target)
             val next = if (factor > 1.0) optics.getOrNull(at + 1)?.takeIf { zoom >= it.base * 0.7 }
                 else optics.getOrNull(at - 1)?.takeIf { zoom <= target.base * 1.4 }

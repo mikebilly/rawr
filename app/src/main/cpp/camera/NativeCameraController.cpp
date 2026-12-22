@@ -465,8 +465,11 @@ struct NativeCameraController::Impl final : CameraEventSink {
             return skip("state");
         if (fullSizeSequence.busy() || photoSessionBusyLocked() || deviceSession->photoSessionOpen() ||
             deviceSession->viewfinderSessionDown() || deviceSession->monitorConfigured() || fullSizeRestorePending ||
-            fullSizeRestoreInProgress || retainFullSizeFocus || preparingFocus)
+            fullSizeRestoreInProgress || retainFullSizeFocus || preparingFocus || captureBusyLocked())
             return skip("busy");
+        // A frame-rate change held back for the tick's restart: the lens going out would park with a range its
+        // request never carried (and the swap would drop the restart). The usual switch instead.
+        if (fpsRestartPending) return skip("fps_pending");
         const std::string forcedFormat = systemProperty("debug.rawr.raw_format");
         if (!forcedFormat.empty()) return skip("raw_format_prop");
         const auto from = routeForLens(profile, lensId);
@@ -497,8 +500,8 @@ struct NativeCameraController::Impl final : CameraEventSink {
                 // neighbour. Not recording and nothing being shot, the lens in use restarts alone (dropping the
                 // parked one, the way a closing lens must) and the next prewarm parks the one asked for; recording,
                 // that lens comes by the usual switch.
-                if (prewarmOnly && swapParked && cadencePolicy.videoMode() && !cadencePolicy.recording() &&
-                    !captureBusyLocked()) {
+                if (prewarmOnly && swapParked && maxParked() > 0 && cadencePolicy.videoMode() &&
+                    !cadencePolicy.recording() && !captureBusyLocked()) {
                     restartCurrentLensLocked(lock, "CAMERA_PARKED_SWAP");
                     return false;
                 }
@@ -817,7 +820,11 @@ struct NativeCameraController::Impl final : CameraEventSink {
             control.rawrAeExposureTimeNs = p->rawrAeExposureTimeNs;
             control.rawrAeSensitivity = p->rawrAeSensitivity;
         }
-        control.flashMode = flashModeWanted;  // as submitRepeatingLocked refreshes it
+        {  // as submitRepeatingLocked refreshes it, for this lens's flash
+            const auto& context = p->session->cameraContext();
+            control.flashMode =
+                context && context->hasFlashInfoAvailable && !context->flashInfoAvailable ? 0 : flashModeWanted;
+        }
         // Its request goes out again with today's controls while the lens left still streams: a different frame-rate
         // range there crashed the 17U's provider. Then the usual switch (which drops the parked lenses first).
         if (currentFpsRangeLocked() != p->fpsRange) {
@@ -1886,7 +1893,9 @@ struct NativeCameraController::Impl final : CameraEventSink {
         control.flashTorchLevel = deviceSession->cameraContext() ? deviceSession->cameraContext()->flashStrengthMaxLevel : 0;
         const auto fpsRange = fpsRangeFor(control);
         const uint64_t fpsGeneration = deviceSession->generation();
-        if (!parked.empty() && sentFpsGeneration == fpsGeneration && fpsRange != sentFpsRange) {
+        // Every other camera streaming counts: parked, warming up beside (standby), or the one a swap leaves.
+        const bool besideOthers = !parked.empty() || standbySession != nullptr || retiringSession != nullptr;
+        if (besideOthers && sentFpsGeneration == fpsGeneration && fpsRange != sentFpsRange) {
             if (!fpsRestartPending) diag("CAMERA_PARKED_FPS_DEFERRED lens=" + lensId);
             fpsRestartPending = true;
             return false;
@@ -3815,7 +3824,7 @@ struct NativeCameraController::Impl final : CameraEventSink {
     }
     void tickControls(int64_t nowMs) {
         std::unique_lock<std::mutex> lock(mutex);
-        if (fpsRestartPending && !captureBusyLocked()) {
+        if (fpsRestartPending && !captureBusyLocked() && !standbySession && !retiringSession) {
             fpsRestartPending = false;
             if (!parked.empty() && active && !starting && !shutDown) {
                 restartCurrentLensLocked(lock, "CAMERA_PARKED_FPS_RESTART");
