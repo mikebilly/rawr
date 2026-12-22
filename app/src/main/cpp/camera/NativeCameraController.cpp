@@ -438,7 +438,11 @@ struct NativeCameraController::Impl final : CameraEventSink {
         const CameraControlState liveControl = control;
         const bool liveHalShutter = halShutterPriority, liveHalIso = halIsoPriority;
         const auto liveCadence = cadencePolicy;  // the shutter angle the lens in use holds (prepare binds a new one)
+        // prepare seeds the next lens's Rawr AE for the usual switch (CAMERA_RAWR_AE_SEED): here the lens in use keeps
+        // streaming, and the seed would land on it; the next lens settles on its own exposure beside it instead.
+        const uint64_t livePending = rawrAePending.load(std::memory_order_relaxed);
         prepareControlForRouteLocked(route, *next);
+        rawrAePending.store(livePending, std::memory_order_relaxed);
         const CameraControlState nextControl = control;
         const bool nextHalShutter = halShutterPriority, nextHalIso = halIsoPriority;
         const auto nextCadence = cadencePolicy;
@@ -706,7 +710,9 @@ struct NativeCameraController::Impl final : CameraEventSink {
         const CameraControlState outControl = control;
         const bool outHalShutter = halShutterPriority, outHalIso = halIsoPriority;
         const auto outCadence = cadencePolicy;
+        const uint64_t livePending = rawrAePending.load(std::memory_order_relaxed);  // see overlapLensSwitchLocked
         prepareControlForRouteLocked(p->route, *p->session);
+        rawrAePending.store(livePending, std::memory_order_relaxed);
         // Its request goes out again with today's controls while the lens left still streams: a different frame-rate
         // range there crashed the 17U's provider. Then the usual switch (which drops the parked lenses first).
         if (currentFpsRangeLocked() != p->fpsRange) {
