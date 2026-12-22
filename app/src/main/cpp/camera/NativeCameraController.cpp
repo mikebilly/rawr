@@ -167,7 +167,28 @@ struct NativeCameraController::Impl final : CameraEventSink {
     };
     std::vector<std::unique_ptr<ParkedLens>> parked;
     std::optional<double> opticalZoomCode;  // the tele's optics position, for every session of it
-    size_t maxParked() const { return lensSwitchMode() >= 3 ? 2 : 1; }
+    // Rawr 17U fork (Dec 22): in Video at 60 fps every parked lens streams full RAW at 60 fps too; three at once heated
+    // the 17U (CPU 77-90 C) and each reader missed 18-39 sensor frames in 2 s while recording 4K60. One lens parks there.
+    size_t maxParked() const {
+        const bool fastVideo = cadencePolicy.videoMode() && cadencePolicy.videoFps() >= 50;
+        return lensSwitchMode() >= 3 && !fastVideo ? 2 : 1;
+    }
+    // Rawr 17U fork (Dec 22): on the 17U the tele's pipeline runs Xiaomi's scene segmentation (CamX TrackerNode,
+    // libLMSceneSeg_SOT), and another camera closing while the tele was open crashed the provider there (SIGSEGV, 4 of
+    // ~12 closes; the tele's own close beside the others never did, 0 of 5). Whenever lenses close together, the tele
+    // closes first: parked, it is dropped first; in use, it retires before the parked lenses close.
+    static bool closesFirst(const std::string& lens) { return lens.rfind("Tele", 0) == 0; }
+    std::string parkedDropAfterTeardown;  // the retire's prefix, while the lens in use closes before the parked ones
+    void finishDeferredParkedDropLocked(std::unique_lock<std::mutex>& lock) {
+        if (parkedDropAfterTeardown.empty()) return;
+        const std::string reason = std::move(parkedDropAfterTeardown);
+        parkedDropAfterTeardown.clear();
+        lock.unlock();
+        const bool closed = CameraDeviceSession::waitForDetachedCloses(std::chrono::seconds(3));
+        lock.lock();
+        diag("CAMERA_PARKED_DROP_AFTER_IN_USE reason=" + reason + " inUseClosed=" + (closed ? "1" : "timeout"));
+        dropParkedLocked(lock, reason.c_str());
+    }
     static std::optional<std::array<int32_t, 2>> fpsRangeFor(const CameraControlState& state) {
         const bool priority = state.exposureMode == ExposureControlMode::ShutterPriority ||
                               state.exposureMode == ExposureControlMode::IsoPriority;
@@ -805,6 +826,7 @@ struct NativeCameraController::Impl final : CameraEventSink {
         const auto diagFn = [this](const std::string& line) { diag(line); };
         std::vector<std::unique_ptr<ParkedLens>> all = std::move(parked);
         parked.clear();
+        std::stable_partition(all.begin(), all.end(), [](const auto& p) { return closesFirst(p->lens); });
         if (all.size() > 1)
             for (auto& p : all)
                 if (p->session->hasSession()) (void)p->session->stopRepeating(diagFn);
@@ -2246,7 +2268,15 @@ struct NativeCameraController::Impl final : CameraEventSink {
         // The lens in use paused beside a close (closeBesideLocked, not resumed) is idle too: same deadlock.
         const bool closeUnlocked = !parked.empty() || pausedBeside;
         pausedBeside = false;
-        dropParkedLocked(lock, prefix);
+        if (!parked.empty() && closesFirst(lensId)) {
+            // The lens in use closes first (closesFirst): the parked lenses stop streaming now and close once its
+            // device has (teardownCameraResourcesLocked, finishDeferredParkedDropLocked).
+            for (auto& p : parked)
+                if (p->session && p->session->hasSession()) (void)p->session->stopRepeating([this](const std::string& l) { diag(l); });
+            parkedDropAfterTeardown = prefix;
+        } else {
+            dropParkedLocked(lock, prefix);
+        }
         // After a device error (onError) the HAL sends the session's onClosed only once the device
         // is closed (OPPO CPH2841: it arrived after teardown), so the full wait always timed out and
         // every failed start cost 4 s. Wait briefly, then let the caller force-retire, as it did after
@@ -2289,6 +2319,7 @@ struct NativeCameraController::Impl final : CameraEventSink {
     void teardownCameraResourcesLocked(std::unique_lock<std::mutex>& lock) {
         if (deviceSession->hasSession()) {
             diag("CAMERA_NDK_TEARDOWN_DEFERRED reason=session_not_retired");
+            finishDeferredParkedDropLocked(lock);
             return;
         }
         fullSizeSequence.reset();
@@ -2317,6 +2348,7 @@ struct NativeCameraController::Impl final : CameraEventSink {
         if (retired.destroy && callbacks.destroyRawWindow) callbacks.destroyRawWindow(retired.generation);
         if (retired.destroy && callbacks.destroyCaptureWindow) callbacks.destroyCaptureWindow(retired.generation);
         lock.lock();
+        finishDeferredParkedDropLocked(lock);
     }
 
     void shutdown() {
