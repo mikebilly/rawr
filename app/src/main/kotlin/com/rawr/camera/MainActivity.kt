@@ -267,7 +267,6 @@ class MainActivity : ComponentActivity() {
                     kotlinx.coroutines.delay(1500)
                     val loopStart = android.os.SystemClock.uptimeMillis()
                     var idleParked = false
-                    var trimmed = false
                     while (true) {
                         val state = captureViewModel.controller.state.value
                         val now = android.os.SystemClock.uptimeMillis()
@@ -289,15 +288,13 @@ class MainActivity : ComponentActivity() {
                         val optics = stockZoomOptics(state)
                         // Dec 23 audit: no rear lens runs beside the front camera (selected, or the PIP/DUAL one the
                         // native side cannot see: its closes would break the close-ordering rules). They stop once.
+                        // Asked again every second: native refuses it while recording or shooting (nothing parked:
+                        // a no-op), and maxParked is 0 while PIP / DUAL runs, so a switch parks nothing there.
                         if (com.rawr.camera.video.FrontPip.enabled || optics.none { it.lens.id == state.selectedLensId }) {
-                            if (!trimmed) {
-                                trimmed = true
-                                captureViewModel.controller.dispatch(com.rawr.camera.architecture.PrewarmLens(PARKED_IDLE_LENS))
-                            }
+                            captureViewModel.controller.dispatch(com.rawr.camera.architecture.PrewarmLens(PARKED_IDLE_LENS))
                             kotlinx.coroutines.delay(1000)
                             continue
                         }
-                        trimmed = false
                         if (!keepAll) {
                             kotlinx.coroutines.delay(1000)
                             continue
