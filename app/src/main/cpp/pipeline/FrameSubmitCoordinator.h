@@ -390,6 +390,13 @@ class FrameSubmitCoordinator final {
     // the ring fills the viewfinder keeps its last picture (acquireSubmitSlot): showing the live warm-up frames
     // and then the delayed ones replayed the first 0.17 s and snapped by the warp difference at the switch.
     uint32_t lookaheadWarmupFrames_ = 0;
+    // Rawr 17U fork (Dec 24, stab-tele-ring): the RAW width of the last frame pushed into the ring and of the last one
+    // rendered from it (0 = none yet in this ring), for the lens-switch log lines; and the ring's capacity width.
+    uint32_t lookaheadInWidth_ = 0, lookaheadOutWidth_ = 0;
+    uint32_t lookaheadCapacityWidth() const;
+    // The RAW stage for the frame about to be rendered (VideoSession::selectRawStage). False: none fits it.
+    bool selectVideoRawStage(uint32_t rawWidth, uint32_t rawHeight,
+                             const rawrcam::metadata::CameraContextMetadata* context);
     bool lookaheadHoldMonitor_ = false;
     bool liveMonitorPass_ = false;  // recordSubmitCommands is rendering the live viewfinder of a recording frame
     bool liveMonitorFenceQueued_ = false;  // submitLiveMonitor queued the slot fence (its failure path must not)

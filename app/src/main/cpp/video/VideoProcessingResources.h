@@ -105,6 +105,13 @@ class VideoProcessingResources final {
     // area (same output size, zoom and the rest); a no-op when they match. Throws if the new RAW cannot fill the
     // output. Idles the GPU first.
     void switchRaw(uint32_t rawWidth, uint32_t rawHeight, const VideoKeptArea& kept);
+    // Rawr 17U fork (Dec 24, stab-tele-ring): the RAW stage for the frame about to be rendered, taken from the cache
+    // only (never built here, no GPU idle): with the stabiliser look-ahead a lens switch reaches the encoder a ring
+    // later than the camera, so the frames of the lens left behind still need its stage after switchLens swapped
+    // it out. keptKnown = false matches the RAW size only. A stage of another image area of the same size is taken
+    // when no exact one is cached (the right RAW size is what the stage must fit). Missing: no stage of that size.
+    enum class RawSelect { Current, Swapped, Missing };
+    RawSelect selectRaw(uint32_t rawWidth, uint32_t rawHeight, const VideoKeptArea& kept, bool keptKnown);
     // Rawr 17U fork (Dec 15): builds the RAW stage of a lens running beside the recording's (Lens switch: Seamless),
     // so the switch to it only swaps stages: rebuilding it there took ~260 ms at 4K60, every frame of it dropped.
     // Any thread; no lock held while it builds.

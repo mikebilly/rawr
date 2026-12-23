@@ -106,6 +106,7 @@ bool VideoSession::start(JNIEnv* env, jobject javaSurface, uint32_t width, uint3
     stop();
     recordingTone_.reset();
     recordingOrientation_ = sensorOrientation_;
+    rawStageFailedWidth_ = rawStageFailedHeight_ = 0;
     if (rawWidth < width || rawHeight < height) return false;
     const auto startedAt = std::chrono::steady_clock::now();
     const auto sinceStartMs = [&] {
@@ -186,6 +187,27 @@ bool VideoSession::switchLens(uint32_t rawWidth, uint32_t rawHeight) {
         __android_log_print(ANDROID_LOG_WARN, "RawrNativeVideo", "VIDEO_LENS_SWITCH_FAIL raw=%ux%u out=%ux%u %s",
                             rawWidth, rawHeight, out.width, out.height, error.what());
         diagnostic_(std::string("VIDEO_LENS_SWITCH_FAIL ") + error.what());
+        return false;
+    }
+}
+bool VideoSession::selectRawStage(uint32_t rawWidth, uint32_t rawHeight, const VideoKeptArea& kept, bool keptKnown) {
+    if (!ready()) return true;
+    if (resources_.selectRaw(rawWidth, rawHeight, kept, keptKnown) != VideoProcessingResources::RawSelect::Missing)
+        return true;
+    if (rawWidth == rawStageFailedWidth_ && rawHeight == rawStageFailedHeight_) return false;
+    // No stage of that size anywhere (switchLens leaves the one it swaps out in the cache, so this is rare): build it
+    // as switchLens would.
+    try {
+        resources_.switchRaw(rawWidth, rawHeight, keptKnown ? kept : kept_);
+        __android_log_print(ANDROID_LOG_INFO, "RawrNativeVideo", "VIDEO_RAW_STAGE_SELECT_BUILT raw=%ux%u", rawWidth,
+                            rawHeight);
+        return true;
+    } catch (const std::exception& error) {
+        rawStageFailedWidth_ = rawWidth;
+        rawStageFailedHeight_ = rawHeight;
+        __android_log_print(ANDROID_LOG_WARN, "RawrNativeVideo", "VIDEO_RAW_STAGE_SELECT_FAIL raw=%ux%u %s", rawWidth,
+                            rawHeight, error.what());
+        diagnostic_(std::string("VIDEO_RAW_STAGE_SELECT_FAIL ") + error.what());
         return false;
     }
 }

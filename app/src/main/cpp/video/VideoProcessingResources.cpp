@@ -229,6 +229,40 @@ void VideoProcessingResources::switchRaw(uint32_t rawWidth, uint32_t rawHeight, 
     fastLogged_ = false;  // log the fast path state of the new lens
     fastZoomed_ = false;
 }
+VideoProcessingResources::RawSelect VideoProcessingResources::selectRaw(uint32_t rawWidth, uint32_t rawHeight,
+                                                                       const VideoKeptArea& kept, bool keptKnown) {
+    if (!demosaic_) return RawSelect::Current;
+    const bool sameSize = processingKey_.rawWidth == rawWidth && processingKey_.rawHeight == rawHeight;
+    if (sameSize && (!keptKnown || processingKey_.kept == kept)) return RawSelect::Current;
+    std::lock_guard<std::mutex> lock(rawCacheMutex_);
+    const auto fits = [&](const CachedRawStage& c) {
+        return c.demosaic && c.rawWidth == rawWidth && c.rawHeight == rawHeight && c.width == processingKey_.width &&
+               c.height == processingKey_.height && c.zoom == processingKey_.zoom;
+    };
+    auto it = std::find_if(rawCache_.begin(), rawCache_.end(),
+                           [&](const CachedRawStage& c) { return fits(c) && (!keptKnown || c.kept == kept); });
+    const bool exact = it != rawCache_.end();
+    if (!exact && !sameSize) it = std::find_if(rawCache_.begin(), rawCache_.end(), fits);
+    if (it == rawCache_.end()) return sameSize ? RawSelect::Current : RawSelect::Missing;
+    // Swapped in place: the stage left behind takes the cache entry (nothing evicted; the GPU may still read it).
+    std::unique_ptr<VideoDemosaic> next = std::move(it->demosaic);
+    const VideoKeptArea nextKept = it->kept;
+    it->rawWidth = processingKey_.rawWidth;
+    it->rawHeight = processingKey_.rawHeight;
+    it->kept = processingKey_.kept;
+    it->demosaic = std::move(demosaic_);
+    demosaic_ = std::move(next);
+    demosaic_->selectDownscaleFilter();
+    processingKey_.rawWidth = rawWidth;
+    processingKey_.rawHeight = rawHeight;
+    processingKey_.kept = nextKept;
+    __android_log_print(ANDROID_LOG_INFO, "RawrNativeVideo",
+                        "VIDEO_RAW_STAGE_SELECT raw=%ux%u kept=%u,%u %ux%u exact=%d (the rendered frame's lens)",
+                        rawWidth, rawHeight, nextKept.x, nextKept.y, nextKept.width, nextKept.height, exact ? 1 : 0);
+    fastLogged_ = false;
+    fastZoomed_ = false;
+    return RawSelect::Swapped;
+}
 void VideoProcessingResources::prebuildRaw(uint32_t rawWidth, uint32_t rawHeight, const VideoKeptArea& kept) {
     uint32_t width = 0, height = 0;
     float zoom = 1.0f;

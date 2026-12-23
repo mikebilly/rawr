@@ -172,6 +172,7 @@ VideoLookahead::VideoLookahead(VkPhysicalDevice physical, VkDevice device, uint3
         if (thumbnails) {
             thumbW_ = (rawWidth / kThumbBlock) & ~3u;
             thumbH_ = rawHeight / kThumbBlock;
+            for (auto& slot : slots_) slot.thumbW = thumbW_;
             const VkDeviceSize thumbBytes = VkDeviceSize(thumbW_) * thumbH_;
             for (auto& slot : slots_) {
                 VkBufferCreateInfo info{};
@@ -305,8 +306,12 @@ void VideoLookahead::destroy() noexcept {
 }
 
 const VideoLookahead::Delayed* VideoLookahead::push(VkCommandBuffer command, const VideoDemosaic::Frame& frame,
-                                                    Delayed meta) {
-    const bool sourceIsBuffer = frame.rawBuffer != VK_NULL_HANDLE && frame.rawStridePixels >= rawWidth_;
+                                                    uint32_t rawWidth, uint32_t rawHeight, Delayed meta) {
+    if (!accepts(rawWidth, rawHeight, frames_)) throw std::runtime_error("lookahead: frame does not fit the ring");
+    // The frame's rows are packed at its own width (video_lookahead_copy.comp): a narrower lens's frame uses the
+    // front of the slot, and is read back with its own stride.
+    const uint32_t stridePixels = (rawWidth + 1u) & ~1u;
+    const bool sourceIsBuffer = frame.rawBuffer != VK_NULL_HANDLE && frame.rawStridePixels >= rawWidth;
     if (!sourceIsBuffer && !frame.rawView) throw std::runtime_error("lookahead: frame has no RAW source");
     Slot& slot = slots_[head_];
 
@@ -367,11 +372,11 @@ const VideoLookahead::Delayed* VideoLookahead::push(VkCommandBuffer command, con
     writes[2].pBufferInfo = &destinationInfo;
     vkUpdateDescriptorSets(device_, 3, writes, 0, nullptr);
 
-    const CopyPush params{rawWidth_, rawHeight_, sourceIsBuffer ? frame.rawStridePixels : 0u, sourceIsBuffer ? 1u : 0u};
+    const CopyPush params{rawWidth, rawHeight, sourceIsBuffer ? frame.rawStridePixels : 0u, sourceIsBuffer ? 1u : 0u};
     vkCmdBindPipeline(command, VK_PIPELINE_BIND_POINT_COMPUTE, pipeline_);
     vkCmdBindDescriptorSets(command, VK_PIPELINE_BIND_POINT_COMPUTE, pipelineLayout_, 0, 1, &slot.set, 0, nullptr);
     vkCmdPushConstants(command, pipelineLayout_, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(params), &params);
-    vkCmdDispatch(command, (stridePixels_ / 2u + 15u) / 16u, (rawHeight_ + 15u) / 16u, 1);
+    vkCmdDispatch(command, (stridePixels / 2u + 15u) / 16u, (rawHeight + 15u) / 16u, 1);
 
     // The copy must land before the render that reads the ring (frames_ submissions later on this queue; the
     // recorder's own RAW-buffer barrier covers it too, this one keeps the ring self-contained).
@@ -386,12 +391,14 @@ const VideoLookahead::Delayed* VideoLookahead::push(VkCommandBuffer command, con
         // The thumbnail from the ring copy just written; the CPU reads it once this submission has completed.
         const float black = 0.25f * (frame.black[0] + frame.black[1] + frame.black[2] + frame.black[3]);
         const float range = std::max(1.0f, frame.white - black);
-        const ThumbPush tp{stridePixels_, thumbW_, thumbH_, kThumbBlock, black, 1.0f / range};
+        // The frame's own width (at most the buffer's): its last thumbnail column stays inside its rows.
+        slot.thumbW = std::min(thumbW_, (rawWidth / kThumbBlock) & ~3u);
+        const ThumbPush tp{stridePixels, slot.thumbW, thumbH_, kThumbBlock, black, 1.0f / range};
         vkCmdBindPipeline(command, VK_PIPELINE_BIND_POINT_COMPUTE, thumbPipeline_);
         vkCmdBindDescriptorSets(command, VK_PIPELINE_BIND_POINT_COMPUTE, thumbPipelineLayout_, 0, 1, &slot.thumbSet, 0,
                                 nullptr);
         vkCmdPushConstants(command, thumbPipelineLayout_, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(tp), &tp);
-        vkCmdDispatch(command, (thumbW_ / 4u + 15u) / 16u, (thumbH_ + 7u) / 8u, 1);
+        vkCmdDispatch(command, (slot.thumbW / 4u + 15u) / 16u, (thumbH_ + 7u) / 8u, 1);
         VkMemoryBarrier toHost{};
         toHost.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER;
         toHost.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
@@ -403,7 +410,9 @@ const VideoLookahead::Delayed* VideoLookahead::push(VkCommandBuffer command, con
     // Store the frame as the ring slot now holds it.
     meta.frame = frame;
     meta.frame.rawBuffer = slot.buffer;
-    meta.frame.rawStridePixels = stridePixels_;
+    meta.frame.rawStridePixels = stridePixels;
+    meta.rawWidth = rawWidth;
+    meta.rawHeight = rawHeight;
     if (frame.lensShading && frame.lensShadingCount > 0) {
         meta.lensShading.assign(frame.lensShading, frame.lensShading + frame.lensShadingCount);
     } else {
