@@ -3,6 +3,8 @@ package com.rawr.camera.multi
 import android.annotation.SuppressLint
 import android.app.Activity
 import android.content.ContentValues
+import android.content.Intent
+import android.content.IntentFilter
 import android.graphics.Color
 import android.graphics.ImageFormat
 import android.graphics.Typeface
@@ -14,10 +16,12 @@ import android.hardware.camera2.CaptureRequest
 import android.hardware.camera2.params.OutputConfiguration
 import android.hardware.camera2.params.SessionConfiguration
 import android.media.ImageReader
+import android.os.BatteryManager
 import android.os.Bundle
 import android.os.Environment
 import android.os.Handler
 import android.os.HandlerThread
+import android.os.PowerManager
 import android.provider.MediaStore
 import android.util.Log
 import android.util.Range
@@ -41,6 +45,9 @@ import java.util.concurrent.TimeUnit
  *    and both at once;
  *  - main and tele opened as two separate cameras at the same time.
  * Each at 30 and 60 fps. The report shows on screen and is saved to Download/RAWR/dual_probe_*.txt.
+ *
+ * Dec 23 (lens8): by default it now runs the camera 0 power test instead (runPower): which way of keeping three lenses
+ * ready costs the least power and switches the smoothest, at 60 fps. Run it unplugged. Extra "full" = the old tests.
  */
 @SuppressLint("MissingPermission", "SetTextI18n")
 class DualLensProbeActivity : Activity() {
@@ -61,11 +68,13 @@ class DualLensProbeActivity : Activity() {
             setPadding(24, 96, 24, 96)
         }
         setContentView(ScrollView(this).apply { setBackgroundColor(Color.BLACK); addView(view) })
-        line("Dual-lens probe: keep the phone still and wait (about a minute).")
+        line(if (intent.getBooleanExtra(EXTRA_FULL, false)) "Dual-lens probe: keep the phone still and wait (about a minute)."
+             else "Camera 0 power test: UNPLUG the phone, keep it still, screen on, and wait (about 4 minutes).")
         val t = HandlerThread("dual-probe").also { it.start() }
         thread = t
         handler = Handler(t.looper)
-        Thread({ runAll() }, "dual-probe-main").start()
+        val full = intent.getBooleanExtra(EXTRA_FULL, false)
+        Thread({ if (full) runAll() else runPower() }, "dual-probe-main").start()
     }
 
     override fun onDestroy() {
@@ -454,6 +463,278 @@ class DualLensProbeActivity : Activity() {
         }
     }
 
+    // ---- Dec 23: camera 0 power test ----
+
+    /** Battery power, sampled every 500 ms while it runs (CURRENT_NOW x voltage; unplugged, it is the phone's draw). */
+    private inner class Power {
+        private val watts = java.util.Collections.synchronizedList(mutableListOf<Double>())
+        @Volatile private var running = true
+        private val sampler = Thread({
+            while (running) {
+                sample()?.let { watts += it }
+                try { Thread.sleep(500) } catch (_: InterruptedException) { break }
+            }
+        }, "probe-power").also { it.start() }
+        fun stop(): Double {
+            running = false
+            sampler.interrupt()
+            sampler.join(1000)
+            val w = synchronized(watts) { watts.toList() }
+            // The first second still carries the step before (the camera opening): left out.
+            val steady = if (w.size > 4) w.drop(2) else w
+            return if (steady.isEmpty()) Double.NaN else steady.average()
+        }
+    }
+    private fun sample(): Double? {
+        val bm = getSystemService(BatteryManager::class.java) ?: return null
+        val raw = bm.getLongProperty(BatteryManager.BATTERY_PROPERTY_CURRENT_NOW)
+        if (raw == Long.MIN_VALUE || raw == 0L) return null
+        val battery = registerReceiver(null, IntentFilter(Intent.ACTION_BATTERY_CHANGED)) ?: return null
+        val mv = battery.getIntExtra(BatteryManager.EXTRA_VOLTAGE, 0)
+        if (mv <= 0) return null
+        // Microamps by the API; some kernels report milliamps (|value| under 20 A as mA would be > 20000).
+        val amps = kotlin.math.abs(raw).let { if (it < 20_000) it / 1e3 else it / 1e6 }
+        return amps * mv / 1000.0
+    }
+    private fun thermal(): String {
+        val pm = getSystemService(PowerManager::class.java)
+        val battery = registerReceiver(null, IntentFilter(Intent.ACTION_BATTERY_CHANGED))
+        val temp = (battery?.getIntExtra(BatteryManager.EXTRA_TEMPERATURE, 0) ?: 0) / 10.0
+        val plugged = (battery?.getIntExtra(BatteryManager.EXTRA_PLUGGED, 0) ?: 0) != 0
+        val headroom = try { pm?.getThermalHeadroom(10) ?: Float.NaN } catch (_: Exception) { Float.NaN }
+        return "battery %.1f C, thermal status %d, headroom %.2f%s".format(Locale.US, temp, pm?.currentThermalStatus ?: -1,
+            headroom, if (plugged) ", PLUGGED IN (power numbers are not valid)" else "")
+    }
+
+    /** A small YUV stream (what a RAW-less parked lens sends in the app). */
+    private class SmallSink(val name: String, h: Handler) {
+        val reader: ImageReader = ImageReader.newInstance(320, 240, ImageFormat.YUV_420_888, 4)
+        @Volatile var frames = 0
+        init {
+            reader.setOnImageAvailableListener({ r ->
+                while (true) {
+                    val image = try { r.acquireNextImage() } catch (_: IllegalStateException) { null } ?: break
+                    frames++
+                    image.close()
+                }
+            }, h)
+        }
+        fun close() = reader.close()
+    }
+
+    private data class Row(val name: String, val watts: Double, val fps: Double, val note: String)
+    private val rows = mutableListOf<Row>()
+
+    private fun runPower() {
+        try {
+            Thread.sleep(1500)
+            val manager = getSystemService(CameraManager::class.java)
+            line("device=${android.os.Build.MODEL} android=${android.os.Build.VERSION.RELEASE}")
+            line("start: ${thermal()}")
+            val logical = manager.getCameraCharacteristics(LOGICAL)
+            val physical = logical.physicalCameraIds
+            line("logical $LOGICAL physical=${physical.joinToString()}")
+            logicalInfo(logical)
+            val mainSize = rawSize(manager, MAIN)
+            val wideSize = rawSize(manager, WIDE)
+            val teleSize = rawSize(manager, TELE)
+            line("RAW sizes: main=$mainSize wide=$wideSize tele=$teleSize")
+            if (mainSize == null || wideSize == null || teleSize == null || !physical.containsAll(listOf(MAIN, WIDE, TELE))) {
+                line("!! the three rear lenses are not all in camera $LOGICAL: stop")
+                return
+            }
+            val tests = listOf<Pair<String, () -> Unit>>(
+                "A no camera (screen on)" to { idleWindow() },
+                "B 1x alone, RAW (one camera, the floor)" to { singleLens(manager, mainSize) },
+                "C camera 0: three lenses ready, RAW from one, switching" to { logicalSwitching(manager, mainSize, wideSize, teleSize) },
+                "D three cameras, two RAW-less (the app today)" to { threeDevicesRawless(manager, mainSize) },
+                "E camera 0 again (heat order check)" to { logicalSwitching(manager, mainSize, wideSize, teleSize) },
+            )
+            for ((name, run) in tests) {
+                if (cancelled) return
+                line("")
+                line("===== $name =====")
+                current = name
+                run()
+                line("   ${thermal()}")
+                if (cancelled) return
+                line("   cooling 15 s (camera closed)")
+                Thread.sleep(15_000)
+            }
+            line("")
+            line("===== RESULT (60 fps, ${WINDOW_MS / 1000} s each) =====")
+            for (r in rows) line("%-58s %5.2f W  %5.1f fps  %s".format(Locale.US, r.name, r.watts, r.fps, r.note))
+            line("end: ${thermal()}")
+            line("done")
+        } catch (e: Throwable) {
+            line("!! probe stopped: ${e.javaClass.simpleName}: ${e.message}")
+        } finally {
+            save()
+            thread?.quitSafely()
+        }
+    }
+    @Volatile private var current = ""
+
+    private fun logicalInfo(c: CameraCharacteristics) {
+        try {
+            line("zoomRatioRange=${c.get(CameraCharacteristics.CONTROL_ZOOM_RATIO_RANGE)}")
+            line("syncType=${c.get(CameraCharacteristics.LOGICAL_MULTI_CAMERA_SENSOR_SYNC_TYPE)}")
+            line("physicalRequestKeys=${c.availablePhysicalCameraRequestKeys?.size ?: 0} keys")
+            val mr = c.get(CameraCharacteristics.SCALER_MULTI_RESOLUTION_STREAM_CONFIGURATION_MAP)
+            line("multiResolution formats=${mr?.outputFormats?.toList()} (32 = RAW_SENSOR)")
+            mr?.outputFormats?.forEach { f ->
+                line("   format $f: " + mr.getOutputInfo(f).joinToString { "${it.physicalCameraId}:${it.width}x${it.height}" })
+            }
+        } catch (e: Exception) {
+            line("logical info: ${e.javaClass.simpleName} ${e.message}")
+        }
+    }
+
+    private fun idleWindow() {
+        val power = Power()
+        Thread.sleep(WINDOW_MS)
+        val w = power.stop()
+        line("   %.2f W".format(Locale.US, w))
+        rows += Row(current, w, 0.0, "")
+    }
+
+    private fun singleLens(manager: CameraManager, size: Size) {
+        val h = handler ?: return
+        val device = open(manager, MAIN) ?: return
+        val sink = Sink("1x", size, h)
+        try {
+            val session = configure(device, listOf(OutputConfiguration(sink.reader.surface))) ?: run { line("   REFUSED"); return }
+            session.setRepeatingRequest(request(device, 60, listOf(sink)), null, handler)
+            Thread.sleep(1500)
+            sink.clear()
+            val power = Power()
+            Thread.sleep(WINDOW_MS)
+            val w = power.stop()
+            line("   1x %.1f fps (%d frames), %.2f W".format(Locale.US, sink.fps(), sink.count(), w))
+            rows += Row(current, w, sink.fps(), "")
+            session.stopRepeating()
+            Thread.sleep(300)
+            session.close()
+        } catch (e: Exception) {
+            line("   error: ${e.javaClass.simpleName} ${e.message}")
+        } finally {
+            device.close()
+            Thread.sleep(400)
+            sink.close()
+        }
+    }
+
+    /** Camera 0 with each lens's RAW configured; the request asks for one lens at a time, switching every 2 s. */
+    private fun logicalSwitching(manager: CameraManager, mainSize: Size, wideSize: Size, teleSize: Size) {
+        val h = handler ?: return
+        val device = open(manager, LOGICAL) ?: return
+        val main = Sink("1x", mainSize, h)
+        val wide = Sink("0.6", wideSize, h)
+        val tele = Sink("tele", teleSize, h)
+        try {
+            val outputs = listOf(
+                OutputConfiguration(main.reader.surface).apply { setPhysicalCameraId(MAIN) },
+                OutputConfiguration(wide.reader.surface).apply { setPhysicalCameraId(WIDE) },
+                OutputConfiguration(tele.reader.surface).apply { setPhysicalCameraId(TELE) }
+            )
+            val session = configure(device, outputs) ?: run { line("   REFUSED"); return }
+            val only = mapOf(main to request(device, 60, listOf(main)), wide to request(device, 60, listOf(wide)),
+                tele to request(device, 60, listOf(tele)))
+            session.setRepeatingRequest(only.getValue(main), null, handler)
+            Thread.sleep(1500)
+            listOf(main, wide, tele).forEach { it.clear() }
+            val power = Power()
+            val start = System.nanoTime()
+            val order = listOf(wide, main, tele, main)
+            var from = main
+            var i = 0
+            val gaps = mutableListOf<Double>()
+            while (System.nanoTime() - start < WINDOW_MS * 1_000_000L && !cancelled) {
+                Thread.sleep(SWITCH_EVERY_MS)
+                val to = order[i++ % order.size]
+                val toIndex = to.count()
+                session.setRepeatingRequest(only.getValue(to), null, handler)
+                Thread.sleep(400)  // the new lens's first frames
+                val fromLast = synchronized(from.stamps) { from.stamps.lastOrNull() }
+                val toFirst = synchronized(to.stamps) { to.stamps.getOrNull(toIndex) }
+                if (fromLast != null && toFirst != null) {
+                    val gapMs = (toFirst - fromLast) / 1e6
+                    gaps += gapMs
+                    line("   ${from.name} -> ${to.name}: gap %.1f ms".format(Locale.US, gapMs))
+                } else line("   ${from.name} -> ${to.name}: no frames (from ${fromLast != null}, to ${toFirst != null})")
+                from = to
+            }
+            val seconds = (System.nanoTime() - start) / 1e9
+            val w = power.stop()
+            val frames = main.count() + wide.count() + tele.count()
+            val fps = frames / seconds
+            val sorted = gaps.sorted()
+            val note = if (sorted.isEmpty()) "no switches" else
+                "%d switches, gap median %.0f ms, worst %.0f ms (16.7 ms = none)".format(Locale.US, sorted.size,
+                    sorted[sorted.size / 2], sorted.last())
+            line("   frames %d in %.1f s = %.1f fps, %.2f W; %s".format(Locale.US, frames, seconds, fps, w, note))
+            rows += Row(current, w, fps, note)
+            session.stopRepeating()
+            Thread.sleep(300)
+            session.close()
+        } catch (e: Exception) {
+            line("   error: ${e.javaClass.simpleName} ${e.message}")
+        } finally {
+            device.close()
+            Thread.sleep(400)
+            main.close(); wide.close(); tele.close()
+        }
+    }
+
+    /** What the app runs today with RAW-less parking: 1x RAW, 0.6 and tele as their own cameras sending a small YUV. */
+    private fun threeDevicesRawless(manager: CameraManager, mainSize: Size) {
+        val h = handler ?: return
+        val ids = listOf(MAIN, WIDE, TELE)
+        val devices = mutableListOf<CameraDevice>()
+        val sessions = mutableListOf<CameraCaptureSession>()
+        val main = Sink("1x", mainSize, h)
+        val wide = SmallSink("0.6", h)
+        val tele = SmallSink("tele", h)
+        try {
+            for (id in ids) {
+                val d = open(manager, id) ?: run { line("   camera $id refused with ${devices.size} open"); return }
+                devices += d
+            }
+            val surfaces = listOf(main.reader.surface, wide.reader.surface, tele.reader.surface)
+            for ((d, surface) in devices.zip(surfaces)) {
+                val s = configure(d, listOf(OutputConfiguration(surface))) ?: run { line("   REFUSED"); return }
+                sessions += s
+            }
+            for ((k, s) in sessions.withIndex()) {
+                val req = devices[k].createCaptureRequest(CameraDevice.TEMPLATE_RECORD).apply {
+                    addTarget(surfaces[k])
+                    set(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE, Range(60, 60))
+                }.build()
+                s.setRepeatingRequest(req, null, handler)
+            }
+            Thread.sleep(1500)
+            main.clear(); wide.frames = 0; tele.frames = 0
+            val power = Power()
+            Thread.sleep(WINDOW_MS)
+            val w = power.stop()
+            val note = "0.6 %d, tele %d small frames".format(Locale.US, wide.frames, tele.frames)
+            line("   1x %.1f fps, %.2f W; %s".format(Locale.US, main.fps(), w, note))
+            rows += Row(current, w, main.fps(), note)
+        } catch (e: Exception) {
+            line("   error: ${e.javaClass.simpleName} ${e.message}")
+        } finally {
+            // Every camera idle before any closes, the tele first (the provider's crash rules, as in the app).
+            sessions.forEach { try { it.stopRepeating() } catch (_: Exception) {} }
+            Thread.sleep(600)
+            for (k in listOf(2, 1, 0)) {
+                sessions.getOrNull(k)?.let { try { it.close() } catch (_: Exception) {} }
+                devices.getOrNull(k)?.close()
+                Thread.sleep(400)
+            }
+            main.close(); wide.close(); tele.close()
+        }
+    }
+
     private fun save() {
         val name = "dual_probe_" + SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date()) + ".txt"
         try {
@@ -476,5 +757,8 @@ class DualLensProbeActivity : Activity() {
         const val MAIN = "2"
         const val TELE = "4"
         const val WIDE = "3"
+        const val EXTRA_FULL = "full"
+        const val WINDOW_MS = 25_000L
+        const val SWITCH_EVERY_MS = 1_600L
     }
 }

@@ -182,13 +182,14 @@ struct NativeCameraController::Impl final : CameraEventSink {
     // lens parks in Video (at 30 fps too: ~0.75 GB/s of RAW each), the neighbour the zoom moves toward (MainActivity).
     // Not tied to recording itself: the limit changing at REC would trim, and a trim restarts the lens in use.
     // Dec 23 audit: none while the front camera runs as PIP / DUAL (opened from Java, invisible to the close rules).
-    // Rawr 17U fork (Dec 23): RAW-less parking (`adb shell setprop debug.rawr.rawless_park 1`; off by default, see
+    // Rawr 17U fork (Dec 23): RAW-less parking (on by default since lens8; `adb shell setprop debug.rawr.rawless_park 0` turns it off; see
     // tmp/audit7/rawless-park.md). A parked lens keeps its session, its 3A and its frame-rate range, but its repeating
     // request targets only the companion (a ~320x240 YUV stream every plain lens's session then carries), so no full
     // RAW frame is written while it waits (~1.5 GB/s each at 4K60). The swap puts RAW back first and waits for its
     // first frame (unparkSwitchLocked). With it, Video keeps two lenses parked: 0.6x, 1x and Tele all switch by swap.
     // candidateRawless: whether the lens about to park can go RAW-less (default: the limit as it stands).
-    static bool rawlessParkEnabled() { return systemProperty("debug.rawr.rawless_park") == "1"; }
+    // Dec 23 lens8 test: on by default (44 seamless switches in 4K60, no 1 s freezes); `setprop debug.rawr.rawless_park 0` turns it off.
+    static bool rawlessParkEnabled() { return systemProperty("debug.rawr.rawless_park") != "0"; }
     bool allParkedRawless() const {
         for (const auto& p : parked)
             if (!p->rawless && !p->failed) return false;  // a failed one is paused, closed at the next restart

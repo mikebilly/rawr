@@ -302,15 +302,17 @@ class MainActivity : ComponentActivity() {
                             kotlinx.coroutines.delay(1000)
                             continue
                         }
-                        if (!keepAll) {
+                        // lens8 log: a restart (mode, frame rate) dropped the lenses, the loop opened the tele again
+                        // and the idle stop closed it 3.5 s later. None in the last seconds before the stop.
+                        if (!keepAll || now - lastActive > PARKED_IDLE_MS - PARKED_IDLE_NO_PREWARM_MS) {
                             kotlinx.coroutines.delay(1000)
                             continue
                         }
                         val fits = !recording || optics.size <= 1
                         val others = optics.filter { it.lens.id != state.selectedLensId && (fits || stockZoomFits(it.lens.id)) }
-                        // RAW-less parking (debug.rawr.rawless_park 1): parked lenses write no RAW, so Video keeps
+                        // RAW-less parking (on unless debug.rawr.rawless_park 0): parked lenses write no RAW, so Video keeps
                         // both other lenses too (native maxParked allows it only when each can go RAW-less).
-                        val rawlessPark = com.rawr.camera.integration.SystemPropertiesUtil.get("debug.rawr.rawless_park") == "1"
+                        val rawlessPark = com.rawr.camera.integration.SystemPropertiesUtil.get("debug.rawr.rawless_park") != "0"  // on by default (lens8)
                         val wanted = if (state.captureMode != CaptureMode.Video || others.size <= 1 || rawlessPark) others else {
                             val at = optics.indexOfFirst { it.lens.id == state.selectedLensId }
                             val toward = optics.getOrNull(at + stockZoomDirection)?.takeIf { it in others }
@@ -1365,6 +1367,7 @@ class MainActivity : ComponentActivity() {
         // Parked lenses stop after this long without a touch or a zoom (not while recording).
         const val PARKED_IDLE_MS = 20_000L
         const val PARKED_IDLE_TOUCH_GRACE_MS = 3_000L
+        const val PARKED_IDLE_NO_PREWARM_MS = 5_000L
         const val STOCK_ZOOM_RESET_WINDOW_MS = 10_000L
         const val PARKED_IDLE_LENS = "-idle"  // native NativeCameraController.prewarmLens: stop the parked lenses
         const val EXTRA_CAMERA_ROUTE = "camera_route"
