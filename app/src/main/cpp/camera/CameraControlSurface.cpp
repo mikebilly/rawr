@@ -22,6 +22,7 @@ void CameraControlSurface::attach(std::unique_ptr<rawrcam::camera::NativeCameraC
     cameraController_ = std::move(controller);
 }
 void CameraControlSurface::shutdown() {
+    stillCapturesInFlight().store(0, std::memory_order_relaxed);  // a coordinator closed mid-capture never ends its lease
     if (cameraController_) {
         cameraController_->shutdown();
         std::lock_guard<std::mutex> lock(rawFrameMutex_);
@@ -38,6 +39,7 @@ void CameraControlSurface::setCameraActive(bool active) {
     sessionPolicy_.forceStopped();
     foregroundDesired_.store(false, std::memory_order_relaxed);
     stillLeases_.store(0, std::memory_order_relaxed);
+    stillCapturesInFlight().store(0, std::memory_order_relaxed);
     applyCameraActive(active);
 }
 void CameraControlSurface::applyCameraActive(bool active) {
