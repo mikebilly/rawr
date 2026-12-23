@@ -12,11 +12,11 @@ import kotlinx.coroutines.flow.asStateFlow
  */
 object LensSwitchSettings {
     enum class Mode(val id: Int, val label: String, val detail: String) {
-        Classic(0, "Classic", "Closes the lens, then opens the next: the viewfinder stops for about 0.6 s"),
+        Classic(0, "Classic", "Closes the lens, then opens the next: the viewfinder stops for about 0.6 s. Turns camera 0 off on the 17 Ultra"),
         // A "seamless, close the old lens" mode (1) is gone: on the 17U the lens in use must restart after any close.
-        Keep(2, "Seamless, two lenses", "The lens you left keeps running, and the next one starts as the zoom nears it: switching between two lenses is instant, a third one blinks. Two lenses run at once, so it uses more battery"),
+        Keep(2, "Seamless, two lenses", "On the 17 Ultra the rear lenses share one camera (camera 0): every switch is seamless and only the lens in use streams. Elsewhere the lens you left keeps running and the next one starts as the zoom nears it; two lenses run at once, so it uses more battery"),
         // Dec 15: the 17U runs its three rear lenses at once (dual-lens probe); opening one clicked and froze.
-        KeepAll(3, "Seamless, all lenses", "Every rear lens keeps running, as the stock camera's zoom does: every switch is instant, with no lens click. Three lenses run at once, so it uses the most battery"),
+        KeepAll(3, "Seamless, all lenses", "On the 17 Ultra the rear lenses share one camera (camera 0): every switch is seamless and only the lens in use streams. Elsewhere every rear lens keeps running, as the stock camera's zoom does; three lenses run at once, so it uses the most battery"),
     }
 
     private var prefs: SharedPreferences? = null
