@@ -86,6 +86,7 @@ struct LensZoom {
     float target = 1.0f;
     double value = 0.0, velocity = 0.0;  // log2 zoom, per second
     std::int64_t lastNs = 0;             // the last frame drawn with it
+    std::int64_t intervalNs = 0;         // between its last two frames (a slow shutter's viewfinder: ~200 ms)
     bool primed = false, snap = false;
 };
 struct LensZoomTable {
@@ -97,6 +98,11 @@ struct LensZoomTable {
 inline LensZoomTable& lensZoomTable() {
     static LensZoomTable t;
     return t;
+}
+// Off screen once no frame came for 3 of its frame intervals (never under 150 ms, at most 1 s): a 1/5 s viewfinder
+// (5 fps) read as off screen between frames (final review).
+inline std::int64_t lensZoomIdleNs(const LensZoom& z) {
+    return std::clamp<std::int64_t>(3 * z.intervalNs, kLensZoomIdleNs, 1'000'000'000);
 }
 inline LensZoom* findLensZoomLocked(LensZoomTable& t, const std::string& lens) {
     for (auto& z : t.lenses)
@@ -129,7 +135,7 @@ inline bool digitalZoomLensDrawn(const std::string& lens) {
     const std::int64_t ns = digitalZoomNowNs();
     std::lock_guard<std::mutex> guard(t.mutex);
     const auto* z = findLensZoomLocked(t, lens);
-    return z && z->lastNs != 0 && ns - z->lastNs < kLensZoomIdleNs;
+    return z && z->lastNs != 0 && ns - z->lastNs < lensZoomIdleNs(*z);
 }
 inline float digitalZoomForLens(const std::string& lens, ZoomReader reader) {
     auto& t = lensZoomTable();
@@ -138,7 +144,7 @@ inline float digitalZoomForLens(const std::string& lens, ZoomReader reader) {
     auto& z = lensZoomLocked(t, lens);
     if (reader == ZoomReader::Peek) return lensZoomShown(z);
     const double target = std::log2(double(z.target));
-    if (!z.primed || z.snap || ns - z.lastNs > kLensZoomIdleNs) {
+    if (!z.primed || z.snap || ns - z.lastNs > lensZoomIdleNs(z)) {
         z.value = target;  // first frame of this lens (again): its own zoom, no glide from another's
         z.velocity = 0.0;
         z.primed = true;
@@ -153,6 +159,7 @@ inline float digitalZoomForLens(const std::string& lens, ZoomReader reader) {
             z.velocity = 0.0;
         }
     }
+    if (z.lastNs != 0 && ns > z.lastNs) z.intervalNs = ns - z.lastNs;
     z.lastNs = std::max(z.lastNs, ns);
     const float out = lensZoomShown(z);
     const std::size_t r = reader == ZoomReader::Viewfinder ? 0u : 1u;

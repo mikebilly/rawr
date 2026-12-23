@@ -2915,6 +2915,13 @@ struct NativeCameraController::Impl final : CameraEventSink {
                 exposure = std::min<int64_t>(longest, int64_t(double(exposure) * iso / caps.sensitivityMax));
                 iso = caps.sensitivityMax;
             }
+            // Final review: a kept shutter past what the viewfinder runs moves its exposure onto the ISO (it was
+            // clamped below with the ISO left as is: ~1.3 EV under at S 1/2 s).
+            if (!isoKept && exposure > longest && longest > 0) {
+                iso *= double(exposure) / double(longest);
+                exposure = longest;
+            }
+            if (caps.sensitivityMax > 0 && iso > caps.sensitivityMax) iso = caps.sensitivityMax;
             if (caps.sensitivityMin > 0 && iso < caps.sensitivityMin) iso = caps.sensitivityMin;
             if (caps.exposureTimeMinNs > 0) exposure = std::max(exposure, caps.exposureTimeMinNs);
             exposure = std::min(exposure, longest);
@@ -3674,7 +3681,10 @@ struct NativeCameraController::Impl final : CameraEventSink {
         // cut request's frames arrive; the lens in use's frames from that request on carry the incoming lens's
         // controls: not shown (no metadata, their RAW is trimmed unpaired) and kept out of control's applied state,
         // AF/AE and the sensitivity startup. Provenance is read only while the session that owns it is the one cutting.
-        if (result && logicalCutActiveLocked()) {
+        // Final review: only results of the two lenses the cut watches (a late result of a session still closing
+        // may carry a provenance pointer already freed).
+        if (result && logicalCutActiveLocked() &&
+            (callbackGeneration == logicalCut.generation || callbackGeneration == deviceSession->generation())) {
             void* userContext = nullptr;
             const auto* provenance = requestCopy && requestCopy->userContext(&userContext) == ACAMERA_OK && userContext
                                          ? static_cast<const CameraRequestProvenance*>(userContext)
