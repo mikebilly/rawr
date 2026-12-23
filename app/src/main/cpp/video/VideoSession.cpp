@@ -106,6 +106,7 @@ bool VideoSession::start(JNIEnv* env, jobject javaSurface, uint32_t width, uint3
     stop();
     recordingTone_.reset();
     recordingOrientation_ = sensorOrientation_;
+    rawStageFailedWidth_ = rawStageFailedHeight_ = 0;
     if (rawWidth < width || rawHeight < height) return false;
     const auto startedAt = std::chrono::steady_clock::now();
     const auto sinceStartMs = [&] {
@@ -128,6 +129,7 @@ bool VideoSession::start(JNIEnv* env, jobject javaSurface, uint32_t width, uint3
         if (!reused) {
             resources_.release();
             resources_.install(prepare(context_, key, activeConfig_, renderLut));
+            requestStageReplay();  // audit 12: the rebuild emptied the other lenses' stages
         }
         resources_.beginRecording();
         __android_log_print(ANDROID_LOG_INFO, "RawrNativeVideo",
@@ -188,6 +190,27 @@ bool VideoSession::switchLens(uint32_t rawWidth, uint32_t rawHeight) {
         return false;
     }
 }
+bool VideoSession::selectRawStage(uint32_t rawWidth, uint32_t rawHeight, const VideoKeptArea& kept, bool keptKnown) {
+    if (!ready()) return true;
+    if (resources_.selectRaw(rawWidth, rawHeight, kept, keptKnown) != VideoProcessingResources::RawSelect::Missing)
+        return true;
+    if (rawWidth == rawStageFailedWidth_ && rawHeight == rawStageFailedHeight_) return false;
+    // No stage of that size anywhere (switchLens leaves the one it swaps out in the cache, so this is rare): build it
+    // as switchLens would.
+    try {
+        resources_.switchRaw(rawWidth, rawHeight, keptKnown ? kept : kept_);
+        __android_log_print(ANDROID_LOG_INFO, "RawrNativeVideo", "VIDEO_RAW_STAGE_SELECT_BUILT raw=%ux%u", rawWidth,
+                            rawHeight);
+        return true;
+    } catch (const std::exception& error) {
+        rawStageFailedWidth_ = rawWidth;
+        rawStageFailedHeight_ = rawHeight;
+        __android_log_print(ANDROID_LOG_WARN, "RawrNativeVideo", "VIDEO_RAW_STAGE_SELECT_FAIL raw=%ux%u %s", rawWidth,
+                            rawHeight, error.what());
+        diagnostic_(std::string("VIDEO_RAW_STAGE_SELECT_FAIL ") + error.what());
+        return false;
+    }
+}
 bool VideoSession::prewarmVideo(uint32_t width, uint32_t height, uint32_t bitDepth) {
     VideoSession::ProcessingKey key{};
     video::VideoProcessingConfig config{};
@@ -219,6 +242,19 @@ bool VideoSession::prewarmVideo(uint32_t width, uint32_t height, uint32_t bitDep
         if (hasProcessing(key)) {
             videoPrewarmStatus_ = "cached " + key.describe();
             return true;
+        }
+        if (resources_.differsOnlyInRaw(key)) {
+            // Another lens, same video settings (the Tele's 4080-wide RAW): swap the RAW stage only, so the stages
+            // prebuilt for the other lenses survive and a switch back while recording stays a swap.
+            try {
+                resources_.switchRaw(rawWidth, rawHeight, kept_);
+                if (hasProcessing(key)) {
+                    videoPrewarmStatus_ = "raw swap " + key.describe();
+                    return true;
+                }
+            } catch (const std::exception& error) {
+                LOGE("VIDEO_PREWARM_RAW_SWAP_FAIL %s", error.what());
+            }
         }
         config = desiredProcessingConfig();
         renderLut = renderLut_();
@@ -269,23 +305,51 @@ void VideoSession::waitForVideoPrewarmIdle() {
 void VideoSession::videoPrewarmLoop() {
     for (;;) {
         uint32_t width = 0, height = 0, bitDepth = 10;
+        bool doPrewarm = false;
         {
             std::unique_lock<std::mutex> lock(prewarmMutex_);
-            prewarmCv_.wait(lock, [this] { return prewarmStop_ || (prewarmWanted_ && prewarmDirty_); });
+            prewarmCv_.wait(lock, [this] {
+                return prewarmStop_ || (prewarmWanted_ && prewarmDirty_) || replayWanted_;
+            });
             if (prewarmStop_) return;
-            prewarmDirty_ = false;
-            prewarmBusy_ = true;
+            doPrewarm = prewarmWanted_ && prewarmDirty_;
+            if (doPrewarm) {
+                prewarmDirty_ = false;
+                prewarmBusy_ = true;
+            }
+            replayWanted_ = false;
             width = prewarmWidth_;
             height = prewarmHeight_;
             bitDepth = prewarmBitDepth_;
         }
-        (void)prewarmVideo(width, height, bitDepth);
-        {
-            std::lock_guard<std::mutex> lock(prewarmMutex_);
-            prewarmBusy_ = false;
+        const bool prewarmed = doPrewarm && prewarmVideo(width, height, bitDepth);
+        if (doPrewarm) {
+            // Audit 12: busy ends before the stages build (a record tap waits on busy, not on them).
+            {
+                std::lock_guard<std::mutex> lock(prewarmMutex_);
+                prewarmBusy_ = false;
+            }
+            prewarmCv_.notify_all();
         }
-        prewarmCv_.notify_all();
+        // The other lenses' stages, after a prewarm or when asked (no-ops for stages already built; prebuildRaw does
+        // nothing before the processing exists, and the next prewarm replays them).
+        if (prewarmed || !doPrewarm) replayLensStages();
     }
+}
+void VideoSession::replayLensStages() {
+    std::vector<LensStage> stages;
+    {
+        std::lock_guard<std::mutex> lock(lensStagesMutex_);
+        stages = lensStages_;
+    }
+    const bool high = stagesHighFps_.load();
+    std::vector<VideoProcessingResources::RawStageWant> wanted;
+    for (const auto& s : stages) wanted.push_back({s.rawWidth, s.rawHeight, high ? s.keptHighFps : s.kept});
+    {
+        std::lock_guard<std::mutex> lock(transitionMutex_);
+        if (!ready()) resources_.pruneRaw(wanted);  // a recording keeps what it has (its cache was just rebuilt)
+    }
+    for (const auto& w : wanted) resources_.prebuildRaw(w.rawWidth, w.rawHeight, w.kept);
 }
 void VideoSession::releaseVideoProcessing() {
     {

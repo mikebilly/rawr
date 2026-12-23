@@ -6,6 +6,7 @@
 #include "camera/CameraControlSerialization.h"
 #include "camera/CameraProfileJson.h"
 #include "camera/NativeCameraController.h"
+#include "camera/StillLeases.h"
 #include "diagnostics/logging/NativeLog.h"
 #include "diagnostics/logging/RuntimeTraceRecorder.h"
 
@@ -21,6 +22,7 @@ void CameraControlSurface::attach(std::unique_ptr<rawrcam::camera::NativeCameraC
     cameraController_ = std::move(controller);
 }
 void CameraControlSurface::shutdown() {
+    stillCapturesInFlight().store(0, std::memory_order_relaxed);  // a coordinator closed mid-capture never ends its lease
     if (cameraController_) {
         cameraController_->shutdown();
         std::lock_guard<std::mutex> lock(rawFrameMutex_);
@@ -37,6 +39,7 @@ void CameraControlSurface::setCameraActive(bool active) {
     sessionPolicy_.forceStopped();
     foregroundDesired_.store(false, std::memory_order_relaxed);
     stillLeases_.store(0, std::memory_order_relaxed);
+    stillCapturesInFlight().store(0, std::memory_order_relaxed);
     applyCameraActive(active);
 }
 void CameraControlSurface::applyCameraActive(bool active) {
@@ -68,6 +71,7 @@ void CameraControlSurface::setStillCaptureInFlight(bool begin) {
         while (count > 0 && !stillLeases_.compare_exchange_weak(count, count - 1, std::memory_order_relaxed)) {
         }
     }
+    stillCapturesInFlight().store(stillLeases_.load(std::memory_order_relaxed), std::memory_order_relaxed);
 }
 bool CameraControlSurface::canRecoverStills() const {
     return foregroundDesired_.load(std::memory_order_relaxed) && surfaceReady_.load(std::memory_order_relaxed);
@@ -162,6 +166,9 @@ void CameraControlSurface::setSharedCameraControls(bool shared) {
 }
 void CameraControlSurface::selectLens(const std::string& lensId) {
     if (cameraController_) cameraController_->setLensId(lensId);
+}
+void CameraControlSurface::prewarmLens(const std::string& lensId) {
+    if (cameraController_) cameraController_->prewarmLens(lensId);
 }
 bool CameraControlSurface::setCameraProfile(const std::string& json) {
     if (!cameraController_) return false;

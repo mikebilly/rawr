@@ -560,6 +560,8 @@ class ExposureFilter {
     }
     [[nodiscard]] bool primed() const noexcept { return primed_; }
     [[nodiscard]] double value() const noexcept { return x_; }
+    // Rate of change of value() (log exposure per second) at the last update.
+    [[nodiscard]] double velocity() const noexcept { return v_; }
     [[nodiscard]] bool settled() const noexcept { return primed_ && !moving_; }
     void reset() noexcept { *this = ExposureFilter{}; }
     // The measurement (short EMA of the desired exposure), before the eased approach.
@@ -684,7 +686,8 @@ class Controller {
         if (f.timestampNs != 0) {
             // The sensor part of the request (shutter x ISO), as the still-gain check compares it.
             targets_[nextTarget_] = {f.timestampNs, target,
-                                     std::log2(double(step.request.shutterNs) * double(step.request.iso))};
+                                     std::log2(double(step.request.shutterNs) * double(step.request.iso)),
+                                     filter_.velocity()};
             nextTarget_ = (nextTarget_ + 1) % targets_.size();
         }
         return step;
@@ -699,7 +702,7 @@ class Controller {
     std::optional<float> residualEvFor(std::uint64_t timestampNs, double logExposure) noexcept {
         if (const auto cached = cachedResidualEv(timestampNs)) return cached;
         if (!filter_.primed() || !std::isfinite(logExposure)) return std::nullopt;
-        const double target = targetAt(timestampNs).value_or(filter_.value());
+        const double target = smoothTargetAt(timestampNs).value_or(filter_.value());
         const float residual = std::clamp(float(target - logExposure), kMinResidualEv, kMaxResidualEv);
         if (timestampNs != 0) {
             ring_[next_] = {timestampNs, residual};
@@ -720,6 +723,29 @@ class Controller {
         const auto* e = entryAt(timestampNs);
         return e ? std::optional<double>(e->target) : std::nullopt;
     }
+    // The target a frame is shown at: the eased path kTargetLagNs before the frame, interpolated between the metered
+    // frames around that time. Frames are shown before their meter readings come back - one, and under GPU load two,
+    // frames after the frame was taken - so the latest reading at the frame's own time (targetAt) handed two
+    // consecutive frames the same value, then the next one two steps at once: a fade moved at half the frame rate
+    // (Rawr 17U fork, mikebilly, Dec 14: 4K60 recording dimmed in a stutter, hold / jump / hold). Looking a little
+    // back, both neighbours are usually in, and the shown exposure moves every frame, one way. Past the newest
+    // reading it carries that reading forward along its slope (at most kTargetLeadSec).
+    [[nodiscard]] std::optional<double> smoothTargetAt(std::uint64_t timestampNs) const noexcept {
+        if (timestampNs <= kTargetLagNs) return targetAt(timestampNs);
+        const std::uint64_t q = timestampNs - kTargetLagNs;
+        const auto* before = entryAt(q);
+        if (!before) return targetAt(timestampNs);
+        const TargetEntry* after = nullptr;
+        for (const auto& e : targets_)
+            if (e.timestampNs > q && e.timestampNs <= timestampNs && (!after || e.timestampNs < after->timestampNs))
+                after = &e;
+        if (after) {
+            const double t = double(q - before->timestampNs) / double(after->timestampNs - before->timestampNs);
+            return before->target + (after->target - before->target) * t;
+        }
+        const double dt = std::min(double(q - before->timestampNs) * 1e-9, kTargetLeadSec);
+        return before->target + before->velocity * dt;
+    }
     [[nodiscard]] std::optional<double> requestLogExposureAt(std::uint64_t timestampNs) const noexcept {
         const auto* e = entryAt(timestampNs);
         return e ? std::optional<double>(e->requestLogExposure) : std::nullopt;
@@ -730,6 +756,8 @@ class Controller {
 
     static constexpr float kMinResidualEv = -2.0f, kMaxResidualEv = 4.0f;
     static constexpr double kRequestDeadbandEv = 1.0 / 48.0;
+    static constexpr std::uint64_t kTargetLagNs = 34'000'000;  // smoothTargetAt: two frames at 60 fps
+    static constexpr double kTargetLeadSec = 0.05;
 
    private:
     static SolveRequest requestFor(double logExposure, const Settings& s) noexcept {
@@ -754,6 +782,7 @@ class Controller {
         std::uint64_t timestampNs = 0;
         double target = 0.0;
         double requestLogExposure = 0.0;
+        double velocity = 0.0;  // the target's slope (log exposure per second) at this frame
     };
     [[nodiscard]] const TargetEntry* entryAt(std::uint64_t timestampNs) const noexcept {
         if (timestampNs == 0) return nullptr;

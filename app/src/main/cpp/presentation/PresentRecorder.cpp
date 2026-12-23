@@ -31,6 +31,7 @@ struct PresentPush {
     // Rawr 17U fork: DUAL front camera (see present.frag).
     uint32_t dualMode;
     float dualX0, dualX1;
+    float srcScaleX;  // audit 10 (see present.frag)
 };
 }  // namespace
 void PresentRecorder::record(const RecordInfo& i) {
@@ -91,7 +92,7 @@ void PresentRecorder::record(const RecordInfo& i) {
           << 'x' << static_cast<uint32_t>(sh) << " srcAspect=" << (sw / sh) << " swap=" << i.swapExtent.width << 'x'
           << i.swapExtent.height
           << " dstAspect=" << (static_cast<float>(i.swapExtent.width) / static_cast<float>(i.swapExtent.height))
-          << " diagnosticMode=" << i.diagnosticMode << " crop=" << (cropOn ? "on" : "off") << ' '
+          << " diagnosticMode=" << i.diagnosticMode << " srcScaleX=" << i.sourceScaleX << " crop=" << (cropOn ? "on" : "off") << ' '
           << i.cropX << ',' << i.cropY << ' ' << i.cropW << 'x' << i.cropH;
         __android_log_print(ANDROID_LOG_INFO, "RawrCamNative", "%s", d.str().c_str());
         if (diagnostic_) diagnostic_(d.str());
@@ -120,7 +121,8 @@ void PresentRecorder::record(const RecordInfo& i) {
                          0u,
                          i.exifOrientation == 0u && i.diagnosticMode == 0u ? i.dualMode : 0u,
                          i.dualX0,
-                         i.dualX1};
+                         i.dualX1,
+                         i.sourceScaleX};
     // Live viewfinder only (no EXIF review or diagnostic view). With the idle
     // video crop the warp runs after it, in full-frame UV, like the recorder.
     PresentPush pcWarp = pc;
@@ -175,7 +177,7 @@ void PresentRecorder::record(const RecordInfo& i) {
         const PresentPush sp{
             s.quarterTurns, s.sourceAspect, static_cast<float>(ex - sx) / static_cast<float>(ey - sy), 100u, 0u,
             s.cornerRadius,
-            0u, 0u, 0.0f, 0.0f, 1.0f, 1.0f, 0u, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, {}, 0u, 0u, 0.0f, 1.0f};
+            0u, 0u, 0.0f, 0.0f, 1.0f, 1.0f, 0u, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, {}, 0u, 0u, 0.0f, 1.0f, 1.0f};
         vkCmdPushConstants(i.command, i.layout, VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(sp), &sp);
         vkCmdDraw(i.command, 3, 1, 0, 0);
     }

@@ -16,6 +16,8 @@
 #include "post_demosaic/PostDemosaicProcessor.h"
 #include "video/VideoFastPath.h"
 #include "video_pipeline/VideoDemosaic.h"
+#include <mutex>
+#include <vector>
 #include "video_pipeline/VideoProcessingConfig.h"
 #include "vulkan/ImageResources.h"
 namespace rawrcam::vulkan {
@@ -88,11 +90,40 @@ class VideoProcessingResources final {
         return requestedLook_;
     }
     bool hasProcessing(const ProcessingKey& key) const noexcept { return tonemap_ && processingKey_ == key; }
+    // Rawr 17U fork: processing that matches the key in all but the RAW size and image area (another lens of the same
+    // video settings): switchRaw serves it and keeps the other lenses' prebuilt stages, which a full rebuild drops.
+    bool differsOnlyInRaw(const ProcessingKey& key) const noexcept {
+        if (!tonemap_ || !demosaic_) return false;
+        auto same = key;
+        same.rawWidth = processingKey_.rawWidth;
+        same.rawHeight = processingKey_.rawHeight;
+        same.kept = processingKey_.kept;
+        return processingKey_ == same;
+    }
     void beginRecording();
     // Rawr 17U fork, lens switch while recording: rebuilds only the RAW stage for the new lens's RAW size and image
     // area (same output size, zoom and the rest); a no-op when they match. Throws if the new RAW cannot fill the
     // output. Idles the GPU first.
     void switchRaw(uint32_t rawWidth, uint32_t rawHeight, const VideoKeptArea& kept);
+    // Rawr 17U fork (Dec 24, stab-tele-ring): the RAW stage for the frame about to be rendered, taken from the cache
+    // only (never built here, no GPU idle): with the stabiliser look-ahead a lens switch reaches the encoder a ring
+    // later than the camera, so the frames of the lens left behind still need its stage after switchLens swapped
+    // it out. keptKnown = false matches the RAW size only. A stage of another image area of the same size is taken
+    // when no exact one is cached (the right RAW size is what the stage must fit). Missing: no stage of that size.
+    enum class RawSelect { Current, Swapped, Missing };
+    RawSelect selectRaw(uint32_t rawWidth, uint32_t rawHeight, const VideoKeptArea& kept, bool keptKnown);
+    // Rawr 17U fork (Dec 15): builds the RAW stage of a lens running beside the recording's (Lens switch: Seamless),
+    // so the switch to it only swaps stages: rebuilding it there took ~260 ms at 4K60, every frame of it dropped.
+    // Any thread; no lock held while it builds.
+    void prebuildRaw(uint32_t rawWidth, uint32_t rawHeight, const VideoKeptArea& kept);
+    // Rawr 17U fork (audit 12): the cached stages none of `wanted` names are dropped (a stage built for another fps's
+    // image area, or a lens no longer asked for), so prebuildRaw has room for the right ones. Idles the GPU when it
+    // drops any: not while recording.
+    struct RawStageWant {
+        uint32_t rawWidth = 0, rawHeight = 0;
+        VideoKeptArea kept{};
+    };
+    void pruneRaw(const std::vector<RawStageWant>& wanted);
     const char* rawStageMethod() const noexcept { return demosaic_ ? demosaic_->method() : "none"; }
     VkImageView monitorView(uint32_t slot) const noexcept { return monitor_[slot].view; }
     VkImage monitorImage(uint32_t slot) const noexcept { return monitor_[slot].image; }
@@ -111,6 +142,17 @@ class VideoProcessingResources final {
     mutable std::mutex lookMutex_;
     std::optional<rawrcam::tonemap_integration::LookSpec> requestedLook_;
     std::unique_ptr<VideoDemosaic> demosaic_;
+    // RAW stages of the other lenses (prebuilt, or left by a switch), for this processing (size, zoom, resample).
+    struct CachedRawStage {
+        uint32_t rawWidth = 0, rawHeight = 0;
+        VideoKeptArea kept{};
+        uint32_t width = 0, height = 0;
+        float zoom = 1.0f;
+        std::unique_ptr<VideoDemosaic> demosaic;
+    };
+    std::mutex rawCacheMutex_;  // rawCache_, and processingKey_'s RAW fields as prebuildRaw reads them
+    std::vector<CachedRawStage> rawCache_;
+    static constexpr size_t kRawCacheSize = 2;  // the other rear lenses (17U: 3 in all); ~250 MB a stage at 4K
     std::unique_ptr<tonemap::TonemapEngine> fastBake_;
     std::unique_ptr<VideoFastPath> fast_;
     bool fastLogged_ = false;

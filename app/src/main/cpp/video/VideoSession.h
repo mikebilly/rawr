@@ -5,7 +5,9 @@
 #include <tonemap/TonemapEngine.h>
 #include <vulkan/vulkan.h>
 
+#include <algorithm>
 #include <array>
+#include <atomic>
 #include <condition_variable>
 #include <cstdint>
 #include <functional>
@@ -122,6 +124,11 @@ class VideoSession final {
     }
     // The lens profile mirror (geometry::kLensMirror* bits) of those frames.
     void setLensMirror(uint32_t mirror) { lensMirror_ = mirror; }
+    // Rawr 17U fork: see VideoRecorder::setMeterFrame.
+    void setMeterFrame(const VideoDemosaic::Frame* frame) noexcept { recorder_.setMeterFrame(frame); }
+    // Rawr 17U fork (Dec 23, audit 10): see VideoRecorder::setFrameZoom.
+    void setFrameZoom(float zoom) noexcept { recorder_.setFrameZoom(zoom); }
+    bool meteredLive() const noexcept { return recorder_.meteredLive(); }
     // Padded raw edges of the active lens (image.cropEdges). Set under the
     // transition mutex when the camera is configured; recordings and the
     // prewarm crop inside it, and Open Gate records just this area.
@@ -134,6 +141,52 @@ class VideoSession final {
     // Rebuilds the RAW stage for the new lens while recording (no-op when idle or unchanged). False, with the
     // reason in the log, when the new lens cannot fill the recording (its frames are then left out).
     bool switchLens(uint32_t rawWidth, uint32_t rawHeight);
+    // Rawr 17U fork (Dec 24, stab-tele-ring): while recording, makes the RAW stage the one of the frame about to be
+    // rendered (the look-ahead hands back the lens left behind for a ring after a switch). Takes a cached stage;
+    // builds one only when no stage of that RAW size exists (once per size and recording: a size that cannot be
+    // built is refused from then on). False: no stage fits that frame (it must not be rendered). Frame path.
+    bool selectRawStage(uint32_t rawWidth, uint32_t rawHeight, const VideoKeptArea& kept, bool keptKnown);
+    // Rawr 17U fork (Dec 24, stab-tele-ring): the widest RAW of this height among the other lenses' stages asked for
+    // (prebuildLens: camera 0's lenses), 0 if none. The look-ahead ring is sized to hold them too.
+    uint32_t lensRawWidthMax(uint32_t rawHeight) {
+        std::lock_guard<std::mutex> lock(lensStagesMutex_);
+        uint32_t widest = 0;
+        for (const auto& s : lensStages_)
+            if (s.rawHeight == rawHeight) widest = std::max(widest, s.rawWidth);
+        return widest;
+    }
+    // Rawr 17U fork: the RAW stage of a lens running beside this one, built ahead (VideoProcessingResources::prebuildRaw).
+    // Lens12 phone test (Dec 23): camera 0 asks at its start, which after a cold start in Video comes before the video
+    // processing exists, so the request did nothing and the first Tele switch while recording built its stage then
+    // (283 ms of frames lost). The request is kept, and replayed once the prewarm has built the processing.
+    // Audit 12: both image areas are kept (the high-fps one crops the padded rows), the one used follows
+    // setStagesHighFps, so an fps change after the ask still builds the right stage.
+    void prebuildLens(uint32_t rawWidth, uint32_t rawHeight, const VideoKeptArea& kept, const VideoKeptArea& keptHighFps) {
+        {
+            std::lock_guard<std::mutex> lock(lensStagesMutex_);
+            for (auto it = lensStages_.begin(); it != lensStages_.end(); ++it)
+                if (it->rawWidth == rawWidth && it->rawHeight == rawHeight) {
+                    lensStages_.erase(it);
+                    break;
+                }
+            lensStages_.push_back({rawWidth, rawHeight, kept, keptHighFps});
+            // The RAW stage cache holds two (VideoProcessingResources kRawCacheSize): only the latest asks are kept.
+            if (lensStages_.size() > 2) lensStages_.erase(lensStages_.begin());
+        }
+        requestStageReplay();  // prunes stale stages first, then builds: once the video processing exists
+    }
+    // The recording's fps decides which image area the other lenses' stages use.
+    void setStagesHighFps(bool high) {
+        if (stagesHighFps_.exchange(high) != high) requestStageReplay();
+    }
+    void requestStageReplay() {
+        {
+            std::lock_guard<std::mutex> lock(prewarmMutex_);
+            replayWanted_ = true;
+        }
+        prewarmCv_.notify_all();
+    }
+    void replayLensStages();
     // Aspect crop (num:den, 0:0 = none) and the 2x halving the prewarm applies
     // to its base size, resolved when it runs so a lens change never leaves a
     // stale size. Same rule as SessionEngine::videoFrameLocked. Transition mutex.
@@ -185,6 +238,8 @@ class VideoSession final {
         return ((sensorOrientation_ - recordingOrientation_ + 360) % 360) == 180 ? 3u : 0u;
     }
     VideoKeptArea kept_{};
+    // selectRawStage: a RAW size whose stage could not be built in this recording (0 = none).
+    uint32_t rawStageFailedWidth_ = 0, rawStageFailedHeight_ = 0;
     uint32_t aspectNum_ = 0, aspectDen_ = 0;
     bool aspectHalve_ = false;
     uint32_t stabCrop_ = 0;
@@ -205,6 +260,14 @@ class VideoSession final {
     int lastReach_ = -2;  // stabilizerReach's last answer (-2: none yet, so the first one is logged)
     std::string startTimingJson_ = "{}";
     std::mutex prewarmMutex_;
+    struct LensStage {
+        uint32_t rawWidth = 0, rawHeight = 0;
+        VideoKeptArea kept{}, keptHighFps{};
+    };
+    std::atomic<bool> stagesHighFps_{false};
+    bool replayWanted_ = false;  // prewarmMutex_: replayLensStages on the prewarm thread
+    std::mutex lensStagesMutex_;
+    std::vector<LensStage> lensStages_;  // the other lenses' RAW stages asked for (prebuildLens), newest last
     std::condition_variable prewarmCv_;
     bool prewarmWanted_ = false, prewarmDirty_ = false, prewarmBusy_ = false, prewarmStop_ = false;
     uint32_t prewarmWidth_ = 0, prewarmHeight_ = 0, prewarmBitDepth_ = 10;

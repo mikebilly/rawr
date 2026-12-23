@@ -7,6 +7,9 @@
 
 #include <atomic>
 #include <mutex>
+#include <utility>
+#include <vector>
+#include <memory>
 #include <optional>
 #include "image_scopes/types.h"
 #include "pipeline/FrameCapturePort.h"
@@ -116,7 +119,10 @@ class SessionFrameCallbacks final : public pipeline::FrameLifecyclePort,
     mutable std::mutex probeMutex_;
     NightProbe probe_;
     std::atomic<bool> nightProbeActive_{false};
-    rawrcam::color::rawr_ae::Controller rawrAe_;
+    // Rawr 17U fork (Dec 15): one controller per lens (camera generation). A lens switch keeps the one it leaves (the
+    // lens stays parked at that controller's last request) and takes back the one of the lens it returns to, so
+    // fast dialing never starts a lens's exposure over; the in-flight frames of the lens left meter their own.
+    std::unique_ptr<rawrcam::color::rawr_ae::Controller> rawrAe_ = std::make_unique<rawrcam::color::rawr_ae::Controller>();
     rawrcam::imaging::lofic_ae::LiveController loficAe_;
     rawrcam::imaging::lofic_ae::PreviewIso loficPreviewIso_;
     rawrcam::color::rawr_ae::ExposureFilter loficNormal_;
@@ -127,6 +133,11 @@ class SessionFrameCallbacks final : public pipeline::FrameLifecyclePort,
     float sceneShadows_ = 0.0f, sceneRangeCut_ = 0.0f, sceneHighlightsCut_ = 0.0f;
     std::uint64_t sceneToneNs_ = 0;
     void setSceneTone(float shadows, float rangeCut, float highlightsCut, std::uint64_t timestampNs);
+    std::vector<std::pair<std::uint64_t, std::unique_ptr<rawrcam::color::rawr_ae::Controller>>> rawrAeStash_;
+    // Makes `generation`'s controller current (guarded by rawrAeMutex_); returns false when it starts fresh.
+    bool selectRawrAeLocked(std::uint64_t generation);
+    std::optional<float> lastShownResidualEv_;  // guarded by rawrAeMutex_; the viewfinder's last Rawr AE lift
+    std::uint64_t lastShownResidualNs_ = 0;     // its frame's sensor timestamp
     bool rawrAeEngaged() const;
     // WB sampler: turns the measured sample into a Manual WB request. Rawr 17U fork.
     void updateWbPick(const image_scopes::SceneExposureStatsData* stats);

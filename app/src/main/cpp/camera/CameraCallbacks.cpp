@@ -23,31 +23,32 @@ bool takeFailureLine(uint64_t generation) {
 }
 void reportFailure(CameraSessionCallbackContext* callback, const char* kind, int64_t frameNumber, int reason,
                    int sequenceId, const CameraRequest* request, const char* target = nullptr) {
+    const uint64_t generation = callback->eventGeneration();
     // ignoreLostCompanion lenses: a lost companion buffer does not fail the frame. Xiaomi's HAL drops the small
     // companion output on full-size stills (17 Ultra 50/200 MP) while the RAW outputs still arrive.
     // Rawr 17U fork: applied to every lens, as before the per-lens workaround, so lens profiles saved or edited
     // before it (without the workaround named) keep their full-size stills.
     if (sequenceId < 0 && target && std::strcmp(target, "companion") == 0) {
-        if (!takeFailureLine(callback->generation)) return;
+        if (!takeFailureLine(generation)) return;
         CameraCallbackGuard<CameraEventSink> guard(callback->lifetime);
         if (guard.owner)
-            guard.owner->cameraDeviceEvent(callback->generation, std::string("CAMERA_BUFFER_LOST_IGNORED frame=") +
+            guard.owner->cameraDeviceEvent(generation, std::string("CAMERA_BUFFER_LOST_IGNORED frame=") +
                                                                      std::to_string(frameNumber) + " target=companion");
         return;
     }
     auto& trace = diagnostics::RuntimeTraceRecorder::instance();
     if (sequenceId >= 0)
-        trace.record(diagnostics::RuntimeTraceStage::CameraCaptureFailed, 0, callback->generation, sequenceId, 0, 0,
+        trace.record(diagnostics::RuntimeTraceStage::CameraCaptureFailed, 0, generation, sequenceId, 0, 0,
                      static_cast<uint32_t>(reason), frameNumber);
     else
-        trace.record(diagnostics::RuntimeTraceStage::CameraBufferLost, 0, callback->generation, -1, 0, 0, 0u,
+        trace.record(diagnostics::RuntimeTraceStage::CameraBufferLost, 0, generation, -1, 0, 0, 0u,
                      frameNumber);
     CameraCallbackGuard<CameraEventSink> guard(callback->lifetime);
-    if (guard.owner) guard.owner->cameraCaptureFailed(callback->generation, frameNumber);
-    if (guard.owner) guard.owner->cameraStillFailed(callback->generation, request, kind, frameNumber, reason);
-    if (!takeFailureLine(callback->generation)) return;
+    if (guard.owner) guard.owner->cameraCaptureFailed(generation, frameNumber);
+    if (guard.owner) guard.owner->cameraStillFailed(generation, request, kind, frameNumber, reason);
+    if (!takeFailureLine(generation)) return;
     if (guard.owner)
-        guard.owner->cameraDeviceEvent(callback->generation, std::string(kind) + " frame=" +
+        guard.owner->cameraDeviceEvent(generation, std::string(kind) + " frame=" +
                                                                  std::to_string(frameNumber) + " reason=" +
                                                                  std::to_string(reason) +
                                                                  " sequenceId=" + std::to_string(sequenceId) +
@@ -124,12 +125,16 @@ void CameraCallbacks::sessionClosed(CameraSessionCallbackContext* callback, cons
 void CameraCallbacks::captureStarted(CameraSessionCallbackContext* callback, const CameraRequest* request,
                                      int64_t timestamp) {
     CameraCallbackGuard<CameraEventSink> guard(callback->lifetime);
-    if (guard.owner) guard.owner->cameraCaptureStarted(callback->generation, request, timestamp);
+    if (guard.owner) guard.owner->cameraCaptureStarted(callback->eventGeneration(), request, timestamp);
 }
 void CameraCallbacks::captureCompleted(CameraSessionCallbackContext* callback, const CameraRequest* request,
                                        const ACameraMetadata* result) {
+    captureCompleted(callback, request, result, callback->eventGeneration());
+}
+void CameraCallbacks::captureCompleted(CameraSessionCallbackContext* callback, const CameraRequest* request,
+                                       const ACameraMetadata* result, uint64_t generation) {
     CameraCallbackGuard<CameraEventSink> guard(callback->lifetime);
-    if (guard.owner) guard.owner->cameraCaptureCompleted(callback->generation, request, result);
+    if (guard.owner) guard.owner->cameraCaptureCompleted(generation, request, result);
 }
 void CameraCallbacks::captureFailed(CameraSessionCallbackContext* callback, const char* kind, int64_t frameNumber,
                                     int reason, int sequenceId, const CameraRequest* request, const char* target) {
@@ -137,7 +142,7 @@ void CameraCallbacks::captureFailed(CameraSessionCallbackContext* callback, cons
 }
 void CameraCallbacks::sequenceEnded(CameraSessionCallbackContext* callback, int sequenceId, bool aborted) {
     CameraCallbackGuard<CameraEventSink> guard(callback->lifetime);
-    if (guard.owner) guard.owner->cameraSequenceEnded(callback->generation, sequenceId, aborted);
+    if (guard.owner) guard.owner->cameraSequenceEnded(callback->eventGeneration(), sequenceId, aborted);
 }
 void CameraCallbacks::onDisconnected(void* context, ACameraDevice*) {
     deviceDisconnected(static_cast<CameraDeviceCallbackContext*>(context));
@@ -146,6 +151,8 @@ void CameraCallbacks::onError(void* context, ACameraDevice*, int error) {
     deviceError(static_cast<CameraDeviceCallbackContext*>(context), error);
 }
 void CameraCallbacks::onClosed(void* context, ACameraCaptureSession* session) {
+    // A closed session has nothing in flight (SessionIdle).
+    if (context) SessionIdle::closed(static_cast<CameraSessionCallbackContext*>(context)->generation);
     sessionClosed(static_cast<CameraSessionCallbackContext*>(context), session);
 }
 void CameraCallbacks::onStarted(void* context, ACameraCaptureSession*, const ACaptureRequest* request, int64_t timestamp) {
@@ -161,6 +168,22 @@ void CameraCallbacks::onLogicalCompleted(void* context, ACameraCaptureSession*, 
                                          const ACameraMetadata* result, size_t physicalResultCount,
                                          const char** physicalCameraIds, const ACameraMetadata** physicalResults) {
     auto* callback = static_cast<CameraSessionCallbackContext*>(context);
+    if (!callback->lensGenerations.empty()) {
+        // Camera 0 route: every lens this frame carries, each with its own generation (two during a switch's
+        // hand-over). The controller keeps the lens in use's.
+        const NdkRequest wrapped(request);
+        bool any = false;
+        for (size_t i = 0; i < physicalResultCount && physicalCameraIds && physicalResults; ++i) {
+            if (!physicalCameraIds[i] || !physicalResults[i]) continue;
+            for (const auto& [id, generation] : callback->lensGenerations)
+                if (id == physicalCameraIds[i]) {
+                    captureCompleted(callback, &wrapped, physicalResults[i], generation);
+                    any = true;
+                }
+        }
+        if (!any) captureCompleted(callback, &wrapped, result);  // no physical result: the lens in use's
+        return;
+    }
     const ACameraMetadata* chosen = result;
     for (size_t i = 0; i < physicalResultCount; ++i) {
         if (physicalCameraIds && physicalResults && physicalCameraIds[i] &&

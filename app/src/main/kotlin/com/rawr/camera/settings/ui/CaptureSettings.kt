@@ -126,6 +126,31 @@ internal fun CaptureSettings(state: SettingsUiState, dispatch: SettingsDispatch)
                     }
                 )
                 SettingDivider()
+                // Rawr 17U fork: how a lens switch runs (LensSwitchSettings).
+                androidx.compose.runtime.LaunchedEffect(Unit) { com.rawr.camera.settings.model.LensSwitchSettings.load(context) }
+                val lensSwitch by com.rawr.camera.settings.model.LensSwitchSettings.mode.collectAsState()
+                DropdownChoiceRow(
+                    title = "Lens switch",
+                    selected = lensSwitch,
+                    values = com.rawr.camera.settings.model.LensSwitchSettings.Mode.entries,
+                    label = { it.label },
+                    supportingText = lensSwitch.detail,
+                    testTag = SettingsTestTags.row("Capture", "lens_switch")
+                ) { com.rawr.camera.settings.model.LensSwitchSettings.set(it) }
+                SettingDivider()
+                // Rawr 17U fork: dual-lens probe (test), for seamless lens changes while recording. Debug builds only
+                // (audit 9: a several-minute multi-camera stress test).
+                if (com.rawr.camera.BuildConfig.DEBUG) {
+                    SettingsRow(
+                        title = "Dual-lens probe (test)",
+                        value = "Camera 0 power test (unplugged, ~7 min); saves a report to Download/RAWR",
+                        testTag = SettingsTestTags.row("Capture", "dual_lens_probe"),
+                        onClick = {
+                            context.startActivity(android.content.Intent(context, com.rawr.camera.multi.DualLensProbeActivity::class.java))
+                        }
+                    )
+                    SettingDivider()
+                }
                 // The "1x LOFIC" lens in the lens bar (viewfinder and photos from the LOFIC Long/Short pair).
                 SettingsSwitchRow(
                     title = "LOFIC Lens (1x LOFIC)",

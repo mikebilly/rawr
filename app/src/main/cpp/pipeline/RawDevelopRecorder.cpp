@@ -246,6 +246,7 @@ bool idleStabilizerWarp(uint32_t rawWidth, uint32_t rawHeight, const rawrcam::vi
     out.cv = plan.centerY / float(rawHeight);
     out.fu = plan.focalPx / float(rawWidth);
     out.fv = plan.focalPx / float(rawHeight);
+    out.scale = plan.subpixel ? plan.scale : 1.0f;  // even crop shifts do not zoom
     if (plan.subpixel) {
         // The middle slice: the screen has no rolling-shutter rows to correct one by one.
         constexpr std::size_t mid = (kStabilizerSlices / 2) * 3;
@@ -575,6 +576,10 @@ RawDevelopRecordResult RawDevelopRecorder::record(const RawDevelopRecordInput& i
     rawRecord.height = in.rawHeight;
     // The preview is the RAW binned by 2 * cellScale (RealtimePipeline picks it).
     rawRecord.cellScale = std::max(1u, in.rawWidth / std::max(1u, 2u * in.previewWidth));
+    // Audit 10: RawPreview's per-output caches (Inpaint Opposed images, highlight guide) follow the slot images, which
+    // may be wider than this lens's output (debug.rawr.vf_max_extent), so a wider lens never overruns them.
+    rawRecord.outputCapacityWidth = slot.linear.width;
+    rawRecord.outputCapacityHeight = slot.linear.height;
     rawRecord.parameters = params;
     if (in.lensShadingCorrectionEnabled && !in.metadata.lensShadingMap.empty()) {
         if (auditSubmitCount < 3u && audit_) {
@@ -870,6 +875,10 @@ RawDevelopRecordResult RawDevelopRecorder::record(const RawDevelopRecordInput& i
         // 17U: scopes skip padded bottom/right raw edges (the 512 blank rows of
         // the 60 fps modes). Top/left padding, if any, is still sampled.
         MonitorFrame scopeFrame = monitorFrame;
+        // Audit 10: this lens's extent, not the images' (0 = the whole image, whose right-hand columns a narrower
+        // lens leaves unwritten under debug.rawr.vf_max_extent).
+        scopeFrame.scopeWidth = in.previewWidth;
+        scopeFrame.scopeHeight = in.previewHeight;
         const auto* context = in.metadata.cameraContext.get();
         if (in.diagnosticMode == 0u && context && in.rawWidth && in.rawHeight) {
             const auto kept = rawrcam::video::contextKeptArea(in.rawWidth, in.rawHeight, *context, in.videoHighFps);
@@ -980,9 +989,13 @@ RawDevelopRecordResult RawDevelopRecorder::record(const RawDevelopRecordInput& i
                                                                in.previewHeight);
         }
     }
+    // Rawr 17U fork (Dec 23, audit 10): the zoom of this frame's own lens (DigitalZoom.h frameDigitalZoom), read once.
+    const float frameZoom = rawrcam::camera::frameDigitalZoom(
+        in.metadata.cameraContext ? in.metadata.cameraContext->lensId : std::string(),
+        rawrcam::camera::ZoomReader::Viewfinder);
     // Rawr 17U fork: digital zoom (camera/DigitalZoom.h): the centre 1/zoom of whatever the screen would show.
     if (in.diagnosticMode == 0u && in.previewWidth >= 2 && in.previewHeight >= 2) {
-        const float zoom = rawrcam::camera::currentDigitalZoom();
+        const float zoom = frameZoom;
         if (zoom > 1.0f) {
             auto base = previewCrop;
             if (base.width == 0) {
@@ -1033,10 +1046,16 @@ RawDevelopRecordResult RawDevelopRecorder::record(const RawDevelopRecordInput& i
     auto& stab = rawrcam::geometry::presentStabilizerWarp();
     stab.active = false;
     if (in.idleVideoStabilize && recordWindow.width != 0 && !presented.lensWarp &&
-        presented.lensMirror == 0u && !(rawrcam::camera::currentDigitalZoom() > 1.0f)) {
+        presented.lensMirror == 0u &&
+        !((rawrcam::camera::zoomPerLens() ? frameZoom : rawrcam::camera::currentDigitalZoom()) > 1.0f)) {
         (void)idleStabilizerWarp(in.rawWidth, in.rawHeight, recordKept, recordWindow, in.videoCropOutWidth,
                                  in.videoCropOutHeight, stab, in.stabilizeOwnsEngine);
     }
+    // Only for frames shown stabilised or not by the viewfinder's own choice: a recording's frame outside the live
+    // pass (one the encoder refused) leaves it, so the screen's zoom stands.
+    if (in.idleVideoStabilize)
+        rawrcam::geometry::stabilizerViewfinderScale().store(stab.active ? stab.scale : 1.0f,
+                                                             std::memory_order_relaxed);
     monitor_.present(presented, previewCrop.x, previewCrop.y, previewCrop.width, previewCrop.height);
     stab.active = false;
     performance_.markPresentationDone(slot.command, in.slotIndex);

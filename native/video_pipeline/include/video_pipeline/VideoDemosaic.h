@@ -75,6 +75,10 @@ class VideoDemosaic final {
     // effect unless the recording was built to follow the zoom. Call before record() and before reading the geometry.
     void setLiveZoom(float zoom) noexcept;
     bool liveZoom() const noexcept { return live_; }
+    // Rawr 17U fork (Dec 22): the whole record area and this frame's zoom (1 at the base), for the fast pass, which
+    // samples the zoom window from the base area itself (VideoRecorder's zoom plan) instead of resampling.
+    const VideoSourceRect& baseRect() const noexcept { return base_; }
+    float liveZoomFactor() const noexcept { return liveZoomFactor_; }
     // Rawr 17U fork: the record area is the plain 1:1 quad crop (no 2x, no fractional reduction): what the
     // 17U fast path needs. A recording that follows the zoom qualifies when its base area is that crop.
     bool fastGeometry() const noexcept {
@@ -129,6 +133,7 @@ class VideoDemosaic final {
     // picks its window inside it.
     bool live_ = false;
     VideoSourceRect base_{};
+    float liveZoomFactor_ = 1.0f;
     bool reduceCfa_ = false;
     bool resample_ = false;
     uint32_t sourceWidth_ = 0, sourceHeight_ = 0;

@@ -121,6 +121,13 @@
             android:theme="@android:style/Theme.DeviceDefault.NoActionBar"
             tools:ignore="LockedOrientationActivity,DiscouragedApi" />
         <!-- Rawr 17U fork: multi-lens camera (test), the 17U's three rear lenses at once (idea: Tadi Channel). -->
+        <!-- Rawr 17U fork: dual-lens probe (test): can two lenses stream RAW at video rate at once. -->
+        <activity
+            android:name=".multi.DualLensProbeActivity"
+            android:configChanges="orientation|screenSize|screenLayout|keyboardHidden|smallestScreenSize"
+            android:exported="false"
+            android:label="Rawr dual-lens probe"
+            android:theme="@android:style/Theme.DeviceDefault.NoActionBar" />
         <activity
             android:name=".multi.MultiLensActivity"
             android:exported="true"

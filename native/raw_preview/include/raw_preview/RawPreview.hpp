@@ -115,6 +115,11 @@ struct RawPreviewRecordInfo {
     // Each output pixel averages cellScale x cellScale 2x2 Bayer cells: the
     // output is (width / 2 / cellScale) x (height / 2 / cellScale).
     uint32_t cellScale = 1;
+    // Optional: the allocated size of the output images (>= the output). The per-output caches (Inpaint Opposed
+    // images, highlight guide chain) are sized for it, so one output view can serve RAW sizes up to it.
+    // 0 = the output size.
+    uint32_t outputCapacityWidth = 0;
+    uint32_t outputCapacityHeight = 0;
     RawFrameParameters parameters{};
     uint32_t lensShadingMapWidth = 0;
     uint32_t lensShadingMapHeight = 0;
@@ -142,6 +147,8 @@ public:
     // Frees the cached descriptor sets that bind this camera input (view or
     // import buffer) once it can no longer be in flight.
     void forgetInput(VkImageView inputView, VkBuffer importBuffer);
+    // Every cached input descriptor set (GPU idle): a reused build whose inputs were freed (RAW10 unpack images).
+    void forgetAllInputs();
     size_t cachedDescriptorSetCount() const { return descriptorCache_.size(); }
 private:
     struct ViewPair { VkImageView input{}, output{}; VkBuffer import{}; bool operator==(const ViewPair& o) const { return input==o.input && output==o.output && import==o.import; } };

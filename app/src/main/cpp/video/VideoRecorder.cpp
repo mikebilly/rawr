@@ -7,6 +7,7 @@
 #include <vulkan/vulkan_android.h>
 
 #include <algorithm>
+#include <atomic>
 #include <vector>
 #include <array>
 #include <chrono>
@@ -64,6 +65,44 @@ int VideoRecorder::stabilizerReach(const VideoProcessingConfig& config, bool dcp
     const bool warp = film ? fast->filmWarpAvailable() : fast->warpAvailable();
     const bool turn = film ? fast->filmTurnAvailable() : fast->turnAvailable();
     return (warp || turn) ? 2 : 1;
+}
+
+// Rawr 17U fork (Dec 22): the fast pass while zoomed. Off with `adb shell setprop debug.rawr.fast_zoom 0` (the
+// full path's Lanczos resample instead; the fast pass's samples are bilinear).
+static bool fastZoomEnabled() {
+    static std::atomic<uint32_t> calls{0};
+    static std::atomic<bool> cached{true};
+    if ((calls.fetch_add(1, std::memory_order_relaxed) % 120u) == 0u) {
+        char value[PROP_VALUE_MAX]{};
+        cached.store(!(__system_property_get("debug.rawr.fast_zoom", value) > 0 && value[0] == '0'),
+                     std::memory_order_relaxed);
+    }
+    return cached.load(std::memory_order_relaxed);
+}
+
+// The zoom as a warp plan for the fast pass: every slice the same matrix diag(1/z, 1/z, 1) about the record area's
+// centre (sensor pixels), so output pixel o samples c + (o - c) / z: the zoom window, filling the frame.
+static VideoFastPath::Warp zoomOnlyWarp(const VideoDemosaic& demosaic, bool half) {
+    VideoFastPath::Warp plan{};
+    const auto& base = demosaic.baseRect();
+    const float s = 1.0f / std::max(demosaic.liveZoomFactor(), 1.0f);
+    const uint32_t sourceHeight = half ? 2u * demosaic.outputHeight() : demosaic.outputHeight();
+    plan.active = true;
+    plan.subpixel = true;
+    plan.horizonLevelling = false;
+    plan.scale = s;
+    plan.centerX = float(base.x) + 0.5f * float(base.width);
+    plan.centerY = float(base.y) + 0.5f * float(base.height);
+    plan.focalPx = 1000.0f;  // cancels: the third row is (0, 0, 1)
+    plan.invOutHeight = 1.0f / float(std::max(1u, sourceHeight));
+    for (std::size_t k = 0; k < rawrcam::geometry::kStabilizerSlices; ++k) {
+        plan.warpRows[k * 3u + 0] = {s, 0.0f, 0.0f, 0.0f};
+        plan.warpRows[k * 3u + 1] = {0.0f, s, 0.0f, 0.0f};
+        plan.warpRows[k * 3u + 2] = {0.0f, 0.0f, 1.0f, 0.0f};
+    }
+    // Same rule as the stabiliser's (Stabilizer.h kTightReach): every sample inside its tile, no ring needed.
+    plan.tightTile = s * 15.5f <= 14.25f;
+    return plan;
 }
 
 std::optional<VideoFastPath::Warp> VideoRecorder::computeStabilizerWarp(bool fastPathActive, bool filmFused) {
@@ -533,12 +572,19 @@ void VideoRecorder::record(VkCommandBuffer command, uint32_t frameSlot, uint32_t
                            const std::function<void(VkCommandBuffer, VkImageView, uint32_t, uint32_t)>& sceneMeter,
                            const rawrcam::geometry::LensDistortionModel* lensDistortion,
                            const color::DcpProfilePtr& dcp, float dcpWeight1, uint32_t lensMirror) {
+    meteredLive_ = false;
+    // Taken once: a later record() without a setMeterFrame() call meters its own frame.
+    const VideoDemosaic::Frame* meterFrame = meterFrame_;
+    meterFrame_ = nullptr;
     if (!resources_.tonemap_ || imageIndex >= output_.images_.size() || frameSlot >= resources_.monitor_.size() ||
         ((rawWidth < output_.extent_.width || rawHeight < output_.extent_.height) &&
          !videoRawUnderfits(rawWidth, rawHeight, output_.extent_.width, output_.extent_.height)))
         throw std::runtime_error("video output unavailable or RAW geometry invalid");
     // Rawr 17U fork: a recording built to follow the zoom takes this frame's (before anything reads its geometry).
-    resources_.demosaic_->setLiveZoom(rawrcam::camera::currentDigitalZoom());
+    // Dec 23 (audit 10): the rendered frame's own lens's zoom when the caller gave it (setFrameZoom), taken once.
+    const float frameZoom = frameZoom_;
+    frameZoom_ = -1.0f;
+    resources_.demosaic_->setLiveZoom(frameZoom > 0.0f ? frameZoom : rawrcam::camera::currentDigitalZoom());
     std::array<VkImageMemoryBarrier, 4> begins{};
     uint32_t beginCount = 0;
     auto addBegin = [&](VkImage image, VkImageLayout oldLayout, VkAccessFlags access) {
@@ -683,8 +729,13 @@ void VideoRecorder::record(VkCommandBuffer command, uint32_t frameSlot, uint32_t
         fastReason = "dcp";
     else if (lensDistortion || lensMirror != 0u)
         fastReason = "geometry";
-    else if (resources_.demosaic_->liveZoom() && !resources_.demosaic_->liveAtBase())
+    else if (resources_.demosaic_->liveZoom() && !resources_.demosaic_->liveAtBase() &&
+             !(fastZoomEnabled() && resources_.fast_->warpAvailable() &&
+               (!filmWanted || resources_.fast_->filmWarpAvailable())))
         fastReason = "zoom";  // Rawr 17U fork: zoomed in a recording that follows the zoom; back at 1x it returns.
+    // Rawr 17U fork (Dec 22): zoomed, the fast pass now draws the zoom window itself through its warped variant
+    // (a zoom-only homography, below); the full path's 4K demosaic and Lanczos took ~16-24 ms a frame at 4K60,
+    // past the 16.7 ms a frame has (Dec 22 recording: ~280 frames dropped by the render loop in 30 s).
     // The film runs inside the fast pass (VideoFastPath's film mode); without it, in the full path below.
     const bool filmFused = filmWanted && !fastReason && resources_.fast_->filmAvailable();
     if (filmWanted && !fastReason && !filmFused) fastReason = "film";
@@ -706,6 +757,13 @@ void VideoRecorder::record(VkCommandBuffer command, uint32_t frameSlot, uint32_t
     // With the film the fast pass has its own warped variants (Paulo, Dec 13: film recordings were not levelled;
     // Dec 17: with the film the crop moved in 2 px steps, ~12 times a second, which showed as shake).
     const auto warp = computeStabilizerWarp(fastReason == nullptr, filmFused);
+    // Zoomed on the fast pass: the stabiliser is off there (OIS takes over, as on the full path); the window is a
+    // zoom about the record area's centre, q = c + (o - c) / zoom.
+    std::optional<VideoFastPath::Warp> zoomWarp;
+    if (!fastReason && !(warp && warp->active) && resources_.demosaic_->liveZoom() &&
+        !resources_.demosaic_->liveAtBase())
+        zoomWarp = zoomOnlyWarp(*resources_.demosaic_, resources_.fast_->half());
+    const VideoFastPath::Warp* fastWarp = zoomWarp ? &*zoomWarp : (warp ? &*warp : nullptr);
     if (!fastReason) {
         tonemap::TonemapRecordInfo bakeTone{};
         bakeTone.cameraToWorkingColumnMajor3x3 = cameraToAp1.data();
@@ -735,11 +793,12 @@ void VideoRecorder::record(VkCommandBuffer command, uint32_t frameSlot, uint32_t
         resources_.fast_->record(command, frameSlot, developedFrame, *resources_.demosaic_, *resources_.fastBake_,
                                  bakeTone, target, output_.context_.queueFamily(),
                                  monitorEnabled ? resources_.monitor_[frameSlot].view : resources_.dummyMonitor_.view,
-                                 monitorEnabled, stagePool, warp ? &*warp : nullptr, [&] {
+                                 monitorEnabled, stagePool, fastWarp, [&] {
                                      const auto pipSpace = pipEncoding(params);
                                      output_.recordPip(command, imageIndex, pipSpace[0], pipSpace[1]);
                                  },
-                                 filmFused ? &filmPass : nullptr, bool(sceneMeter));
+                                 filmFused ? &filmPass : nullptr, bool(sceneMeter), meterFrame);
+        meteredLive_ = bool(sceneMeter) && resources_.fast_->meteredLive();
         // Rawr 17U fork: the scene meter (auto exposure while recording) on the pass's small camera-colour image -
         // the fast pass has no demosaiced frame for it, and without it the exposure froze when the recording began.
         if (sceneMeter) {

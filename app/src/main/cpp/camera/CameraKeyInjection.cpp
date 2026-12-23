@@ -181,6 +181,26 @@ CameraKeyInjectionResult applyCameraKeySettings(CameraRequest* request, const AC
     return result;
 }
 
+int clearCameraKeySettings(CameraRequest* request, const ACameraMetadata* characteristics,
+                           const std::vector<CameraKeySetting>& keys, const std::vector<CameraKeySetting>& keep,
+                           const char* cameraId, CameraKeySetting::Scope scope) {
+    if (!request) return 0;
+    int cleared = 0;
+    for (const auto& key : keys) {
+        if (!key.enabled || !keyAppliesIn(key.scope, scope)) continue;
+        const bool kept = std::any_of(keep.begin(), keep.end(), [&](const CameraKeySetting& k) {
+            return k.enabled && k.tag == key.tag && keyAppliesIn(k.scope, scope);
+        });
+        if (kept) continue;
+        const auto tag = resolveTag(characteristics, cameraId, key.tag, nullptr);
+        if (!tag) continue;
+        RequestEntry entry{};
+        if (request->get(*tag, &entry) != kRequestOk) continue;
+        if (request->set(*tag, entry.type, 0, nullptr) == kRequestOk) ++cleared;
+    }
+    return cleared;
+}
+
 void logCarriedKeys(const CameraRequest* sessionParameters, const CameraRequest* repeating,
                     const ACameraMetadata* characteristics, const std::vector<CameraKeySetting>& keys,
                     const char* cameraId, const std::function<void(const std::string&)>& diag) {

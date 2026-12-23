@@ -1,3 +1,4 @@
+#include "video/VideoPathState.h"
 #include "pipeline/BracketPreview.h"
 #include "capture/single/AutoTrigger.h"
 #include "pipeline/FrameSubmitCoordinator.h"
@@ -24,6 +25,7 @@
 #include <cstring>
 #include <cmath>
 #include <cstdlib>
+#include <limits>
 #include <stdexcept>
 #include <utility>
 
@@ -162,7 +164,8 @@ void markStabilizerFrame(const rawrcam::metadata::FrameMetadataSnapshot& metadat
         f.rawWidth = rawWidth;
         f.rawHeight = rawHeight;
         f.ois = rawrcam::geometry::stabilizerOisReported().load(std::memory_order_relaxed);
-        f.zoom = rawrcam::camera::currentDigitalZoom();
+        f.zoom = rawrcam::camera::frameDigitalZoom(c ? c->lensId : std::string(), rawrcam::camera::ZoomReader::Peek);
+        f.iso = int(metadata.sensitivity);
         diag.frame(f);
     }
     if (!engine.enabled()) return;
@@ -295,6 +298,8 @@ rawrcam::video::VideoLookahead* FrameSubmitCoordinator::lookaheadForRecording() 
                 lookahead_.reset();
             }
             lookaheadWarmupFrames_ = 0;  // a new ring fills again
+            lookaheadInWidth_ = lookaheadOutWidth_ = 0;
+            const uint32_t capacity = lookaheadCapacityWidth();
             const int64_t buildStartNs = clockNs(CLOCK_MONOTONIC);
             // debug.rawr.img_motion=1: thumbnails for the image-motion tracker (OIS + image stabilisation, step 1).
             char imgMotion[PROP_VALUE_MAX] = {};
@@ -302,12 +307,11 @@ rawrcam::video::VideoLookahead* FrameSubmitCoordinator::lookaheadForRecording() 
                                 rawrcam::geometry::imageStabSettings().on;
             pendingThumbs_.clear();
             lookahead_ = std::make_unique<rawrcam::video::VideoLookahead>(
-                vulkanContext_.physicalDevice(), vulkanContext_.device(), config_.rawWidth, config_.rawHeight, count,
-                thumbs);
+                vulkanContext_.physicalDevice(), vulkanContext_.device(), capacity, config_.rawHeight, count, thumbs);
             lookaheadBuildMs_ = (clockNs(CLOCK_MONOTONIC) - buildStartNs) / 1'000'000;
             lifecyclePort_.postDiagnostic("STAB_LOOKAHEAD active frames=" + std::to_string(count) +
                                           " raw=" + std::to_string(config_.rawWidth) + "x" +
-                                          std::to_string(config_.rawHeight));
+                                          std::to_string(config_.rawHeight) + " capacity=" + std::to_string(capacity));
             return lookahead_.get();
         } catch (const std::exception& e) {
             lookahead_.reset();
@@ -319,10 +323,16 @@ rawrcam::video::VideoLookahead* FrameSubmitCoordinator::lookaheadForRecording() 
         }
     };
     // The frame count is latched for the whole recording (switching mid-clip would drop or repeat frames), but the
-    // ring must always match the RAW it copies: a geometry change mid-clip rebuilds it and warms up again.
+    // ring must always hold the RAW it copies: a geometry change mid-clip it cannot hold (another height, a wider RAW)
+    // rebuilds it and warms up again. Rawr 17U fork (Dec 24): a narrower RAW of the same height (camera 0's Tele,
+    // 4080 wide beside 4096) fits, so a Tele switch keeps the buffered frames.
     if (recording == lookaheadRecording_) {
         if (lookaheadFailed_ || !lookahead_) return nullptr;
-        if (lookahead_->matches(config_.rawWidth, config_.rawHeight, lookahead_->frames())) return lookahead_.get();
+        if (lookahead_->accepts(config_.rawWidth, config_.rawHeight, lookahead_->frames()) &&
+            (lookahead_->capacityWidth() == config_.rawWidth || stabRingShared()))
+            return lookahead_.get();
+        LOGI("STAB_LOOKAHEAD_REBUILD raw=%ux%u ring=%ux%u (does not fit: buffered frames dropped)", config_.rawWidth,
+             config_.rawHeight, lookahead_->capacityWidth(), lookahead_->ringHeight());
         return build(lookahead_->frames());
     }
     lookaheadRecording_ = recording;
@@ -357,11 +367,39 @@ rawrcam::video::VideoLookahead* FrameSubmitCoordinator::lookaheadForRecording() 
         return nullptr;
     }
     const uint32_t count = static_cast<uint32_t>(frames);
-    if (lookahead_ && lookahead_->matches(config_.rawWidth, config_.rawHeight, count)) {
+    if (lookahead_ && lookahead_->accepts(lookaheadCapacityWidth(), config_.rawHeight, count)) {
         lookahead_->reset();
+        lookaheadInWidth_ = lookaheadOutWidth_ = 0;
         return lookahead_.get();
     }
     return build(count);
+}
+
+uint32_t FrameSubmitCoordinator::lookaheadCapacityWidth() const {
+    // The widest RAW of this height the recording can switch to: this lens's, or another camera 0 lens's whose stage
+    // was asked for (VideoSession::prebuildLens). Bounded to 1/8 wider than this lens's (a few MB a slot at 4K).
+    // `adb shell setprop debug.rawr.stab_ring 0`: the ring holds only its own lens's width (rebuilt at a Tele switch).
+    uint32_t capacity = config_.rawWidth;
+    if (videoOutput_ && stabRingShared()) {
+        const uint32_t other = videoOutput_->lensRawWidthMax(config_.rawHeight);
+        if (other > capacity && other <= config_.rawWidth + config_.rawWidth / 8u) capacity = other;
+    }
+    return capacity;
+}
+
+bool FrameSubmitCoordinator::stabRingShared() {
+    char value[PROP_VALUE_MAX] = {};
+    __system_property_get("debug.rawr.stab_ring", value);
+    return value[0] != '0';
+}
+
+bool FrameSubmitCoordinator::selectVideoRawStage(uint32_t rawWidth, uint32_t rawHeight,
+                                                 const rawrcam::metadata::CameraContextMetadata* context) {
+    if (!videoOutput_) return true;
+    const auto kept = context ? rawrcam::video::contextKeptArea(rawWidth, rawHeight, *context,
+                                                                videoHighFps_.load(std::memory_order_relaxed))
+                              : rawrcam::video::VideoKeptArea{};
+    return videoOutput_->selectRawStage(rawWidth, rawHeight, kept, context != nullptr);
 }
 
 void FrameSubmitCoordinator::shutdownDeviceResources() noexcept {
@@ -393,9 +431,25 @@ void FrameSubmitCoordinator::trimPairer() {
     const bool firstPairPending = firstPairGeneration_.load(std::memory_order_relaxed) != config_.generation;
     const bool late = packed14_.load(std::memory_order_relaxed) || lateResults_.load(std::memory_order_relaxed) ||
                       firstPairPending;
+    // Audit 12 (frame loss): while recording, a RAW whose result is more than a frame late was evicted (~0.3-0.4% of a
+    // 4K60 take). `adb shell setprop debug.rawr.video_pairer 2` lets two wait while recording (it takes the readers'
+    // last spare image); on by default since the lens13 phone test (54 vs 64 frames lost over 3 takes, no maxImages
+    // starvation); `0` turns it off.
+    static std::atomic<int64_t> pairerPropAtMs{-1};
+    static std::atomic<int> pairerPropValue{2};
+    if (const int64_t nowMs = std::chrono::duration_cast<std::chrono::milliseconds>(
+                                  std::chrono::steady_clock::now().time_since_epoch())
+                                  .count();
+        nowMs - pairerPropAtMs.load(std::memory_order_relaxed) > 2000) {
+        char value[PROP_VALUE_MAX] = {};
+        __system_property_get("debug.rawr.video_pairer", value);
+        pairerPropValue.store(value[0] == '0' ? 0 : 2, std::memory_order_relaxed);
+        pairerPropAtMs.store(nowMs, std::memory_order_relaxed);
+    }
+    const size_t videoPairer = videoActive() && pairerPropValue.load(std::memory_order_relaxed) == 2 ? 2 : 0;
     const size_t maxImages = capturePort_.fullSizeStillPending() ? kMaxPairerImagesFullSize
                              : late ? kMaxPairerImagesLofic
-                                    : kMaxPairerImages;
+                                    : std::max(kMaxPairerImages, videoPairer);
     const uint64_t dropped = framePairer_->trim(maxImages, kMaxPairerMetadata);
     performanceTracker_.recordDropped(dropped);
     if (videoActive()) videoDropReasons_.pairer += dropped;
@@ -552,6 +606,15 @@ bool FrameSubmitCoordinator::submitMatchedFrame(rawrcam::imaging::MatchedFrame& 
     return accepted;
 }
 
+// Rawr 17U fork (Dec 23, audit 10): log only. With the PTS guard on this never fires; if it does, something reorders
+// frames after the acquire (the look-ahead) and the guard belongs at the present.
+void FrameSubmitCoordinator::notePresentedPts(uint64_t pts) {
+    if (lastPresentedPtsNs_ != 0 && pts <= lastPresentedPtsNs_)
+        lifecyclePort_.postDiagnostic("VIDEO_PTS_NONMONOTONIC_PRESENT pts=" + std::to_string(pts) +
+                                      " last=" + std::to_string(lastPresentedPtsNs_));
+    lastPresentedPtsNs_ = pts;
+}
+
 std::optional<FrameSubmitCoordinator::AcquiredSubmit> FrameSubmitCoordinator::acquireSubmitSlot(
     const SubmitParams& params, pipeline::FrameSlot* slot, uint32_t slotIndex) {
     auto& trace = rawrcam::diagnostics::RuntimeTraceRecorder::instance();
@@ -565,18 +628,40 @@ std::optional<FrameSubmitCoordinator::AcquiredSubmit> FrameSubmitCoordinator::ac
     std::optional<uint32_t> videoIndex;
     // Frames captured before the encoder swapchain existed predate the
     // recording; stamping them would put PTS before the file's start.
+    const int64_t liveEncoderNs = encoderTimestampNs(metadata, params.timestampNs);
     const bool preRoll = videoOutput_ && videoOutput_->ready() && videoOutput_->stampsPresentTime() &&
-                         encoderTimestampNs(metadata, params.timestampNs) < videoOutput_->startedAtNs();
+                         liveEncoderNs < videoOutput_->startedAtNs();
     if (videoOutput_ && videoOutput_->ready() && config_.diagnosticMode == 0u && !preRoll) {
+        if (videoPtsRecording_ != videoOutput_->startedAtNs()) {  // a new recording
+            videoPtsRecording_ = videoOutput_->startedAtNs();
+            lastVideoPtsNs_ = std::numeric_limits<int64_t>::min();
+            lastPresentedPtsNs_ = 0;
+            videoPtsGuardLogged_ = 0;
+            char value[PROP_VALUE_MAX]{};
+            videoPtsGuard_ = !(__system_property_get("debug.rawr.pts_guard", value) > 0 && value[0] == '0');
+        }
         const auto videoExtent = videoOutput_->extent();
-        // Rawr 17U fork: a lens switched in while recording may be a little short of the frame (resampled up).
-        if ((videoExtent.width <= config_.rawWidth && videoExtent.height <= config_.rawHeight) ||
-            rawrcam::video::videoRawUnderfits(config_.rawWidth, config_.rawHeight, videoExtent.width,
-                                              videoExtent.height)) {
+        // Rawr 17U fork (Dec 23, audit 10): a frame at or before the last one encoded is dropped (MediaMuxer refuses a
+        // PTS that goes back; at a camera 0 switch the new lens's first frames can be older than the old lens's last).
+        // Its time span is covered by the frames already encoded: no hole in the timeline. Counted as stale.
+        if (videoPtsGuard_ && liveEncoderNs <= lastVideoPtsNs_) {
+            ++videoDrops_;
+            ++videoDropReasons_.stale;
+            if (videoPtsGuardLogged_++ < 16)
+                lifecyclePort_.postDiagnostic("VIDEO_PTS_GUARD_DROP encoderNs=" + std::to_string(liveEncoderNs) +
+                                              " lastNs=" + std::to_string(lastVideoPtsNs_) + " behindUs=" +
+                                              std::to_string((lastVideoPtsNs_ - liveEncoderNs) / 1000) +
+                                              " generation=" + std::to_string(config_.generation) +
+                                              " ordinal=" + std::to_string(metadata.frameOrdinal));
+        } else if ((videoExtent.width <= config_.rawWidth && videoExtent.height <= config_.rawHeight) ||
+                   rawrcam::video::videoRawUnderfits(config_.rawWidth, config_.rawHeight, videoExtent.width,
+                                                     videoExtent.height)) {
+            // Rawr 17U fork: a lens switched in while recording may be a little short of the frame (resampled up).
             uint32_t index = 0;
-            if (videoOutput_->acquire(slotIndex, &index, metadata.frameOrdinal, params.timestampNs))
+            if (videoOutput_->acquire(slotIndex, &index, metadata.frameOrdinal, params.timestampNs)) {
                 videoIndex = index;
-            else {
+                lastVideoPtsNs_ = liveEncoderNs;
+            } else {
                 ++videoDrops_;
                 ++videoDropReasons_.encoderBusy;
             }
@@ -1005,11 +1090,15 @@ void FrameSubmitCoordinator::submitSplitVideoAndMonitor(const SubmitParams& para
     uint32_t thumbSlot = 0;
     int64_t thumbRow0Ns = 0;
     const rawrcam::video::VideoLookahead::Delayed* delayed = nullptr;
+    bool sceneMeteredLive = false;  // the scene meter read the live frame, not the delayed one it rendered
     uint64_t presentTimestampNs = static_cast<uint64_t>(encoderTimestampNs(metadata, params.timestampNs));
     try {
         performanceTracker_.markVideoProcessBegin(current, slotIndex, true);
         markStabilizerFrame(metadata, params.timestampNs, config_.rawWidth, config_.rawHeight);
         const rawrcam::video::VideoDemosaic::Frame* renderFrame = &frame;
+        // The rendered frame's own RAW size: the delayed frame's with look-ahead (a lens switch reaches the encoder a
+        // ring later than the camera, and camera 0's Tele RAW is narrower than the other lenses').
+        uint32_t renderRawWidth = config_.rawWidth, renderRawHeight = config_.rawHeight;
         const std::array<float, 9>* renderAp1 = &cameraToAp1;
         const tonemap::TonemapParams* renderTone = &tone;
         rawrcam::video::VideoDemosaic::Frame delayedFrame{};
@@ -1062,7 +1151,15 @@ void FrameSubmitCoordinator::submitSplitVideoAndMonitor(const SubmitParams& para
             meta.colorState = *params.colorState;
             meta.wb = params.wb;
             meta.sensorToSrgb = params.sensorToSrgb;
-            const auto* due = ring->push(current, frame, std::move(meta));
+            if (lookaheadInWidth_ != 0 && lookaheadInWidth_ != config_.rawWidth) {
+                LOGI("STAB_LOOKAHEAD_WIDTH_IN raw=%ux%u was=%u capacity=%u frames=%u (kept: no rebuild)",
+                     config_.rawWidth, config_.rawHeight, lookaheadInWidth_, ring->capacityWidth(), ring->frames());
+                lifecyclePort_.postDiagnostic("STAB_LOOKAHEAD_WIDTH_IN raw=" + std::to_string(config_.rawWidth) + "x" +
+                                              std::to_string(config_.rawHeight) +
+                                              " was=" + std::to_string(lookaheadInWidth_));
+            }
+            lookaheadInWidth_ = config_.rawWidth;
+            const auto* due = ring->push(current, frame, config_.rawWidth, config_.rawHeight, std::move(meta));
             if (ring->thumbnails()) {
                 thumbPending = true;
                 thumbSlot = ring->lastPushSlot();
@@ -1074,11 +1171,32 @@ void FrameSubmitCoordinator::submitSplitVideoAndMonitor(const SubmitParams& para
                 lookaheadDrained_ = true;
                 due = nullptr;
             }
+            // Rawr 17U fork (Dec 24, stab-tele-ring): the delayed frame renders with its own lens's RAW stage (the
+            // switch swapped in the new lens's a ring earlier). None fits it (its lens could not fill the
+            // recording): left out, as such a lens's frames are without look-ahead.
+            if (due && !selectVideoRawStage(due->rawWidth, due->rawHeight,
+                                            due->metadata ? due->metadata->cameraContext.get() : nullptr)) {
+                LOGE("STAB_LOOKAHEAD_FRAME_SKIPPED raw=%ux%u (no RAW stage fits it)", due->rawWidth, due->rawHeight);
+                due = nullptr;
+            }
             delayed = due;
             if (!due) {
                 lookaheadWarmup = true;
                 if (!lookaheadDrained_) ++lookaheadWarmupFrames_;
+                // The live frame is rendered (viewfinder only): its own lens's stage.
+                (void)selectVideoRawStage(config_.rawWidth, config_.rawHeight, metadata.cameraContext.get());
             } else {
+                renderRawWidth = due->rawWidth;
+                renderRawHeight = due->rawHeight;
+                if (lookaheadOutWidth_ != 0 && lookaheadOutWidth_ != due->rawWidth) {
+                    LOGI("STAB_LOOKAHEAD_WIDTH_OUT raw=%ux%u was=%u live=%ux%u stride=%u ordinal=%llu", due->rawWidth,
+                         due->rawHeight, lookaheadOutWidth_, config_.rawWidth, config_.rawHeight,
+                         due->frame.rawStridePixels, static_cast<unsigned long long>(due->frameOrdinal));
+                    lifecyclePort_.postDiagnostic("STAB_LOOKAHEAD_WIDTH_OUT raw=" + std::to_string(due->rawWidth) +
+                                                  "x" + std::to_string(due->rawHeight) +
+                                                  " was=" + std::to_string(lookaheadOutWidth_));
+                }
+                lookaheadOutWidth_ = due->rawWidth;
                 delayedFrame = due->frame;
                 delayedFrame.rawView = frame.rawView;  // unused (the ring buffer is read), but a live handle
                 renderFrame = &delayedFrame;
@@ -1110,6 +1228,12 @@ void FrameSubmitCoordinator::submitSplitVideoAndMonitor(const SubmitParams& para
         videoOutput_->setDcpProfile(renderMeta.cameraContext ? renderMeta.cameraContext->dcpProfile : nullptr,
                                     delayed && delayed->colorState ? delayed->colorState->calibrationWeight1
                                                                    : params.colorState->calibrationWeight1);
+        // Rawr 17U fork (Dec 23, audit 10): the zoom of the rendered frame's own lens (camera/DigitalZoom.h), so the
+        // old lens's frames the look-ahead hands back after a switch keep its zoom. Off: the one zoom, as before.
+        if (rawrcam::camera::zoomPerLens())
+            videoOutput_->setFrameZoom(rawrcam::camera::frameDigitalZoom(
+                renderMeta.cameraContext ? renderMeta.cameraContext->lensId : std::string(),
+                rawrcam::camera::ZoomReader::Video));
         std::function<void(VkCommandBuffer, VkImageView, uint32_t, uint32_t)> sceneMeter;
         if (diagnosticsPort_.sceneKeyMeteringEnabled()) {
             const auto outExtent = videoOutput_->extent();
@@ -1117,18 +1241,18 @@ void FrameSubmitCoordinator::submitSplitVideoAndMonitor(const SubmitParams& para
                 // Spot, focus, and WB sample are on the full frame; the video image is its record crop
                 // (computed against the full video output extent, even when `view` is the half-res meter target).
                 const auto* cc = renderMeta.cameraContext.get();
-                const auto kept = cc ? rawrcam::video::contextKeptArea(config_.rawWidth, config_.rawHeight, *cc,
+                const auto kept = cc ? rawrcam::video::contextKeptArea(renderRawWidth, renderRawHeight, *cc,
                                                                         videoHighFps_.load(std::memory_order_relaxed))
                                      : rawrcam::video::VideoKeptArea{};
                 const auto crop = rawrcam::video::videoSourceRect(
-                    config_.rawWidth, config_.rawHeight, outExtent.width, outExtent.height, kept,
+                    renderRawWidth, renderRawHeight, outExtent.width, outExtent.height, kept,
                     rawrcam::video::videoResampleEnabled());
                 const auto toCrop = [&](const std::array<float, 4>& source) {
                     std::array<float, 4> out{};
                     if (!(source[2] > source[0]) || crop.width <= 0 || crop.height <= 0) return out;
                     for (int i = 0; i < 4; ++i) {
                         const bool x = (i % 2) == 0;
-                        const float raw = source[i] * float(x ? config_.rawWidth : config_.rawHeight);
+                        const float raw = source[i] * float(x ? renderRawWidth : renderRawHeight);
                         const float origin = float(x ? crop.x : crop.y);
                         const float extent = float(x ? crop.width : crop.height);
                         out[i] = std::clamp((raw - origin) / extent, 0.0f, 1.0f);
@@ -1136,17 +1260,28 @@ void FrameSubmitCoordinator::submitSplitVideoAndMonitor(const SubmitParams& para
                     if (!(out[2] > out[0] && out[3] > out[1])) out = {};
                     return out;
                 };
+                // The live frame's own colour when the meter read it (VideoRecorder::setMeterFrame).
+                const bool live = !delayed || videoOutput_->meteredLive();
                 resources_.recorder()->recordSceneExposure(
-                    cmd, slotIndex, view, width, height, delayed ? delayed->sensorToSrgb : params.sensorToSrgb,
-                    delayed ? delayed->wb : params.wb,
+                    cmd, slotIndex, view, width, height, live ? params.sensorToSrgb : delayed->sensorToSrgb,
+                    live ? params.wb : delayed->wb,
                     toCrop(diagnosticsPort_.sceneMeteringSpot()), diagnosticsPort_.sceneMeteringWeighting(),
                     toCrop(diagnosticsPort_.sceneMeteringFocus()), toCrop(diagnosticsPort_.sceneWbSample()),
                     lofic.headroom);
             };
         }
-        videoOutput_->record(current, slotIndex, *acquired.videoIndex, config_.rawWidth, config_.rawHeight,
+        // Rawr 17U fork, mikebilly (Dec 14): auto exposure meters the live frame, not the delayed one the ring hands
+        // back (a third of a second late); only a RAW buffer can be read again here.
+        // Rawr 17U fork (Dec 24): only a live frame of the rendered one's RAW size (the meter crops it with the
+        // rendered frame's stage); for a ring after a Tele switch the delayed frame is metered.
+        videoOutput_->setMeterFrame(delayed && directBuffer && renderRawWidth == config_.rawWidth &&
+                                            renderRawHeight == config_.rawHeight
+                                        ? &frame
+                                        : nullptr);
+        videoOutput_->record(current, slotIndex, *acquired.videoIndex, renderRawWidth, renderRawHeight,
                              *renderFrame, *renderAp1, *renderTone, performanceTracker_,
                              acquired.swapIndex.has_value(), splitSubmit, sceneMeter);
+        sceneMeteredLive = delayed != nullptr && videoOutput_->meteredLive();
         if (!directBuffer && !bridgeCopy) {
             releaseRawInputImage(current, *acquired.raw, vulkanContext_.queueFamily(),
                                  VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_READ_BIT);
@@ -1195,6 +1330,9 @@ void FrameSubmitCoordinator::submitSplitVideoAndMonitor(const SubmitParams& para
     if (thumbPending && lookahead_) pendingThumbs_.push_back({lookahead_.get(), thumbSlot, slot->fence, thumbRow0Ns, ++thumbSeq_});
     // Scene-key / AE feedback pairs this slot's meter reading with the metadata of the image it measured.
     slot->metadataSnapshot = delayed && delayed->metadata ? *delayed->metadata : metadata;
+    // ... unless the meter read the live frame: then AE pairs it with the live metadata.
+    if (sceneMeteredLive) slot->sceneMetadataSnapshot = metadata;
+    else slot->sceneMetadataSnapshot.reset();
     slot->colorStateSnapshot = delayed && delayed->colorState ? *delayed->colorState : *params.colorState;
     performanceTracker_.recordSubmitted();
 
@@ -1205,6 +1343,7 @@ void FrameSubmitCoordinator::submitSplitVideoAndMonitor(const SubmitParams& para
             // Not encoded: the ring is still filling, or the frame is past a stop point.
             (void)videoOutput_->cancel(vulkanContext_.queue(), *acquired.videoIndex);
         } else {
+            notePresentedPts(presentTimestampNs);
             videoPresent = videoOutput_->present(vulkanContext_.queue(), slotIndex, *acquired.videoIndex,
                                                  presentTimestampNs);
         }
@@ -1338,7 +1477,7 @@ void FrameSubmitCoordinator::drainThumbnails() noexcept {
         if (status == VK_SUCCESS) {
             if (!imageMotion_) imageMotion_ = std::make_unique<rawrcam::video::ImageMotionWorker>();
             if (const uint8_t* pixels = lookahead_->thumbnail(e.slot))
-                imageMotion_->submit(e.row0Ns, pixels, lookahead_->thumbWidth(), lookahead_->thumbHeight(),
+                imageMotion_->submit(e.row0Ns, pixels, lookahead_->thumbWidth(e.slot), lookahead_->thumbHeight(),
                                      lookahead_->thumbBlock());
         }
         pendingThumbs_.pop_front();
@@ -1561,6 +1700,10 @@ FrameSubmitCoordinator::RecordedSubmit FrameSubmitCoordinator::recordSubmitComma
             videoOutput_->setLensMirror(metadata.cameraContext ? metadata.cameraContext->profileMirror : 0u);
             videoOutput_->setDcpProfile(metadata.cameraContext ? metadata.cameraContext->dcpProfile : nullptr,
                                         params.colorState->calibrationWeight1);
+            if (rawrcam::camera::zoomPerLens())  // audit 10: this frame's own lens's zoom (see the look-ahead path)
+                videoOutput_->setFrameZoom(rawrcam::camera::frameDigitalZoom(
+                    metadata.cameraContext ? metadata.cameraContext->lensId : std::string(),
+                    rawrcam::camera::ZoomReader::Video));
             markStabilizerFrame(metadata, params.timestampNs, config_.rawWidth, config_.rawHeight);
             videoOutput_->record(slot->command, slotIndex, *acquired.videoIndex, config_.rawWidth, config_.rawHeight,
                                  videoFrame, cameraToAp1, frameTonemapParams, performanceTracker_);
@@ -1680,9 +1823,9 @@ void FrameSubmitCoordinator::submitAndPresent(const SubmitParams& params, const 
         VkResult videoPresent = VK_SUCCESS;
         {
             std::lock_guard<std::mutex> queueLock(queueSubmitMutex_);
-            videoPresent =
-                videoOutput_->present(vulkanContext_.queue(), slotIndex, *acquired.videoIndex,
-                                      static_cast<uint64_t>(encoderTimestampNs(metadata, params.timestampNs)));
+            const auto pts = static_cast<uint64_t>(encoderTimestampNs(metadata, params.timestampNs));
+            notePresentedPts(pts);
+            videoPresent = videoOutput_->present(vulkanContext_.queue(), slotIndex, *acquired.videoIndex, pts);
         }
         if (videoPresent == VK_SUCCESS || videoPresent == VK_SUBOPTIMAL_KHR)
             ++videoSubmitted_;
@@ -1975,6 +2118,18 @@ bool FrameSubmitCoordinator::submitAhb(uint64_t timestampNs, rawrcam::imaging::R
                      (long long)lookaheadBuildMs_, startDiagLine_.c_str());
             }
         }
+        // Rawr 17U fork (Dec 22): the reasons for the whole recording, every 2 s (running totals; only the first
+        // 1.5 s were logged, so ~280 render-loop drops in a 4K60 take could not be told apart).
+        if (startDiagDone_ && wallNs - dropDiagNs_ > 2'000'000'000) {
+            dropDiagNs_ = wallNs;
+            const auto& r = videoDropReasons_;
+            LOGI("VIDEO_DROP_REASONS noSlot=%llu encoderBusy=%llu presentFail=%llu pairer=%llu stale=%llu "
+                 "submitFail=%llu geometry=%llu submitted=%llu path=%s",
+                 (unsigned long long)r.noSlot, (unsigned long long)r.encoderBusy, (unsigned long long)r.presentFail,
+                 (unsigned long long)r.pairer, (unsigned long long)r.stale, (unsigned long long)r.submitFail,
+                 (unsigned long long)r.geometry, (unsigned long long)videoSubmitted_,
+                 rawrcam::video::videoPathState().load(std::memory_order_relaxed));
+        }
     }
     const SubmitParams params{timestampNs, ahb, acquireFenceFd, &lease,    black,
                               white,       wb,  sensorToSrgb,   &metadata, &colorState};
@@ -2059,7 +2214,7 @@ void FrameSubmitCoordinator::reportRenderedFeedback(uint32_t slotIndex, const pi
 
 void FrameSubmitCoordinator::reportSceneKey(uint32_t slotIndex, const pipeline::FrameSlot& slot) {
     if (!slot.metadataSnapshot) return;
-    const auto& metadata = *slot.metadataSnapshot;
+    const auto& metadata = slot.sceneMetadataSnapshot ? *slot.sceneMetadataSnapshot : *slot.metadataSnapshot;
     const auto key = diagnosticsPort_.updateSceneKey(slotIndex, metadata, slot.timestampNs, videoActive());
     if (!key) return;
     auto& trace = rawrcam::diagnostics::RuntimeTraceRecorder::instance();
@@ -2097,6 +2252,7 @@ void FrameSubmitCoordinator::retireSlot(uint32_t slotIndex, pipeline::FrameSlot&
                  static_cast<int32_t>(slotIndex));
     reportRenderedFeedback(slotIndex, slot);
     reportSceneKey(slotIndex, slot);
+    slot.sceneMetadataSnapshot.reset();
     reportAuditFrame(slot);
 
     if (slot.imageLease) {

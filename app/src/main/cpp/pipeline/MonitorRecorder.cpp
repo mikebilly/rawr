@@ -121,7 +121,8 @@ void MonitorRecorder::recordOverlays(const MonitorFrame& in) const {
                             in.renderedExposureFeedbackEnabled, in.scopeWidth, in.scopeHeight);
         performance_.markScopesDone(in.command, in.slotIndex);
         monitoringOverlay_.record(in.command, in.slotIndex, in.linearView, in.linearImage, in.tonemappedView,
-                                  in.tonemappedImage, in.shadowLiftEv, in.blackPointEv, in.focusDetailScale);
+                                  in.tonemappedImage, in.shadowLiftEv, in.blackPointEv, in.focusDetailScale, in.width,
+                                  in.height);
         performance_.markOverlayDone(in.command, in.slotIndex);
     } else {
         performance_.markScopesDone(in.command, in.slotIndex);

@@ -159,6 +159,31 @@ static int64_t steadyClockNowNs() {
         .count();
 }
 
+bool SessionFrameCallbacks::selectRawrAeLocked(std::uint64_t generation) {
+    if (generation == rawrAeCameraGeneration_) return true;
+    // LOFIC's own exposure state belongs to the camera it metered: another camera starts it over. Here, where the
+    // camera changes: postGainFor (the render) switches before updateRawrAe sees the frame.
+    if (loficAe_.primed()) loficAe_.reset();
+    loficPreviewIso_.reset();
+    loficNormal_.reset();
+    auto found = std::find_if(rawrAeStash_.begin(), rawrAeStash_.end(),
+                              [generation](const auto& e) { return e.first == generation; });
+    std::unique_ptr<rawrcam::color::rawr_ae::Controller> next;
+    if (found != rawrAeStash_.end()) {
+        next = std::move(found->second);
+        rawrAeStash_.erase(found);
+    }
+    if (rawrAeCameraGeneration_ != 0 && rawrAe_->primed()) {
+        rawrAeStash_.emplace_back(rawrAeCameraGeneration_, std::move(rawrAe_));
+        constexpr std::size_t kStashed = 3;  // the parked lenses, and one left from a restart at most
+        if (rawrAeStash_.size() > kStashed) rawrAeStash_.erase(rawrAeStash_.begin());
+    }
+    const bool kept = next != nullptr;
+    rawrAe_ = kept ? std::move(next) : std::make_unique<rawrcam::color::rawr_ae::Controller>();
+    rawrAeCameraGeneration_ = generation;
+    return kept;
+}
+
 bool SessionFrameCallbacks::rawrAeEngaged() const {
     const auto* controller = engine_->cameraControls_.controller();
     return controller && controller->rawrAeContext().engaged;
@@ -187,19 +212,23 @@ void SessionFrameCallbacks::updateRawrAe(const image_scopes::SceneExposureStatsD
     std::lock_guard<std::mutex> lock(rawrAeMutex_);
     // A different camera (lens switch, session rebuild) starts over from its first frame.
     const std::uint64_t generation = metadata.cameraContext ? metadata.cameraContext->cameraContextGeneration : 0;
-    if (!context.engaged || generation != rawrAeCameraGeneration_) {
-        if (rawrAe_.primed()) rawrAe_.reset();
+    if (!context.engaged) {
+        if (rawrAe_->primed()) rawrAe_->reset();
+        rawrAeStash_.clear();
+        lastShownResidualEv_.reset();  // audit 9: an old lift on the first frames after A comes back
         if (loficAe_.primed()) loficAe_.reset();
         loficPreviewIso_.reset();
         loficNormal_.reset();
         rawrAeCameraGeneration_ = generation;
         setSceneTone(0.0f, 0.0f, 0.0f, timestampNs);
-        if (!context.engaged) return;
+        return;
     }
-    // One-shot bracket/probe exposures say nothing about the repeating scene.
+    // One-shot bracket/probe exposures say nothing about the repeating scene (and a late one from another lens must not
+    // switch the controller in use, nor push a parked lens's out of the stash).
     if (!stats || !(clipLuma > 0.0f) || metadata.loficExposureTransient ||
         (metadata.optimizedStillRequestId && *metadata.optimizedStillRequestId != 0))
         return;
+    (void)selectRawrAeLocked(generation);
     const auto exposure = rawrFrameExposure(metadata, context.reportedPerRequest);
     if (!exposure) return;
     const bool loficActive = rawrcam::imaging::LoficGrab::instance().active();
@@ -223,7 +252,7 @@ void SessionFrameCallbacks::updateRawrAe(const image_scopes::SceneExposureStatsD
         constexpr float kLowLightCeilingEv = 1.5f;
         float ceilingEv = -bracketFloorEv;
         if (ceilingEv > kLowLightCeilingEv) {
-            const double aimLog = rawrAe_.last() ? rawrAe_.last()->targetLogExposure : exposure->logExposure();
+            const double aimLog = rawrAe_->last() ? rawrAe_->last()->targetLogExposure : exposure->logExposure();
             const float t = std::clamp(float((aimLog - std::log2(kLowLightBegin)) * 0.5), 0.0f, 1.0f);
             ceilingEv += (kLowLightCeilingEv - ceilingEv) * t;
         }
@@ -287,12 +316,18 @@ void SessionFrameCallbacks::updateRawrAe(const image_scopes::SceneExposureStatsD
                                                           meterPolicy.clippedOverEv, reportedPerRequest);
     }
     if (!meter && loficAe_.primed()) loficAe_.reset();
-    // Video upstream: the Slow filter. Rawr 17U fork, responsive video AE (Stabilisation lab, debug.rawr.video_ae_fast):
-    // the user's speed, and the sensor leads a darkening so highlights do not clip during the fade.
+    // Video upstream: the Slow filter. Rawr 17U fork, responsive video AE (Stabilisation lab, debug.rawr.video_ae_fast,
+    // on by default): the Fast filter whatever the photo setting says, and the sensor leads a darkening so highlights
+    // do not clip during the fade - a pan to a window settles in about a third of a second, like the stock camera
+    // (mikebilly, Dec 14: it stayed blown out ~0.5 s, then dimmed over a second).
     const bool responsiveVideo = context.video && rawrcam::geometry::stabilizerTuning().videoAeResponsive;
-    auto filterPolicy = ae::filterPolicyForSpeed(context.video && !responsiveVideo ? 0 : context.config.speed);
+    auto filterPolicy =
+        ae::filterPolicyForSpeed(context.video ? (responsiveVideo ? 2 : 0) : context.config.speed);
     filterPolicy.sensorLeadsDarkening = responsiveVideo;
-    if (const auto step = rawrAe_.update(f, settings, context.userEv, meterPolicy, filterPolicy)) {
+    // Only the lens in use asks for an exposure: a frame still in flight from the lens just left meters its own
+    // controller (kept for its return) but must not set the new lens's exposure.
+    if (const auto step = rawrAe_->update(f, settings, context.userEv, meterPolicy, filterPolicy);
+        step && (generation == 0 || context.generation == 0 || generation == context.generation)) {
         const float toneWeight =
             std::max(ae::backlitSceneWeight(step->metered.sceneEv100, step->metered.highlightNeedEv, meterPolicy),
                      std::min(1.0f, step->metered.dimLiftEv / k17uDimLiftFullEv) * step->metered.dimScale);
@@ -398,7 +433,7 @@ void SessionFrameCallbacks::setSceneTone(float shadows, float rangeCut, float hi
 
 SessionFrameCallbacks::Daylight17u SessionFrameCallbacks::daylight17u() const {
     std::lock_guard<std::mutex> lock(rawrAeMutex_);
-    const auto step = rawrAe_.last();
+    const auto step = rawrAe_->last();
     return {step ? step->metered.brightLiftEv + step->metered.guardRecoverEv + step->metered.dimLiftEv : 0.0f, sceneShadows_, sceneRangeCut_,
             sceneHighlightsCut_};
 }
@@ -417,22 +452,39 @@ float SessionFrameCallbacks::postGainFor(const rawrcam::metadata::FrameMetadataS
         const auto exposure = rawrFrameExposure(metadata, context.reportedPerRequest);
         const bool tagged = metadata.optimizedStillRequestId && *metadata.optimizedStillRequestId != 0;
         std::lock_guard<std::mutex> lock(rawrAeMutex_);
+        // Rawr 17U fork (Dec 15): a lens switch's first frames reached here before updateRawrAe started the AE over
+        // for the new lens, and took the old lens's target: each lens needs its own exposure for the same picture
+        // (1x f/1.67 vs 0.6x / tele), so 1x -> 0.6x showed ~1.3 EV dark and back one over-bright frame. Start over here.
+        // Only a repeating frame does: a still delivered late from the lens before (generations are not in order:
+        // going back to a parked lens returns to its older one) must not reset the AE running now; it skips the
+        // residual instead.
+        bool otherLens = false;
+        if (const std::uint64_t generation =
+                metadata.cameraContext ? metadata.cameraContext->cameraContextGeneration : 0;
+            generation != 0 && generation != rawrAeCameraGeneration_) {
+            // Nor does a frame from a lens that is not the one in use (an untagged ZSL reference finishing late).
+            if (tagged || (context.generation != 0 && generation != context.generation)) {
+                otherLens = true;
+            } else {
+                (void)selectRawrAeLocked(generation);
+            }
+        }
         // The request in effect when the frame was taken: a burst is asked for its gain only once it
         // is in (seconds later for 200 MP frames), by which time the viewfinder may have moved on.
-        const auto& last = rawrAe_.last();
-        const auto requested = rawrAe_.requestLogExposureAt(metadata.timestampNs);
+        const auto& last = rawrAe_->last();
+        const auto requested = rawrAe_->requestLogExposureAt(metadata.timestampNs);
         const bool atRepeating =
             !tagged || (exposure && (requested || last) &&
                         std::abs(exposure->logExposure() -
                                  requested.value_or(last ? std::log2(double(last->request.shutterNs) *
                                                                      double(last->request.iso))
                                                          : 0.0)) < 0.15);
-        if (exposure && atRepeating) {
+        if (exposure && atRepeating && !otherLens) {
             // Extra attenuation is local to the paired LOFIC preview across all 4 metering modes.
             // Ordinary lenses, recording and tagged stills retain the upstream gain limits.
             if (!tagged && loficAe_.primed() && !context.video && !context.spotActive &&
                 rawrcam::imaging::LoficGrab::instance().active()) {
-                const auto target = rawrAe_.targetAt(metadata.timestampNs);
+                const auto target = rawrAe_->targetAt(metadata.timestampNs);
                 const std::optional<double> effectiveTarget =
                     target ? target : (last ? std::optional<double>(last->targetLogExposure) : std::nullopt);
                 if (effectiveTarget) {
@@ -440,8 +492,19 @@ float SessionFrameCallbacks::postGainFor(const rawrcam::metadata::FrameMetadataS
                     return std::min(std::exp2(ev), tonemap::kMaxAePostGain);
                 }
             }
-            if (const auto residual = rawrAe_.residualEvFor(metadata.timestampNs, exposure->logExposure()))
+            if (const auto residual = rawrAe_->residualEvFor(metadata.timestampNs, exposure->logExposure())) {
+                if (!tagged) {
+                    lastShownResidualEv_ = *residual;
+                    lastShownResidualNs_ = metadata.timestampNs;
+                }
                 return std::clamp(std::exp2(*residual), 1.0f / 16.0f, tonemap::kMaxAePostGain);
+            }
+            // A new lens's first frames, before its AE has metered one, at the exposure Rawr AE gave it (AE off):
+            // shown with the lift the last lens had (the highlight headroom Rawr AE keeps), not without any.
+            // Audit 9: only the lift of a frame just before (a switch), not one from before a pause or a restart.
+            if (!tagged && metadata.aeMode == 0 && lastShownResidualEv_ &&
+                metadata.timestampNs >= lastShownResidualNs_ && metadata.timestampNs - lastShownResidualNs_ < 1'500'000'000ULL)
+                return std::clamp(std::exp2(*lastShownResidualEv_), 1.0f / 16.0f, tonemap::kMaxAePostGain);
         }
     }
     // Camera2 boost (100 == 1x) shaped by the user cap + HighlightProtection
@@ -542,7 +605,17 @@ std::array<float, 4> SessionFrameCallbacks::sceneMeteringFocus() {
     // Matrix only: a spot meters the tapped area itself, the averages and
     // highlight-weighted keep their whole-frame meaning.
     if (!context.engaged || context.spotActive || context.config.metering != 0 || !context.focusArea) return {};
-    return *context.focusArea;
+    // The AF region is in active-array coordinates; a 60 fps mode holds the sensor centre in part of the frame
+    // (SessionEngine::frameFromActiveShiftLocked, as the tap was mapped): back onto the frame.
+    const float sx = engine_->frameShiftX_.load(std::memory_order_relaxed);
+    const float sy = engine_->frameShiftY_.load(std::memory_order_relaxed);
+    auto area = *context.focusArea;
+    area[0] = std::clamp(area[0] + sx, 0.0f, 1.0f);
+    area[1] = std::clamp(area[1] + sy, 0.0f, 1.0f);
+    area[2] = std::clamp(area[2] + sx, 0.0f, 1.0f);
+    area[3] = std::clamp(area[3] + sy, 0.0f, 1.0f);
+    if (!(area[2] > area[0] && area[3] > area[1])) return {};  // off the frame entirely
+    return area;
 }
 
 namespace {
@@ -610,7 +683,7 @@ bool SessionFrameCallbacks::sceneKeyMeteringEnabled() {
 std::optional<float> SessionFrameCallbacks::rawrHeadroomEv() const {
     if (!rawrAeEngaged()) return std::nullopt;
     std::lock_guard<std::mutex> lock(rawrAeMutex_);
-    const auto& last = rawrAe_.last();
+    const auto& last = rawrAe_->last();
     if (!last) return std::nullopt;
     return -std::max(0.0f, last->headroomEv);
 }
@@ -689,8 +762,8 @@ std::optional<rawrcam::pipeline::FrameDiagnosticsPort::SceneKeyFeedback> Session
     // lift gives that offset back first, so it never lifts the night away.
     {
         std::lock_guard<std::mutex> lock(rawrAeMutex_);
-        if (rawrAe_.primed() && rawrAe_.last())
-            curve.liftEv = std::max(0.0f, curve.liftEv + rawrAe_.last()->metered.nightOffsetEv);
+        if (rawrAe_->primed() && rawrAe_->last())
+            curve.liftEv = std::max(0.0f, curve.liftEv + rawrAe_->last()->metered.nightOffsetEv);
     }
     // Recording eases the tone curve over 1 s (upstream); responsive video AE keeps the 0.3 s viewfinder pace, so
     // the curve settles with the exposure instead of drifting on for seconds after it.

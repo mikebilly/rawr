@@ -275,6 +275,9 @@ class SessionEngine {
     // part of the buffer (image.cropEdgesHighFps) with the centre of the sensor, while faces and AF regions are in
     // full active-array coordinates.
     rawrcam::geometry::NormalizedPoint frameFromActiveShiftLocked() const;
+    // The last shift frameFromActiveShiftLocked computed, for threads that cannot take mu_ (the rawr AE metering bias
+    // maps the active-array AF region back onto the frame: SessionFrameCallbacks::sceneMeteringFocus).
+    mutable std::atomic<float> frameShiftX_{0.0f}, frameShiftY_{0.0f};
     void shutdown();
     bool setPresentationSurface(JNIEnv* env, jobject surfaceObj, int displayRotationDegrees);
     uint64_t cameraSetupGeneration_ = 0;
@@ -296,6 +299,8 @@ class SessionEngine {
     void finalizeDeferredSurfaceDetach();
     void recreateSwapchainAfterOutOfDate();
     void enqueueRawFrame(rawrcam::imaging::AcquiredRawFrame frame);
+    ANativeWindow* createStandbyRawWindowLocked(uint64_t generation, uint32_t width, uint32_t height,
+                                                rawrcam::geometry::RawPixelFormat format);
     void consumeIngress(imaging::FrameIngressQueue::Event event, imaging::FrameIngressQueue::Drops drops);
     void stopIngress();
     // Schedules the requested prewarm again (camera reconfigured, recording ended).
@@ -402,10 +407,37 @@ class SessionEngine {
                                          [this](const std::string& line) { appendDiagnostic(line); },
                                          [this](const std::string& line) { recordPipelineAuditLine(line); }};
 
-    imaging::RawFrameIngress rawFrameIngress_{
-        [this](imaging::AcquiredRawFrame frame) { enqueueRawFrame(std::move(frame)); },
-        [this](const std::string& line) { appendDiagnostic(line); },
-        [this](const std::string& line) { recordPipelineAuditLine(line); }};
+    // Rawr 17U fork, mikebilly (Dec 15): a RAW reader per running lens, so the other lenses stream into theirs while
+    // the viewfinder shows one (PreviewCallbacks::createStandbyRawWindow). rawFrameIngress() is the viewfinder's;
+    // the others' frames go straight back to the camera. Three: every rear lens of the 17U running at once.
+    static constexpr int kRawSlots = 3;
+    imaging::RawFrameIngress rawIngressSlots_[kRawSlots] = {
+        {[this](imaging::AcquiredRawFrame frame) { onRawIngressFrame(0, std::move(frame)); },
+         [this](const std::string& line) { appendDiagnostic(line); },
+         [this](const std::string& line) { recordPipelineAuditLine(line); }},
+        {[this](imaging::AcquiredRawFrame frame) { onRawIngressFrame(1, std::move(frame)); },
+         [this](const std::string& line) { appendDiagnostic(line); },
+         [this](const std::string& line) { recordPipelineAuditLine(line); }},
+        {[this](imaging::AcquiredRawFrame frame) { onRawIngressFrame(2, std::move(frame)); },
+         [this](const std::string& line) { appendDiagnostic(line); },
+         [this](const std::string& line) { recordPipelineAuditLine(line); }}};
+    int activeIngressSlot_ = 0;                  // guarded by mu_
+    std::atomic<int> frameIngressSlot_{0};       // activeIngressSlot_, for the readers' threads
+    uint64_t otherSlotGeneration_[kRawSlots]{};  // guarded by mu_; the lens in each slot but the active one (0: none)
+    bool otherSlotShown_[kRawSlots]{};
+    // RAW-less parking (PreviewCallbacks::heldRawFrames): per slot, the generation of the last frame dropped there and
+    // how many of that generation's frames were. Written by that slot's reader thread only; read lock-free.
+    std::atomic<uint64_t> heldFrameGeneration_[kRawSlots]{};
+    std::atomic<uint64_t> heldFrameCount_[kRawSlots]{};
+    std::size_t slotIngressImages_[kRawSlots]{};  // guarded by mu_; each reader's ingress queue depth, set on promote           // guarded by mu_; the viewfinder used it (GPU idled before freeing)
+    int otherSlotOf(uint64_t generation) const {
+        for (int i = 0; i < kRawSlots; ++i)
+            if (i != activeIngressSlot_ && generation != 0 && otherSlotGeneration_[i] == generation) return i;
+        return -1;
+    }
+    void freeOtherSlotLocked(int slot);
+    imaging::RawFrameIngress& rawFrameIngress() noexcept { return rawIngressSlots_[activeIngressSlot_]; }
+    void onRawIngressFrame(int slot, imaging::AcquiredRawFrame frame);
     // Full-size stills of a capture-stream lens (vivo seamless route); its
     // frames bypass the viewfinder.
     imaging::RawFrameIngress captureFrameIngress_{

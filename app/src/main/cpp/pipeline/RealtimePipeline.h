@@ -98,7 +98,12 @@ class RealtimePipeline final : public RealtimeResources {
     FrameSubmitCoordinator realtime_;
     bool configured_ = false;
     uint64_t generation_ = 0;
+    bool builtZeroCopy_ = false;         // the settings the viewfinder's stages were last built with (the reuse path)
+    uint32_t builtDiagnosticMode_ = 0;
     uint32_t rawWidth_ = 0, rawHeight_ = 0, previewWidth_ = 0, previewHeight_ = 0, cfa_ = 0;
+    // Audit 10: the RAW size the viewfinder's images and stages were built for. rawWidth_ (this lens) may be up to
+    // kViewfinderMaxPadColumns smaller while a narrower lens of the group reuses them (debug.rawr.vf_max_extent).
+    uint32_t allocRawWidth_ = 0, allocRawHeight_ = 0;
     uint32_t cfaBlock_ = 1;  // >1: ingress remosaics the block CFA (CameraContextMetadata::cfaBlock)
     uint32_t cfaQuality_ = 1;  // CameraContextMetadata::cfaLiveQuality
     std::array<float, 4> black_{};

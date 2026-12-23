@@ -66,6 +66,12 @@ class RawPreviewCoordinator(application: Application) : AutoCloseable {
     fun setPhotoAspect(num: Int, den: Int) = native.setPhotoAspect(num, den)
     fun setTapFocusHold(holdMs: Int) = native.setTapFocusHold(holdMs)
     fun setDigitalZoom(zoom: Float) = native.setDigitalZoom(zoom)
+    fun snapDigitalZoom() = native.snapDigitalZoom()
+    /** Rawr 17U fork (Dec 23, audit 10): the zoom per lens (camera/DigitalZoom.h zoomPerLens); native decides. */
+    val zoomPerLens: Boolean by lazy { native.zoomPerLens() }
+    fun setDigitalZoomForLens(lensId: String, zoom: Float) = native.setDigitalZoomForLens(lensId, zoom)
+    fun snapDigitalZoomAllLenses() = native.snapDigitalZoomAllLenses()
+    fun digitalZoomLensDrawn(lensId: String): Boolean = native.digitalZoomLensDrawn(lensId)
     fun setVideoLiveZoom(on: Boolean) = native.setVideoLiveZoom(on)
 
     /** Rawr 17U fork: Open Gate's stabilisation crop (video/VideoStabCrop): the viewfinder and the prewarm follow it. */
@@ -298,8 +304,35 @@ class RawPreviewCoordinator(application: Application) : AutoCloseable {
     fun setOisEnabled(enabled: Boolean) = postNative { native.setOisEnabled(nativeHandle, enabled) }
 
 
+    /** Freezes the zoom the lens on screen shows until the native switch lets go (camera/DigitalZoom.h). */
+    fun holdDigitalZoom() = native.holdDigitalZoom()
+
     /** Semantic UI lens ID only; camera-ID/geometry mapping is native-owned. */
-    fun selectLens(lensId: String) = postNative { native.selectLens(nativeHandle, lensId) }
+    fun selectLens(lensId: String) {
+        // Rawr 17U fork: the zoom is held by the caller (NativeCaptureScreenController.selectLensNow), once per tap,
+        // before the state names the new lens; the native switch lets go (camera/DigitalZoom.h).
+        // A fast dial crosses several lenses: only the newest one waiting is switched to (each switch runs in full).
+        pendingLens.set(lensId)
+        postNative { pendingLens.getAndSet(null)?.let { native.selectLens(nativeHandle, it) } }
+    }
+    private val pendingLens = java.util.concurrent.atomic.AtomicReference<String?>(null)
+
+    /** Rawr 17U fork: the zoom nears this lens; brings it up beside the one in use (Lens switch: keep last lens). */
+    fun prewarmLens(lensId: String) {
+        synchronized(pendingPrewarm) { if (!pendingPrewarm.add(lensId)) return }
+        postNative {
+            val id = synchronized(pendingPrewarm) { pendingPrewarm.firstOrNull()?.also { pendingPrewarm.remove(it) } }
+                ?: return@postNative
+            if (pendingLens.get() == null) native.prewarmLens(nativeHandle, id)  // a switch waiting goes first
+        }
+    }
+    // Each lens once in the queue (Seamless, all lenses brings up every other lens in turn).
+    private val pendingPrewarm = LinkedHashSet<String>()
+    fun setLensSwitchMode(mode: Int) {
+        native.setLensSwitchMode(mode)
+        // Lenses over the new limit stop now (the native trim), not at the next zoom: parked, they kept streaming.
+        postNative { if (pendingLens.get() == null) native.prewarmLens(nativeHandle, "") }
+    }
     /** Rawr 17U fork: a lens switch while recording needs a RAW that fills the recording (Open Gate: not the tele). */
     fun videoLensFits(lensId: String): Boolean =
         if (synchronized(this) { closed }) true else native.videoLensFits(nativeHandle, lensId)

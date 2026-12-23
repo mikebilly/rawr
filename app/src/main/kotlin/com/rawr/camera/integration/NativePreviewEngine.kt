@@ -60,6 +60,17 @@ class NativePreviewEngine {
     /** The first frame's picture: [width, height, 1, version, ARGB...], or null when none newer. */
     external fun combinePreview(sinceVersion: Int): IntArray?
     external fun combineRequestResult(): Boolean
+    /** Rawr 17U fork: the next frames show the zoom as set, without easing toward it (camera/DigitalZoom.h). */
+    external fun snapDigitalZoom()
+
+    /** Rawr 17U fork: holds the frames' zoom until the lens picked is switched in (camera/DigitalZoom.h). */
+    external fun holdDigitalZoom()
+    /** Rawr 17U fork (Dec 23, audit 10): each frame takes its own lens's zoom (debug.rawr.zoom_per_lens, read once). */
+    external fun zoomPerLens(): Boolean
+    external fun setDigitalZoomForLens(lensId: String, zoom: Float)
+    external fun snapDigitalZoomAllLenses()
+    /** Whether a frame of this lens was drawn in the last 150 ms (viewfinder or recording). */
+    external fun digitalZoomLensDrawn(lensId: String): Boolean
     /** Rawr 17U fork: HEVC / APV recordings follow the digital zoom live (the grip's zoom while recording). */
     external fun setVideoLiveZoom(on: Boolean)
     /** JPEG output primaries for the next shutters: false = sRGB, true = Display P3. Thread-safe. */
@@ -109,6 +120,9 @@ class NativePreviewEngine {
     external fun setSensedFlickerPeriodNs(handle: Long, periodNs: Long)
 
     external fun selectLens(handle: Long, lensId: String)
+    // Rawr 17U fork: the zoom nears this lens (bring it up early); Settings > Capture > Lens switch (0, 1, 2).
+    external fun prewarmLens(handle: Long, lensId: String)
+    external fun setLensSwitchMode(mode: Int)
     /** Rawr 17U fork: whether the lens's RAW fills the running recording's frame (true when not recording). */
     external fun videoLensFits(handle: Long, lensId: String): Boolean
 

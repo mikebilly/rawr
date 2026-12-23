@@ -44,6 +44,10 @@ class RawFrameIngress final {
     // AHardwareBuffer usage the live reader requested (0 when none).
     [[nodiscard]] uint64_t requestedUsage() const noexcept { return reader_ ? usage_ : 0; }
 
+    // Rawr 17U fork: false for a reader whose frames the viewfinder does not show (a parked lens): RAW video and
+    // LOFIC then leave its frames alone. Set once, before frames flow.
+    void setTapGate(std::function<bool()> gate) { tapGate_ = std::move(gate); }
+
    private:
     static void imageAvailableThunk(void* context, AImageReader* reader);
     void onImageAvailable(AImageReader* reader);
@@ -78,6 +82,7 @@ class RawFrameIngress final {
     };
     LoficMeterStats loficMeterStats_;
     FrameCallback frameCallback_;
+    std::function<bool()> tapGate_;
     Diagnostic diagnostic_;
     Diagnostic pipelineAudit_;
     AImageReader* reader_ = nullptr;

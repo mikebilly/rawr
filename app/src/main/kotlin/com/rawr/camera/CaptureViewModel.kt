@@ -413,6 +413,11 @@ class CaptureViewModel(application: Application) : AndroidViewModel(application)
             com.rawr.camera.settings.model.TapFocusSettings.holdMs.collect { previewCoordinator.setTapFocusHold(it) }
         }
         viewModelScope.launch {
+            // Rawr 17U fork: Settings > Capture > Lens switch.
+            com.rawr.camera.settings.model.LensSwitchSettings.load(getApplication())
+            com.rawr.camera.settings.model.LensSwitchSettings.mode.collect { previewCoordinator.setLensSwitchMode(it.id) }
+        }
+        viewModelScope.launch {
             // Rawr 17U fork: digital zoom (DigitalZoomSettings) - the lens in use's zoom in photo mode, 1 otherwise.
             com.rawr.camera.settings.model.DigitalZoomSettings.load(getApplication())
             // Video too, except RAW video (its frames are stored whole).
@@ -424,8 +429,45 @@ class CaptureViewModel(application: Application) : AndroidViewModel(application)
             ) { (mode, lens), zooms, on, codec ->
                 val rawVideo = mode == com.rawr.camera.model.CaptureMode.Video &&
                     codec == com.rawr.camera.video.VideoCodecSettings.Codec.Raw
-                if (on && !rawVideo) zooms[lens] ?: 1f else 1f
-            }.distinctUntilChanged().collect { previewCoordinator.setDigitalZoom(it) }
+                // The frames ease toward a new zoom (camera/DigitalZoom.h), except on another lens, mode or codec,
+                // or with the gesture off: those jump.
+                listOf(mode, lens, on, rawVideo) to (if (on && !rawVideo) zooms[lens] ?: 1f else 1f)
+            }.distinctUntilChanged().let { zoomFlow ->
+                var lastKey: List<Any?>? = null
+                zoomFlow.collect { (key, zoom) ->
+                    previewCoordinator.setDigitalZoom(zoom)
+                    if (key != lastKey) previewCoordinator.snapDigitalZoom()
+                    lastKey = key
+                }
+            }
+        }
+        viewModelScope.launch {
+            // Rawr 17U fork (Dec 23, audit 10, debug.rawr.zoom_per_lens): every lens's zoom, so each frame takes its
+            // own lens's whatever lens is selected (camera/DigitalZoom.h). A lens change does not snap: each lens
+            // eases on its own. The one zoom above still feeds frames that name no lens.
+            if (!previewCoordinator.zoomPerLens) return@launch
+            val sent = HashMap<String, Float>()
+            var lastKey: List<Any?>? = null
+            kotlinx.coroutines.flow.combine(
+                controller.state.map { it.captureMode }.distinctUntilChanged(),
+                com.rawr.camera.settings.model.DigitalZoomSettings.zooms,
+                com.rawr.camera.settings.model.DigitalZoomSettings.enabled,
+                androidx.compose.runtime.snapshotFlow { com.rawr.camera.video.VideoCodecSettings.codec }
+            ) { mode, zooms, on, codec ->
+                val rawVideo = mode == com.rawr.camera.model.CaptureMode.Video &&
+                    codec == com.rawr.camera.video.VideoCodecSettings.Codec.Raw
+                Triple(listOf(mode, on, rawVideo), zooms, on && !rawVideo)
+            }.collect { (key, zooms, applied) ->
+                for (id in zooms.keys + sent.keys) {
+                    val z = if (applied) zooms[id] ?: 1f else 1f
+                    if (sent[id] != z) {
+                        previewCoordinator.setDigitalZoomForLens(id, z)
+                        sent[id] = z
+                    }
+                }
+                if (key != lastKey) previewCoordinator.snapDigitalZoomAllLenses()
+                lastKey = key
+            }
         }
         viewModelScope.launch {
             // Rawr 17U fork: the codec can change from the capture screen's top bar (not only Settings): the video

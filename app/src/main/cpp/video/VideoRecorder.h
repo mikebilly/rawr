@@ -31,6 +31,13 @@ class VideoRecorder final {
     // Rawr 17U fork: what the stabiliser can do in this recording as it is set up now, by the checks record() makes
     // per frame (geometry::stabilizerReachHint has the values). `dcp`: the lens has a DCP profile.
     int stabilizerReach(const VideoProcessingConfig& config, bool dcp) const noexcept;
+    // Rawr 17U fork: the live frame the scene meter should read while the look-ahead ring renders an older one
+    // (nullptr: meter the rendered frame). meteredLive(): whether the last record() did.
+    void setMeterFrame(const VideoDemosaic::Frame* frame) noexcept { meterFrame_ = frame; }
+    bool meteredLive() const noexcept { return meteredLive_; }
+    // Rawr 17U fork (Dec 23, audit 10): the zoom of the frame the next record() draws (its own lens's, camera/
+    // DigitalZoom.h frameDigitalZoom); taken once, as setMeterFrame. <= 0: the one zoom (currentDigitalZoom).
+    void setFrameZoom(float zoom) noexcept { frameZoom_ = zoom; }
 
     // Rawr 17U fork: film in video. With an engine set, SDR recordings (not LOG, HLG or PQ, no DCP) run the frame
     // through the Spektrafilm engine instead of the tonemap, and the film frame is blitted into the encoder's image
@@ -41,6 +48,9 @@ class VideoRecorder final {
     bool filmSet() const noexcept { return film_ != nullptr; }
 
    private:
+    const VideoDemosaic::Frame* meterFrame_ = nullptr;
+    float frameZoom_ = -1.0f;
+    bool meteredLive_ = false;
     bool runFilmEngine(VkCommandBuffer command, uint32_t frameSlot, VkImageView input, VkImageView output,
                        VkFormat outputFormat, VkExtent2D size, const std::array<float, 9>& cameraToLinearSrgb,
                        const tonemap::TonemapParams& params);

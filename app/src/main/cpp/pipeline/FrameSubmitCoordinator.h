@@ -14,6 +14,7 @@
 #include <mutex>
 #include <optional>
 #include <deque>
+#include <limits>
 #include <string>
 #include <utility>
 
@@ -389,6 +390,14 @@ class FrameSubmitCoordinator final {
     // the ring fills the viewfinder keeps its last picture (acquireSubmitSlot): showing the live warm-up frames
     // and then the delayed ones replayed the first 0.17 s and snapped by the warp difference at the switch.
     uint32_t lookaheadWarmupFrames_ = 0;
+    // Rawr 17U fork (Dec 24, stab-tele-ring): the RAW width of the last frame pushed into the ring and of the last one
+    // rendered from it (0 = none yet in this ring), for the lens-switch log lines; and the ring's capacity width.
+    uint32_t lookaheadInWidth_ = 0, lookaheadOutWidth_ = 0;
+    uint32_t lookaheadCapacityWidth() const;
+    static bool stabRingShared();  // debug.rawr.stab_ring (default on; "0" off), read when the ring is built or checked
+    // The RAW stage for the frame about to be rendered (VideoSession::selectRawStage). False: none fits it.
+    bool selectVideoRawStage(uint32_t rawWidth, uint32_t rawHeight,
+                             const rawrcam::metadata::CameraContextMetadata* context);
     bool lookaheadHoldMonitor_ = false;
     bool liveMonitorPass_ = false;  // recordSubmitCommands is rendering the live viewfinder of a recording frame
     bool liveMonitorFenceQueued_ = false;  // submitLiveMonitor queued the slot fence (its failure path must not)
@@ -406,6 +415,7 @@ class FrameSubmitCoordinator final {
     void drainThumbnails() noexcept;
     // VIDEO_START_DIAG (submit): the first 1.5 s of each recording.
     int64_t startDiagRecording_ = -1, startDiagBeginNs_ = 0, startDiagLastNs_ = 0, lookaheadBuildMs_ = -1;
+    int64_t dropDiagNs_ = 0;  // Rawr 17U fork: VIDEO_DROP_REASONS every 2 s while recording
     bool startDiagDone_ = true;
     std::string startDiagLine_;
     // RAW16 through GLES when the driver's Vulkan refuses the camera buffer (vulkan/GlesRawBridge.h).
@@ -449,6 +459,15 @@ class FrameSubmitCoordinator final {
     uint32_t raw10BridgeParityFrame_ = 0;
     rawrcam::vulkan::ImportedRaw& ingestRaw(const SubmitParams& params, uint32_t slotIndex);
     VideoDropReasons videoDropReasons_{};
+    // Rawr 17U fork (Dec 23, audit 10): the last encoder PTS this recording acquired (keyed by its startedAtNs). A
+    // frame at or before it is never encoded: camera 0 lenses' timestamps cross by up to ~60 ms at a switch (probe S).
+    // `adb shell setprop debug.rawr.pts_guard 0` turns it off (read once per recording).
+    int64_t videoPtsRecording_ = -1;
+    int64_t lastVideoPtsNs_ = std::numeric_limits<int64_t>::min();
+    uint64_t lastPresentedPtsNs_ = 0;  // log only (VIDEO_PTS_NONMONOTONIC_PRESENT): what reached the encoder last
+    uint32_t videoPtsGuardLogged_ = 0;
+    bool videoPtsGuard_ = true;
+    void notePresentedPts(uint64_t pts);
     std::string lastVideoSubmitFailure_;
     [[nodiscard]] bool videoActive() const noexcept;
     uint64_t previewSkippedDuringVideo_ = 0;

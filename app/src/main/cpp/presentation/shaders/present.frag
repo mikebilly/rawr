@@ -10,7 +10,9 @@ layout(push_constant) uniform PC { uint quarterTurns; float srcAspect; float dst
     uint lensMirror;
     // Rawr 17U fork, DUAL front camera: 1/2 = the main picture is the low/high half of source x in [dualX0, dualX1]
     // and shows the centre of the frame there, as VideoPip records it.
-    uint dualMode; float dualX0; float dualX1; } pc;
+    uint dualMode; float dualX0; float dualX1;
+    // Audit 10 (debug.rawr.vf_max_extent): the frame's share of the texture width; 0 or 1 = all of it.
+    float srcScaleX; } pc;
 layout(location=0) in vec2 uv;
 layout(location=0) out vec4 outColor;
 
@@ -136,6 +138,12 @@ void main(){
         return;
     }
 
+    // Audit 10: a lens narrower than the viewfinder's images (17U tele 4080 in a 4096 build) fills their left
+    // srcScaleX only. Everything above works in frame UV; map to the texture here, and keep the bilinear tap off the
+    // unwritten columns (the overlay image has the same width).
+    if(pc.srcScaleX > 0.0 && pc.srcScaleX < 1.0){
+        s.x=min(s.x*pc.srcScaleX, pc.srcScaleX-0.5/float(textureSize(srcImage,0).x));
+    }
     vec4 sampled=texture(srcImage,s);
     if(pc.diagnosticMode == 4u){
         vec3 x=max(sampled.rgb,vec3(0.0));

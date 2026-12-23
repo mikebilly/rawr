@@ -161,7 +161,7 @@ rawrcam::encoding::dng::DngCaptureContext makeDngContext(jint fd, jint rotation,
     rawrcam::encoding::dng::DngCaptureContext out{};
     out.outputFd = rawrcam::encoding::OutputFd(fd);
     out.deviceRotationDegrees = rotation;
-    out.digitalZoom = rawrcam::camera::currentDigitalZoom();
+    out.digitalZoom = rawrcam::camera::stillDigitalZoom();
     out.wallClockUnixMillis = wallClockMillis;
     out.utcOffsetMinutes = utcOffsetMinutes;
     out.deviceMake = std::move(make);
@@ -206,7 +206,7 @@ void fillJpegContext(JNIEnv* env, rawrcam::capture::JpegCaptureRequest& jpeg, ji
     jpeg.output.quality = quality;
     jpeg.output.aspectNum = gPhotoAspectNum.load(std::memory_order_relaxed);
     jpeg.output.aspectDen = gPhotoAspectDen.load(std::memory_order_relaxed);
-    jpeg.output.digitalZoom = rawrcam::camera::currentDigitalZoom();
+    jpeg.output.digitalZoom = rawrcam::camera::stillDigitalZoom();
     jpeg.develop = rawrcam::jni::readCaptureDevelopSettings(
         {pipelineDiagnosticsEnabled, colorRenderProfile, jString(env, importedLutProfileId), dualAutoContrast,
          dualContrastPercent, fccSteps, defringeEnabled, defringeStrength, defringeEdgeThreshold, defringeLumaFloor,
@@ -235,6 +235,32 @@ extern "C" JNIEXPORT void JNICALL Java_com_rawr_camera_integration_NativePreview
 extern "C" JNIEXPORT void JNICALL Java_com_rawr_camera_integration_NativePreviewEngine_setDigitalZoom(JNIEnv*, jobject,
                                                                                                      jfloat zoom) {
     rawrcam::camera::digitalZoomSetting().store(zoom, std::memory_order_relaxed);
+}
+// Rawr 17U fork: a lens tap holds the frames' zoom until the lens is switched (camera/DigitalZoom.h).
+extern "C" JNIEXPORT void JNICALL Java_com_rawr_camera_integration_NativePreviewEngine_holdDigitalZoom(JNIEnv*, jobject) {
+    rawrcam::camera::holdDigitalZoom();
+}
+// Rawr 17U fork: the next frames take the zoom as set, without easing toward it (another lens). Thread-safe.
+extern "C" JNIEXPORT void JNICALL Java_com_rawr_camera_integration_NativePreviewEngine_snapDigitalZoom(JNIEnv*,
+                                                                                                      jobject) {
+    rawrcam::camera::snapDigitalZoom();
+}
+// Rawr 17U fork (Dec 23, audit 10): the zoom per lens (camera/DigitalZoom.h zoomPerLens). Thread-safe.
+extern "C" JNIEXPORT jboolean JNICALL Java_com_rawr_camera_integration_NativePreviewEngine_zoomPerLens(JNIEnv*,
+                                                                                                  jobject) {
+    return rawrcam::camera::zoomPerLens() ? JNI_TRUE : JNI_FALSE;
+}
+extern "C" JNIEXPORT void JNICALL Java_com_rawr_camera_integration_NativePreviewEngine_setDigitalZoomForLens(
+    JNIEnv* env, jobject, jstring lens, jfloat zoom) {
+    rawrcam::camera::setDigitalZoomForLens(jString(env, lens), zoom);
+}
+extern "C" JNIEXPORT void JNICALL Java_com_rawr_camera_integration_NativePreviewEngine_snapDigitalZoomAllLenses(
+    JNIEnv*, jobject) {
+    rawrcam::camera::snapDigitalZoomAllLenses();
+}
+extern "C" JNIEXPORT jboolean JNICALL Java_com_rawr_camera_integration_NativePreviewEngine_digitalZoomLensDrawn(
+    JNIEnv* env, jobject, jstring lens) {
+    return rawrcam::camera::digitalZoomLensDrawn(jString(env, lens)) ? JNI_TRUE : JNI_FALSE;
 }
 // Rawr 17U fork: recordings follow the digital zoom live (camera/DigitalZoom.h videoLiveZoom). Thread-safe.
 extern "C" JNIEXPORT void JNICALL Java_com_rawr_camera_integration_NativePreviewEngine_setVideoLiveZoom(JNIEnv*, jobject,
@@ -458,6 +484,14 @@ extern "C" JNIEXPORT jboolean JNICALL Java_com_rawr_camera_integration_NativePre
                                                                                                          jobject, jlong h,
                                                                                                          jstring v) {
     return rawrcam::session::videoLensFits(handle(h), jString(env, v)) ? JNI_TRUE : JNI_FALSE;
+}
+extern "C" JNIEXPORT void JNICALL Java_com_rawr_camera_integration_NativePreviewEngine_prewarmLens(JNIEnv* env, jobject,
+                                                                                                   jlong h, jstring v) {
+    rawrcam::session::prewarmLens(handle(h), jString(env, v));
+}
+extern "C" JNIEXPORT void JNICALL Java_com_rawr_camera_integration_NativePreviewEngine_setLensSwitchMode(JNIEnv*, jobject,
+                                                                                                         jint mode) {
+    rawrcam::camera::setLensSwitchMode(mode);
 }
 extern "C" JNIEXPORT void JNICALL Java_com_rawr_camera_integration_NativePreviewEngine_selectLens(JNIEnv* env, jobject,
                                                                                                   jlong h, jstring v) {

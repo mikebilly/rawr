@@ -265,6 +265,9 @@ struct LensRoute {
     std::string dcpPath;
     color::DcpProfilePtr dcp;
     std::string dcpError;
+    // Rawr 17U fork (Dec 23): streamed through camera 0's session (runtime only, never in the profile JSON): its
+    // camera context then names the physical camera (hot pixel maps, DNG) instead of the logical one.
+    bool logicalGroup = false;
 };
 
 // High-resolution photo streams expose JPEG only when configured for a reduced

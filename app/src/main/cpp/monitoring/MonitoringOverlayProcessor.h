@@ -61,7 +61,7 @@ class MonitoringOverlayProcessor final {
 
     void record(VkCommandBuffer command, uint32_t frameSlot, VkImageView linearView, VkImage linearImage,
                 VkImageView tonemappedView, VkImage tonemappedImage, float shadowsUI = 0.0f, float blacksUI = 0.0f,
-                float focusDetailScale = 1.0f);
+                float focusDetailScale = 1.0f, uint32_t width = 0, uint32_t height = 0);
 
    private:
     void transitionImagesToGeneral(VkQueue queue, VkCommandPool commandPool);
