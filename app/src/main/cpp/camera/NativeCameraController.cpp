@@ -236,10 +236,26 @@ struct NativeCameraController::Impl final : CameraEventSink {
     std::map<std::string, int64_t> logicalLeftAtMs;  // when each camera 0 lens last stopped being the lens in use
     int64_t cameraZeroIdsRetryMs = 0;
     std::optional<std::vector<std::string>> cameraZeroIds;
+    int logicalNoFrames = 0;  // audit 12: switches whose new lens never delivered (3 turn camera 0 off for the run)
+    void noteLogicalNoFrameLocked() {
+        if (++logicalNoFrames < 3 || logicalRouteFailed) return;
+        logicalRouteFailed = true;
+        diag("CAMERA_LOGICAL_FALLBACK lens=" + lensId + " reason=switch_no_frame count=" + std::to_string(logicalNoFrames));
+    }
+    uint64_t routeSeed = 0;     // audit 12: prepareControlForRouteLocked's last CAMERA_RAWR_AE_SEED (lock held)
+    bool cutRequestLocked = false;  // audit 12: submitCutLocked's request: no AF/AE regions, no AF trigger
     bool grouped() const { return deviceSession && deviceSession->grouped(); }
-    // Rawr 17U fork (Dec 23, lens11 phone test): on by default (16 photo and 40+ video switches, no crash, no fallback);
-    // `adb shell setprop debug.rawr.logical_route 0` goes back to one camera per lens.
-    static bool logicalRouteWanted() { return systemProperty("debug.rawr.logical_route") != "0"; }
+    // Rawr 17U fork (Dec 23, lens11 phone test): on by default (16 photo and 40+ video switches, no crash, no fallback),
+    // but only where it was tested: the 17U's built-in profile on a verified model (audit 12: three vivo profiles passed
+    // every other check). `adb shell setprop debug.rawr.logical_route 1` forces it on anywhere, `0` off; the Lens
+    // switch setting at Classic turns it off too (each switch there closed and reopened camera 0).
+    bool logicalRouteWanted() const {
+        const std::string v = systemProperty("debug.rawr.logical_route");
+        if (v == "0") return false;
+        if (v == "1") return true;
+        return builtInMatch.verified && builtInMatch.profileId == "xiaomi_17_ultra" && profile.id == "xiaomi_17_ultra" &&
+               lensSwitchMode() != 0;
+    }
     // Rawr 17U fork (Dec 23, audit 10): the camera 0 cut (`adb shell setprop debug.rawr.cut_gate`, read per switch).
     // 0: the swap as before (the new lens's first frames shot with the lens in use's exposure). 1: after the new lens's
     // first frame, one request with its controls (and its seeded Rawr AE) goes out beside the lens in use, and the swap
@@ -909,11 +925,14 @@ struct NativeCameraController::Impl final : CameraEventSink {
         const auto savedOis = rawrcam::geometry::stabilizerOisReported().load(std::memory_order_relaxed);
         rawrAePending.store(0, std::memory_order_relaxed);
         const CameraControlState initial = g.control;
+        routeSeed = 0;
         prepareControlForRouteLocked(g.route, session, &initial);  // seeds rawrAePending (CAMERA_RAWR_AE_SEED)
         // The session's context is still the lens in use's here; the incoming lens's manual WB uses its own white.
         if (g.context) control.capabilities.wbDisplayCalibration = g.context->color;
         IncomingControls in;
-        in.seed = rawrAePending.load(std::memory_order_relaxed);
+        // Audit 12: the seed as prepare computed it (routeSeed, under this lock), not read back from rawrAePending,
+        // which the frame lane writes without the lock (an AE step of the lens in use landed in between: ~1 EV off).
+        in.seed = routeSeed;
         if (in.seed && control.exposureMode != ExposureControlMode::Manual && rawrAeEligibleLocked()) {
             control.rawrAeActive = true;
             control.rawrAeExposureTimeNs = static_cast<int64_t>(in.seed >> 24);
@@ -942,7 +961,11 @@ struct NativeCameraController::Impl final : CameraEventSink {
         halShutterPriority = in.halShutter;
         halIsoPriority = in.halIso;
         logicalCut = {};
+        // Audit 12: the lens in use's tap regions are its own frame's coordinates, and a pending AF trigger would be
+        // spent on the new lens's first frames: the cut goes without both (the swap's submit sends the new lens's).
+        cutRequestLocked = true;
         const bool sent = submitRepeatingLocked();
+        cutRequestLocked = false;
         const uint64_t serial = requests->latestSubmittedSerial();
         control = kept;
         halShutterPriority = keptShutter;
@@ -963,7 +986,7 @@ struct NativeCameraController::Impl final : CameraEventSink {
         const auto ready = [&] { return logicalCut.seen && callbacks.heldRawFrames(generation) > heldAtCut; };
         const auto deadline = std::chrono::steady_clock::now() +
                               std::chrono::milliseconds(std::clamp<int64_t>(
-                                  int64_t(kTrailingRawFrames + 4) * frameMs + 50, 200, 1500));
+                                  int64_t(kTrailingRawFrames + 4) * frameMs + 50, 300, 1500));
         while (stillCurrent() && !ready() && std::chrono::steady_clock::now() < deadline)
             captureChanged.wait_for(lock, std::chrono::milliseconds(4));  // results wake it; frames are polled
         return ready();
@@ -1057,7 +1080,13 @@ struct NativeCameraController::Impl final : CameraEventSink {
                 return skip("cut_submit");
             }
             cutSent = true;
-            const bool cut = waitLogicalCutLocked(lock, generation, heldAtCut, frameMs, stillCurrent);
+            // Audit 12: the new lens's first frame is paced by the slowest of: the lens in use's frame time, the new
+            // lens's manual shutter, the seeded exposure and the lens in use's Rawr AE exposure (up to 200 ms in Photo).
+            int64_t cutFrameMs = std::max<int64_t>(frameMs, manualFrameMsFor(incomingControl));
+            if (incoming.seed) cutFrameMs = std::max<int64_t>(cutFrameMs, int64_t(incoming.seed >> 24) / 1000000 + 1);
+            if (control.rawrAeActive && control.rawrAeExposureTimeNs > 0)
+                cutFrameMs = std::max<int64_t>(cutFrameMs, control.rawrAeExposureTimeNs / 1000000 + 1);
+            bool cut = waitLogicalCutLocked(lock, generation, heldAtCut, cutFrameMs, stillCurrent);
             cutWaitMs = monotonicMs() - c0;
             rearmMs = monotonicMs() - t0;
             if (!stillCurrent()) {
@@ -1065,11 +1094,19 @@ struct NativeCameraController::Impl final : CameraEventSink {
                 diag("CAMERA_LOGICAL_SWITCH_SUPERSEDED from=" + fromLens + " to=" + value + " stage=cut");
                 return false;  // the usual switch (or nothing, once stopped) brings the lens asked for
             }
+            if (!cut && (logicalCut.seen || callbacks.heldRawFrames(generation) > heldAtCut)) {
+                // Audit 12: half of it came (its result, or a RAW a few ms late at the deadline): the new lens streams,
+                // so the swap goes ahead (a restart from scratch would freeze for ~1 s).
+                diag("CAMERA_LOGICAL_CUT_LATE from=" + fromLens + " to=" + value + " waitMs=" +
+                     std::to_string(cutWaitMs) + " seen=" + (logicalCut.seen ? "1" : "0"));
+                cut = true;
+            }
             if (!cut) {
                 logicalCut.pending = false;
                 (void)session->setGroupLensTargeted(fromLens, true, diagFn, /*resubmit=*/false);
                 (void)session->setGroupLensTargeted(value, false, diagFn, /*resubmit=*/false);
                 restoreLensInUse();  // the lens in use's controls again
+                noteLogicalNoFrameLocked();
                 diag("CAMERA_LOGICAL_SWITCH_NO_FRAME from=" + fromLens + " to=" + value + " mode=2 waitMs=" +
                      std::to_string(cutWaitMs) + " seen=" + (logicalCut.seen ? "1" : "0"));
                 return false;  // the usual switch (camera 0 again, from scratch)
@@ -1090,6 +1127,7 @@ struct NativeCameraController::Impl final : CameraEventSink {
             }
             if (!arrived()) {
                 (void)session->setGroupLensTargeted(value, false, diagFn);
+                noteLogicalNoFrameLocked();
                 diag("CAMERA_LOGICAL_SWITCH_NO_FRAME from=" + fromLens + " to=" + value + " waitMs=" +
                      std::to_string(rearmMs));
                 return false;  // the usual switch (camera 0 again, from scratch)
@@ -1160,7 +1198,7 @@ struct NativeCameraController::Impl final : CameraEventSink {
         syncSensitivityCacheLocked();  // audit 10, as swapInLocked: the lens's ISO coordinate, known from before
         sensitivityStartup.reset();
         publishRawrAeContextLocked(rawrAeEligibleLocked());
-        if (cutSent && incoming.seed) {
+        if (cutSent && incoming.seed && control.exposureMode != ExposureControlMode::Manual) {
             // Audit 10: kept until the new lens's Rawr AE solves (swapInLocked's rawrAeSeed), set after the context
             // names the new lens (frame-lane steps of the lens left are ignored from there).
             rawrAePending.store(incoming.seed, std::memory_order_relaxed);
@@ -2727,7 +2765,7 @@ struct NativeCameraController::Impl final : CameraEventSink {
         }
         // AF triggers go out once, as a one-shot copy after the repeating
         // request (which keeps the new AF mode / region at IDLE).
-        auto metering = meteringRequestLocked();
+        auto metering = cutRequestLocked ? CameraMeteringRequest{} : meteringRequestLocked();
         const auto trigger = metering.trigger;
         metering.trigger = CameraFocusTrigger::Idle;
         const bool submitted = requests->submit(deviceSession->session(), deviceSession->request(), control, metering);
@@ -2939,6 +2977,7 @@ struct NativeCameraController::Impl final : CameraEventSink {
             const auto sensitivity = static_cast<int32_t>(std::lround(iso));
             if (exposure > 0 && sensitivity > 0 && sensitivity <= 0xFFFFFF) {
                 rawrAePending.store(uint64_t(exposure) << 24 | uint64_t(sensitivity), std::memory_order_relaxed);
+                routeSeed = uint64_t(exposure) << 24 | uint64_t(sensitivity);
                 diag("CAMERA_RAWR_AE_SEED from=" + previousControl.capabilities.cameraId + " to=" + route.cameraId +
                      " prev=" + std::to_string(prevExposure) + "ns/iso" + std::to_string(prevIso) +
                      (previousControl.rawrAeActive ? "" : " source=result") + " f/" +
