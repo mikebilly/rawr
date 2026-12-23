@@ -247,14 +247,14 @@ struct NativeCameraController::Impl final : CameraEventSink {
     bool cutRequestLocked = false;  // audit 12: submitCutLocked's request: no AF/AE regions, no AF trigger
     bool grouped() const { return deviceSession && deviceSession->grouped(); }
     // Rawr 17U fork (Dec 23, lens11 phone test): on by default (16 photo and 40+ video switches, no crash, no fallback),
-    // but only where it was tested: the 17U's built-in profile on a verified model (audit 12: three vivo profiles passed
-    // every other check). `adb shell setprop debug.rawr.logical_route 1` forces it on anywhere, `0` off; the Lens
+    // but only where it was tested: the 17U's built-in profile matched by its model number (audit 12: three vivo profiles passed
+    // every other check). Not `verified`: the 2512BPNDAG under test is not on that list. `adb shell setprop debug.rawr.logical_route 1` forces it on anywhere, `0` off; the Lens
     // switch setting at Classic turns it off too (each switch there closed and reopened camera 0).
     bool logicalRouteWanted() const {
         const std::string v = systemProperty("debug.rawr.logical_route");
         if (v == "0") return false;
         if (v == "1") return true;
-        return builtInMatch.verified && builtInMatch.profileId == "xiaomi_17_ultra" && profile.id == "xiaomi_17_ultra" &&
+        return builtInMatch.rule == "model" && builtInMatch.profileId == "xiaomi_17_ultra" && profile.id == "xiaomi_17_ultra" &&
                lensSwitchMode() != 0;
     }
     // Rawr 17U fork (Dec 23, audit 10): the camera 0 cut (`adb shell setprop debug.rawr.cut_gate`, read per switch).
