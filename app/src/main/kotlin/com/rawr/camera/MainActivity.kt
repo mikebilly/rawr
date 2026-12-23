@@ -264,7 +264,7 @@ class MainActivity : ComponentActivity() {
                     // click in the file). A lens already running costs nothing.
                     // Rawr 17U fork (Dec 22, power): a parked lens streams full RAW (~0.75-1.5 GB/s, its own ISP, 3A,
                     // segmentation) and nothing stopped it. Idle for a minute (no touch, no zoom, not recording), the
-                    // lens in use restarts alone (CAMERA_PARKED_IDLE) and the loop waits; the next touch brings
+                    // lens in use restarts alone (CAMERA_PARKED_IDLE) and the loop waits; the next zoom brings
                     // them back (~0.45 s; the zoom's approach prewarm too). In Video one lens parks (native
                     // maxParked): the neighbour the zoom last moved toward.
                     kotlinx.coroutines.delay(1500)
@@ -284,7 +284,7 @@ class MainActivity : ComponentActivity() {
                         // the focus point and rawr AE reset, a shutter press refused); a pause of a few seconds does.
                         // Review 4: idle while touching does nothing at all (the prewarm below brought every lens
                         // back on a tap, and the stop restarted the lens 3 s later, at every tap).
-                        val touching = now - lastInteractionAt < PARKED_IDLE_TOUCH_GRACE_MS
+                        val touching = (pointerDown && now - lastInteractionAt < 30_000L) || now - lastInteractionAt < PARKED_IDLE_TOUCH_GRACE_MS  // a lost UP never blocks it for good
                         if (!recording && !shooting && now - lastActive > PARKED_IDLE_MS) {
                             // Every second: native refuses it while busy (nothing parked: a no-op).
                             if (!touching)
@@ -959,8 +959,14 @@ class MainActivity : ComponentActivity() {
         lastInteractionAt = android.os.SystemClock.uptimeMillis()
     }
     // Review 4: every move of a drag or a hold on a dial too, not only the finger going down.
+    // A finger held still sends no moves (review 5): down until it lifts.
+    @Volatile private var pointerDown = false
     override fun dispatchTouchEvent(ev: android.view.MotionEvent): Boolean {
         lastInteractionAt = android.os.SystemClock.uptimeMillis()
+        when (ev.actionMasked) {
+            android.view.MotionEvent.ACTION_DOWN -> pointerDown = true
+            android.view.MotionEvent.ACTION_UP, android.view.MotionEvent.ACTION_CANCEL -> pointerDown = false
+        }
         return super.dispatchTouchEvent(ev)
     }
     private var stockZoomSwitchTo: String? = null

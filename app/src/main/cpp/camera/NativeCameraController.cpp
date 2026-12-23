@@ -932,6 +932,7 @@ struct NativeCameraController::Impl final : CameraEventSink {
             if (!p->session->setRawTargeted(true, diagFn)) {
                 diag("CAMERA_UNPARK_REFUSED lens=" + value + " reason=raw_target");
                 p->failed = true;  // its request is unknown now: the usual switch closes it
+                (void)p->session->stopRepeating(diagFn);  // failed lenses are paused (review 5: the limits count on it)
                 parked.push_back(std::move(p));
                 return false;
             }
@@ -954,7 +955,7 @@ struct NativeCameraController::Impl final : CameraEventSink {
                 if (held > heldBefore) return true;
                 if (!trailing) return false;
                 if (!heldAtTrailingEnd) {
-                    if (monotonicMs() < trailingEndMs) return false;
+                    if (monotonicMs() < trailingEndMs + frameMs) return false;  // a frame's margin (review 5)
                     heldAtTrailingEnd = held;
                     return false;
                 }
@@ -978,6 +979,7 @@ struct NativeCameraController::Impl final : CameraEventSink {
                      (standbyFailed ? "1" : "0"));
                 p->failed = true;
                 p->deviceFailed = standbyFailed;
+                if (!standbyFailed) (void)p->session->stopRepeating(diagFn);  // paused, as every failed lens (review 5)
                 parked.push_back(std::move(p));
                 return false;
             }
