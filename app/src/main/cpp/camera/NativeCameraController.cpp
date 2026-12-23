@@ -228,6 +228,10 @@ struct NativeCameraController::Impl final : CameraEventSink {
     // target (logicalSwitchLocked). No camera ever closes beside another, and lenses not targeted stop their sensors:
     // the probe measured all three ready at 2.8 W against 6.7 W for three devices (dual_probe_20261223_210342).
     bool logicalRouteFailed = false;  // camera 0 refused the layout once: direct routes for the rest of the run
+    // Audit 11: a camera 0 start that configures but never delivers a frame (no start ladder on this route) falls back
+    // to the direct routes, instead of a black viewfinder until the 8 s stall watchdog reopens camera 0 again.
+    std::atomic<uint64_t> logicalWatchGeneration{0};
+    int64_t logicalWatchUntilMs = 0;
     bool logicalSwitching = false;    // a camera 0 switch waits for the new lens's first frame (lock let go)
     std::map<std::string, int64_t> logicalLeftAtMs;  // when each camera 0 lens last stopped being the lens in use
     int64_t cameraZeroIdsRetryMs = 0;
@@ -971,6 +975,7 @@ struct NativeCameraController::Impl final : CameraEventSink {
             return false;
         };
         if (!deviceSession->groupLens(value)) return skip("not_in_group");
+        if (lensSwitchMode() == 0) return skip("off");  // Classic (or overlap_switch 0): the usual switch, camera 0 too
         if (!callbacks.configurePreview || !callbacks.promoteStandbyRawWindow || !callbacks.heldRawFrames)
             return skip("callbacks");
         if (!active || starting || shutDown || !deviceSession->hasSession() || !deviceSession->hasDevice() ||
@@ -991,6 +996,7 @@ struct NativeCameraController::Impl final : CameraEventSink {
         frameMs = std::max<int64_t>(frameMs, 1);
         const auto stillCurrent = [&] {
             return active && !shutDown && lensId == fromLens && deviceSession.get() == session &&
+                   deadDeviceGeneration != session->generation() &&
                    session->sessionGeneration() == sessionGeneration;
         };
         logicalSwitching = true;
@@ -3244,7 +3250,8 @@ struct NativeCameraController::Impl final : CameraEventSink {
                 lock.lock();
             }
         }
-        if (!sessionCreated && logicalStart && opened) {
+        // Audit 11: only a refused layout, not a camera that died while configuring (evicted, provider restart).
+        if (!sessionCreated && logicalStart && opened && deadDeviceGeneration != deviceSession->generation()) {
             // Camera 0 refused the layout: direct routes from here on (the usual switch, parked lenses).
             logicalRouteFailed = true;
             diag("CAMERA_LOGICAL_FALLBACK lens=" + lensId + " reason=session");
@@ -3288,6 +3295,12 @@ struct NativeCameraController::Impl final : CameraEventSink {
         companionDetachGeneration.store(companionDetachAfterStart ? deviceSession->generation() : 0,
                                         std::memory_order_release);
         diag("CAMERA_START_DONE generation=" + std::to_string(deviceSession->generation()));
+        if (deviceSession->grouped()) {
+            logicalWatchUntilMs = monotonicMs() + 2500 + std::min<int64_t>(manualFrameMsFor(control) * 4, 4000);
+            logicalWatchGeneration.store(deviceSession->generation(), std::memory_order_release);
+        } else {
+            logicalWatchGeneration.store(0, std::memory_order_release);
+        }
         // The range its first request carried (createSession): the parked-lens guard holds from the first submit.
         sentFpsGeneration = deviceSession->generation();
         sentFpsRange = fpsRangeFor(control);
@@ -4850,6 +4863,16 @@ struct NativeCameraController::Impl final : CameraEventSink {
                 clearSelectRetryLocked();
             return;
         }
+        if (const auto watched = logicalWatchGeneration.load(std::memory_order_acquire);
+            watched != 0 && nowMs > logicalWatchUntilMs && active && !starting && !shutDown) {
+            logicalWatchGeneration.store(0, std::memory_order_release);
+            if (watched == deviceSession->generation() && deviceSession->grouped()) {
+                logicalRouteFailed = true;
+                diag("CAMERA_LOGICAL_FALLBACK lens=" + lensId + " reason=no_first_frame");
+                restartCurrentLensLocked(lock, "CAMERA_LOGICAL_NO_FIRST_FRAME");
+                return;
+            }
+        }
         if (const auto watched = ladderGeneration.load(std::memory_order_acquire);
             watched != 0 && watched == deviceSession->generation() &&
             noteLadderOutcomeLocked(startLadder.tick(watched, nowMs), "no_first_frame")) {
@@ -5009,6 +5032,8 @@ void NativeCameraController::setExperimentalZeroCopyEnabled(bool enabled) {
     impl_->experimentalZeroCopyEnabled = enabled;
 }
 void NativeCameraController::framePaired(uint64_t generation) {
+    if (uint64_t watchedLogical = generation; generation != 0)
+        (void)impl_->logicalWatchGeneration.compare_exchange_strong(watchedLogical, 0, std::memory_order_acq_rel);
     if (uint64_t watched = generation;
         generation != 0 && impl_->ladderGeneration.compare_exchange_strong(watched, 0, std::memory_order_acq_rel)) {
         std::lock_guard<std::mutex> lock(impl_->mutex);

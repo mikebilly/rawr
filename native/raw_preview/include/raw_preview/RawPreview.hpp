@@ -147,6 +147,8 @@ public:
     // Frees the cached descriptor sets that bind this camera input (view or
     // import buffer) once it can no longer be in flight.
     void forgetInput(VkImageView inputView, VkBuffer importBuffer);
+    // Every cached input descriptor set (GPU idle): a reused build whose inputs were freed (RAW10 unpack images).
+    void forgetAllInputs();
     size_t cachedDescriptorSetCount() const { return descriptorCache_.size(); }
 private:
     struct ViewPair { VkImageView input{}, output{}; VkBuffer import{}; bool operator==(const ViewPair& o) const { return input==o.input && output==o.output && import==o.import; } };

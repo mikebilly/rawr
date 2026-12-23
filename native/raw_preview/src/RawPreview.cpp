@@ -487,6 +487,16 @@ void RawPreview::forgetInput(VkImageView inputView, VkBuffer importBuffer) {
     if (!sets.empty()) vkFreeDescriptorSets(device_, pool_, uint32_t(sets.size()), sets.data());
 }
 
+void RawPreview::forgetAllInputs() {
+    std::vector<VkDescriptorSet> sets;
+    sets.reserve(descriptorCache_.size() + cfaStateDescriptorCache_.size());
+    for (const auto& entry : descriptorCache_) sets.push_back(entry.second);
+    for (const auto& entry : cfaStateDescriptorCache_) sets.push_back(entry.second);
+    descriptorCache_.clear();
+    cfaStateDescriptorCache_.clear();
+    if (!sets.empty()) vkFreeDescriptorSets(device_, pool_, uint32_t(sets.size()), sets.data());
+}
+
 RawPreviewRecordResult RawPreview::record(const RawPreviewRecordInfo& recordInfo) {
     if (!recordInfo.commandBuffer || !recordInfo.inputRawR16UintView || !recordInfo.outputLinearRgba16fView ||
         recordInfo.width < 2 || recordInfo.height < 2)

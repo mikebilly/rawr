@@ -259,6 +259,10 @@ bool RealtimePipeline::configureGeometry(uint64_t generation, uint32_t width, ui
                 vulkanContext_.waitIdle();
                 realtime_.releaseCompletedSlots(true);
                 if (rawAhbImporter_) rawAhbImporter_->forgetAll();
+                // Audit 11: a lens of another size frees the CPU upload pool's images (RAW10 unpack, packed RAW14,
+                // LOFIC, CPU ingress); RawPreview's sets cached on their views would bind freed images or fill its
+                // pool. Dropped here (GPU idle above), made again on the next frame.
+                if (rawPreview_) rawPreview_->forgetAllInputs();
                 capturePort_.resetStillProcessing();
                 const bool resized = width != rawWidth_ || height != rawHeight_;
                 generation_ = generation;
