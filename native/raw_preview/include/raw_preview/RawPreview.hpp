@@ -115,6 +115,11 @@ struct RawPreviewRecordInfo {
     // Each output pixel averages cellScale x cellScale 2x2 Bayer cells: the
     // output is (width / 2 / cellScale) x (height / 2 / cellScale).
     uint32_t cellScale = 1;
+    // Optional: the allocated size of the output images (>= the output). The per-output caches (Inpaint Opposed
+    // images, highlight guide chain) are sized for it, so one output view can serve RAW sizes up to it.
+    // 0 = the output size.
+    uint32_t outputCapacityWidth = 0;
+    uint32_t outputCapacityHeight = 0;
     RawFrameParameters parameters{};
     uint32_t lensShadingMapWidth = 0;
     uint32_t lensShadingMapHeight = 0;

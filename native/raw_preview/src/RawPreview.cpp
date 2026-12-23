@@ -504,8 +504,12 @@ RawPreviewRecordResult RawPreview::record(const RawPreviewRecordInfo& recordInfo
         recordInfo.parameters.highlightReconstructionEnabled && writeCfaState && !useColoropp;
     const uint32_t cellScale = std::max(1u, recordInfo.cellScale);
     const uint32_t outputWidth = (recordInfo.width >> 1u) / cellScale, outputHeight = (recordInfo.height >> 1u) / cellScale;
+    // The caches below are keyed by output view and built once: size them for the view's image, not this frame.
+    const uint32_t capacityWidth = std::max(outputWidth, recordInfo.outputCapacityWidth);
+    const uint32_t capacityHeight = std::max(outputHeight, recordInfo.outputCapacityHeight);
     ColoroppResources* coloropp =
-        useColoropp ? &coloroppResourcesFor(recordInfo.outputLinearRgba16fView, outputWidth, outputHeight) : nullptr;
+        useColoropp ? &coloroppResourcesFor(recordInfo.outputLinearRgba16fView, capacityWidth, capacityHeight)
+                    : nullptr;
     if (coloropp && !coloropp->initialized) {
         VkImageMemoryBarrier init{};
         init.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
@@ -635,7 +639,7 @@ RawPreviewRecordResult RawPreview::record(const RawPreviewRecordInfo& recordInfo
         return {};
     }
 
-    HighlightResources& hr = highlightResourcesFor(recordInfo.outputLinearRgba16fView, outputWidth, outputHeight);
+    HighlightResources& hr = highlightResourcesFor(recordInfo.outputLinearRgba16fView, capacityWidth, capacityHeight);
     VkMemoryBarrier rgbReady{};
     rgbReady.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER;
     rgbReady.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
@@ -773,7 +777,8 @@ void RawPreview::recordColoropp(const RawPreviewRecordInfo& recordInfo, Coloropp
     // it thereafter so profile switches cannot retire in-flight resources.
     if (!r.sdr.image) {
         r.sdr = r.objects.adoptOwnedImage(rawr::vk::createOwnedImage(
-            physicalDevice_, device_, width, height, VK_FORMAT_R16G16B16A16_SFLOAT,
+            physicalDevice_, device_, std::max(width, recordInfo.outputCapacityWidth),
+            std::max(height, recordInfo.outputCapacityHeight), VK_FORMAT_R16G16B16A16_SFLOAT,
             VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT));
         VkImageMemoryBarrier init{};
         init.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
