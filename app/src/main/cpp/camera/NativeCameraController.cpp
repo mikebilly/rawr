@@ -198,9 +198,10 @@ struct NativeCameraController::Impl final : CameraEventSink {
     // A lens that has just parked: RAW off its request (RAW-less parking), or paused and set aside if that fails
     // while the limit counted on it (two RAW lenses parked in Video are what overheated the 17U).
     void parkRawlessLocked(ParkedLens& p) {
-        if (!rawlessParkEnabled() || !p.session) return;
+        if (!p.session) return;
         const auto diagFn = [this](const std::string& line) { diag(line); };
-        p.rawless = p.session->canParkRawless() && p.session->setRawTargeted(false, diagFn);
+        // The limit holds whatever the property says now (it may flip between admission and here: review 2).
+        p.rawless = rawlessParkEnabled() && p.session->canParkRawless() && p.session->setRawTargeted(false, diagFn);
         if (p.rawless || parked.size() <= maxParked(false)) return;
         diag("CAMERA_PARKED_RAWLESS_FAILED lens=" + p.lens + " action=pause");
         (void)p.session->stopRepeating(diagFn);
@@ -215,7 +216,9 @@ struct NativeCameraController::Impl final : CameraEventSink {
     // RAW-less parking needs the companion in every plain lens's session (the 17U, a verified model, streams RAW alone):
     // the lens in use only targets it on its first frame (detached after, CAMERA_COMPANION_TARGET_DETACHED).
     bool parkCompanionWanted(const LensRoute& route) const {
-        return rawlessParkEnabled() && lensSwitchMode() >= 2 && overlapPlainRoute(route);
+        // Rear lenses only: the front never parks (review 2).
+        return rawlessParkEnabled() && lensSwitchMode() >= 2 && overlapPlainRoute(route) &&
+               route.lensId.rfind("Front", 0) != 0;
     }
     // Rawr 17U fork (Dec 22): on the 17U the tele's pipeline runs Xiaomi's scene segmentation (CamX TrackerNode,
     // libLMSceneSeg_SOT), and another camera closing while the tele was open crashed the provider there (SIGSEGV, 4 of
@@ -904,7 +907,12 @@ struct NativeCameraController::Impl final : CameraEventSink {
             const auto rawBack = [&] {
                 return callbacks.heldRawFrames && callbacks.heldRawFrames(generation) > heldBefore;
             };
-            const auto deadline = std::chrono::steady_clock::now() + kRearmMaxWait;
+            // ~8 frames of this lens's own range (its slowest frame), never under kRearmMaxWait (review 2: a 1/7 s
+            // parked lens in Photo's low light never made 300 ms).
+            const int32_t rearmMinFps = p->fpsRange ? std::max<int32_t>((*p->fpsRange)[0], 1) : 30;
+            const auto rearmWait = std::chrono::milliseconds(
+                std::clamp<int64_t>(8 * 1000 / rearmMinFps + 50, kRearmMaxWait.count(), 1200));
+            const auto deadline = std::chrono::steady_clock::now() + rearmWait;
             while (stillCurrent() && !rawBack() && std::chrono::steady_clock::now() < deadline)
                 captureChanged.wait_for(lock, std::chrono::milliseconds(4));  // results wake it; frames are polled
             const bool back = rawBack();
