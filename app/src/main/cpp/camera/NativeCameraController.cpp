@@ -237,15 +237,19 @@ struct NativeCameraController::Impl final : CameraEventSink {
     int64_t cameraZeroIdsRetryMs = 0;
     std::optional<std::vector<std::string>> cameraZeroIds;
     bool grouped() const { return deviceSession && deviceSession->grouped(); }
-    static bool logicalRouteWanted() { return systemProperty("debug.rawr.logical_route") == "1"; }
+    // Rawr 17U fork (Dec 23, lens11 phone test): on by default (16 photo and 40+ video switches, no crash, no fallback);
+    // `adb shell setprop debug.rawr.logical_route 0` goes back to one camera per lens.
+    static bool logicalRouteWanted() { return systemProperty("debug.rawr.logical_route") != "0"; }
     // Rawr 17U fork (Dec 23, audit 10): the camera 0 cut (`adb shell setprop debug.rawr.cut_gate`, read per switch).
-    // 0: the swap as before (the new lens's first frames shot with the lens in use's exposure). 1, the default: after
-    // the new lens's first frame, one request with its controls (and its seeded Rawr AE) goes out beside the lens in
-    // use, and the swap waits for the new lens's first result from it. 2: that request moves the RAW target at once,
-    // no pre-roll (faster; the new sensor's 3A starts cold). Either way the lens in use stays on screen until then.
+    // 0: the swap as before (the new lens's first frames shot with the lens in use's exposure). 1: after the new lens's
+    // first frame, one request with its controls (and its seeded Rawr AE) goes out beside the lens in use, and the swap
+    // waits for the new lens's first result from it. 2, the default: that request moves the RAW target at once, no
+    // pre-roll. Either way the lens in use stays on screen until then.
+    // Lens11 phone test (4K60, 16 switches a mode): 0 and 1 lost 8-12 frames at every switch (holes of 117-200 ms,
+    // 9% of the take); 2 lost at most one (1.4-2.5%), brightness settling within 1-6 frames.
     static int logicalCutMode() {
         const std::string v = systemProperty("debug.rawr.cut_gate");
-        return v == "0" ? 0 : v == "2" ? 2 : 1;
+        return v == "0" ? 0 : v == "1" ? 1 : 2;
     }
     struct LogicalCut {
         bool pending = false;
