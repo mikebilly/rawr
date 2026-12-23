@@ -25,6 +25,7 @@
 #include <cstring>
 #include <cmath>
 #include <cstdlib>
+#include <limits>
 #include <stdexcept>
 #include <utility>
 
@@ -554,6 +555,15 @@ bool FrameSubmitCoordinator::submitMatchedFrame(rawrcam::imaging::MatchedFrame& 
     return accepted;
 }
 
+// Rawr 17U fork (Dec 23, audit 10): log only. With the PTS guard on this never fires; if it does, something reorders
+// frames after the acquire (the look-ahead) and the guard belongs at the present.
+void FrameSubmitCoordinator::notePresentedPts(uint64_t pts) {
+    if (lastPresentedPtsNs_ != 0 && pts <= lastPresentedPtsNs_)
+        lifecyclePort_.postDiagnostic("VIDEO_PTS_NONMONOTONIC_PRESENT pts=" + std::to_string(pts) +
+                                      " last=" + std::to_string(lastPresentedPtsNs_));
+    lastPresentedPtsNs_ = pts;
+}
+
 std::optional<FrameSubmitCoordinator::AcquiredSubmit> FrameSubmitCoordinator::acquireSubmitSlot(
     const SubmitParams& params, pipeline::FrameSlot* slot, uint32_t slotIndex) {
     auto& trace = rawrcam::diagnostics::RuntimeTraceRecorder::instance();
@@ -567,18 +577,40 @@ std::optional<FrameSubmitCoordinator::AcquiredSubmit> FrameSubmitCoordinator::ac
     std::optional<uint32_t> videoIndex;
     // Frames captured before the encoder swapchain existed predate the
     // recording; stamping them would put PTS before the file's start.
+    const int64_t liveEncoderNs = encoderTimestampNs(metadata, params.timestampNs);
     const bool preRoll = videoOutput_ && videoOutput_->ready() && videoOutput_->stampsPresentTime() &&
-                         encoderTimestampNs(metadata, params.timestampNs) < videoOutput_->startedAtNs();
+                         liveEncoderNs < videoOutput_->startedAtNs();
     if (videoOutput_ && videoOutput_->ready() && config_.diagnosticMode == 0u && !preRoll) {
+        if (videoPtsRecording_ != videoOutput_->startedAtNs()) {  // a new recording
+            videoPtsRecording_ = videoOutput_->startedAtNs();
+            lastVideoPtsNs_ = std::numeric_limits<int64_t>::min();
+            lastPresentedPtsNs_ = 0;
+            videoPtsGuardLogged_ = 0;
+            char value[PROP_VALUE_MAX]{};
+            videoPtsGuard_ = !(__system_property_get("debug.rawr.pts_guard", value) > 0 && value[0] == '0');
+        }
         const auto videoExtent = videoOutput_->extent();
-        // Rawr 17U fork: a lens switched in while recording may be a little short of the frame (resampled up).
-        if ((videoExtent.width <= config_.rawWidth && videoExtent.height <= config_.rawHeight) ||
-            rawrcam::video::videoRawUnderfits(config_.rawWidth, config_.rawHeight, videoExtent.width,
-                                              videoExtent.height)) {
+        // Rawr 17U fork (Dec 23, audit 10): a frame at or before the last one encoded is dropped (MediaMuxer refuses a
+        // PTS that goes back; at a camera 0 switch the new lens's first frames can be older than the old lens's last).
+        // Its time span is covered by the frames already encoded: no hole in the timeline. Counted as stale.
+        if (videoPtsGuard_ && liveEncoderNs <= lastVideoPtsNs_) {
+            ++videoDrops_;
+            ++videoDropReasons_.stale;
+            if (videoPtsGuardLogged_++ < 16)
+                lifecyclePort_.postDiagnostic("VIDEO_PTS_GUARD_DROP encoderNs=" + std::to_string(liveEncoderNs) +
+                                              " lastNs=" + std::to_string(lastVideoPtsNs_) + " behindUs=" +
+                                              std::to_string((lastVideoPtsNs_ - liveEncoderNs) / 1000) +
+                                              " generation=" + std::to_string(config_.generation) +
+                                              " ordinal=" + std::to_string(metadata.frameOrdinal));
+        } else if ((videoExtent.width <= config_.rawWidth && videoExtent.height <= config_.rawHeight) ||
+                   rawrcam::video::videoRawUnderfits(config_.rawWidth, config_.rawHeight, videoExtent.width,
+                                                     videoExtent.height)) {
+            // Rawr 17U fork: a lens switched in while recording may be a little short of the frame (resampled up).
             uint32_t index = 0;
-            if (videoOutput_->acquire(slotIndex, &index, metadata.frameOrdinal, params.timestampNs))
+            if (videoOutput_->acquire(slotIndex, &index, metadata.frameOrdinal, params.timestampNs)) {
                 videoIndex = index;
-            else {
+                lastVideoPtsNs_ = liveEncoderNs;
+            } else {
                 ++videoDrops_;
                 ++videoDropReasons_.encoderBusy;
             }
@@ -1223,6 +1255,7 @@ void FrameSubmitCoordinator::submitSplitVideoAndMonitor(const SubmitParams& para
             // Not encoded: the ring is still filling, or the frame is past a stop point.
             (void)videoOutput_->cancel(vulkanContext_.queue(), *acquired.videoIndex);
         } else {
+            notePresentedPts(presentTimestampNs);
             videoPresent = videoOutput_->present(vulkanContext_.queue(), slotIndex, *acquired.videoIndex,
                                                  presentTimestampNs);
         }
@@ -1702,9 +1735,9 @@ void FrameSubmitCoordinator::submitAndPresent(const SubmitParams& params, const 
         VkResult videoPresent = VK_SUCCESS;
         {
             std::lock_guard<std::mutex> queueLock(queueSubmitMutex_);
-            videoPresent =
-                videoOutput_->present(vulkanContext_.queue(), slotIndex, *acquired.videoIndex,
-                                      static_cast<uint64_t>(encoderTimestampNs(metadata, params.timestampNs)));
+            const auto pts = static_cast<uint64_t>(encoderTimestampNs(metadata, params.timestampNs));
+            notePresentedPts(pts);
+            videoPresent = videoOutput_->present(vulkanContext_.queue(), slotIndex, *acquired.videoIndex, pts);
         }
         if (videoPresent == VK_SUCCESS || videoPresent == VK_SUBOPTIMAL_KHR)
             ++videoSubmitted_;

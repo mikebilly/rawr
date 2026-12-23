@@ -73,6 +73,12 @@ class CameraDeviceSession final {
     // lens in use's; its request-scope keys go on the request. The request's targets do not change, nothing is sent.
     // Returns the route of the lens that went out.
     std::optional<LensRoute> activateGroupLens(const std::string& lensId, const Diagnostic&);
+    // Rawr 17U fork (Dec 23, audit 10): a group lens's request-scope keys (the tele's optics position) on the request
+    // before it is the lens in use (the camera 0 cut request streams it already). Nothing is sent; activateGroupLens
+    // applies the same keys again. restoreActiveLensKeys undoes it when the cut is given up: that lens's keys off the
+    // request (those the lens in use shares stay), the lens in use's back on.
+    bool applyGroupLensKeys(const std::string& lensId, const Diagnostic&);
+    bool restoreActiveLensKeys(const std::string& lensId, const Diagnostic&);
     // The session's own generation (its callbacks' SessionIdle and close key): the lens in use's until a switch.
     uint64_t sessionGeneration() const noexcept { return sessionGeneration_ ? sessionGeneration_ : generation_; }
     // A lens's initial controls from its own physical camera (a logical camera's limits are its main lens's).

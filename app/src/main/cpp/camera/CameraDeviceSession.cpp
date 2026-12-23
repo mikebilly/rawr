@@ -664,6 +664,38 @@ std::optional<LensRoute> CameraDeviceSession::activateGroupLens(const std::strin
          " generation=" + std::to_string(generation_) + " from=" + leaving.lensId);
     return leaving;
 }
+bool CameraDeviceSession::applyGroupLensKeys(const std::string& lensId, const Diagnostic& diag) {
+    if (!request_) return false;
+    for (const auto& g : groupLenses_) {
+        if (g.route.lensId != lensId) continue;
+        const auto keys = keysForLens(g.route);
+        // The lens in use's off too, as activateGroupLens does: its frames from the cut request on are not shown.
+        const int cleared = clearCameraKeySettings(request_.get(), characteristics_, resultKeys_, keys,
+                                                   g.route.cameraId.c_str(), CameraKeySetting::Scope::Request);
+        if (cleared > 0) diag("CAMERA_LOGICAL_KEYS_CLEARED lens=" + resultKeysLensId_ + " count=" +
+                              std::to_string(cleared) + " stage=cut");
+        if (keys.empty()) return true;
+        const auto applied = applyCameraKeySettings(request_.get(), characteristics_, keys, g.route.cameraId.c_str(),
+                                                    CameraKeySetting::Scope::Request, "lens", diag);
+        return applied.failures.empty();
+    }
+    return false;
+}
+bool CameraDeviceSession::restoreActiveLensKeys(const std::string& lensId, const Diagnostic& diag) {
+    if (!request_) return false;
+    for (const auto& g : groupLenses_) {
+        if (g.route.lensId != lensId) continue;
+        const auto keys = keysForLens(g.route);
+        (void)clearCameraKeySettings(request_.get(), characteristics_, keys, resultKeys_, g.route.cameraId.c_str(),
+                                     CameraKeySetting::Scope::Request);
+        if (!resultKeys_.empty())
+            (void)applyCameraKeySettings(request_.get(), characteristics_, resultKeys_, resultKeysCameraId_.c_str(),
+                                         CameraKeySetting::Scope::Request, "lens", diag);
+        (void)applyOpticalZoomCode(diag);  // resultKeys_ holds the zoom code it was activated with
+        return true;
+    }
+    return false;
+}
 void CameraDeviceSession::closeKeptDevice(const Diagnostic& diag, const std::string& reason) {
     if (!deviceKept_) return;
     deviceKept_ = false;

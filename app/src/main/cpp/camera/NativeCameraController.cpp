@@ -234,6 +234,41 @@ struct NativeCameraController::Impl final : CameraEventSink {
     std::optional<std::vector<std::string>> cameraZeroIds;
     bool grouped() const { return deviceSession && deviceSession->grouped(); }
     static bool logicalRouteWanted() { return systemProperty("debug.rawr.logical_route") == "1"; }
+    // Rawr 17U fork (Dec 23, audit 10): the camera 0 cut (`adb shell setprop debug.rawr.cut_gate`, read per switch).
+    // 0: the swap as before (the new lens's first frames shot with the lens in use's exposure). 1, the default: after
+    // the new lens's first frame, one request with its controls (and its seeded Rawr AE) goes out beside the lens in
+    // use, and the swap waits for the new lens's first result from it. 2: that request moves the RAW target at once,
+    // no pre-roll (faster; the new sensor's 3A starts cold). Either way the lens in use stays on screen until then.
+    static int logicalCutMode() {
+        const std::string v = systemProperty("debug.rawr.cut_gate");
+        return v == "0" ? 0 : v == "2" ? 2 : 1;
+    }
+    struct LogicalCut {
+        bool pending = false;
+        const CameraDeviceSession* session = nullptr;
+        uint64_t sessionGeneration = 0;
+        uint64_t serial = 0;      // the first request carrying the incoming lens's controls
+        uint64_t generation = 0;  // the incoming lens's
+        bool seen = false;        // its first result from that request
+        int64_t seenTimestampNs = 0;
+        uint32_t hiddenOld = 0, earlyNew = 0;
+        bool deferredSubmit = false;
+    } logicalCut;
+    // Only while the session that sent the cut is the one streaming (a restart beside the wait starts clean).
+    bool logicalCutActiveLocked() const {
+        return logicalCut.pending && active && deviceSession && deviceSession.get() == logicalCut.session &&
+               deviceSession->sessionGeneration() == logicalCut.sessionGeneration;
+    }
+    // The incoming lens's controls worked out on the live state and put back (as unparkSwitchLocked does).
+    struct IncomingControls {
+        CameraControlState control;
+        bool halShutter = false, halIso = false;
+        uint64_t seed = 0;  // rawrAePending's packing; 0 = none
+    };
+    // CAMERA_LOGICAL_SEED_RESIDUAL: how far Rawr AE moved from the cut's seed 0.5 s on (a per-lens bias to learn).
+    int64_t cutSeedAtMs = -1;
+    uint64_t cutSeed = 0;
+    std::string cutSeedFrom, cutSeedTo;
     const std::vector<std::string>& cameraZeroPhysicalIds() {
         if (cameraZeroIds && (!cameraZeroIds->empty() || monotonicMs() < cameraZeroIdsRetryMs)) return *cameraZeroIds;
         cameraZeroIds.emplace();
@@ -856,9 +891,79 @@ struct NativeCameraController::Impl final : CameraEventSink {
         int64_t outgoingExposureNs = 0;
         int32_t outgoingSensitivity = 0;
     };
+    // Rawr 17U fork (Dec 23, audit 10): the incoming lens's controls (prepareControlForRouteLocked on the live state,
+    // all put back as unparkSwitchLocked does), with the seeded Rawr AE pair on them when Rawr AE can take it.
+    IncomingControls incomingControlsLocked(const CameraDeviceSession::GroupLens& g, CameraDeviceSession& session) {
+        const CameraControlState savedControl = control;
+        const bool savedShutter = halShutterPriority, savedIso = halIsoPriority;
+        const auto savedCadence = cadencePolicy;
+        const uint64_t livePending = rawrAePending.load(std::memory_order_relaxed);
+        const auto savedOis = rawrcam::geometry::stabilizerOisReported().load(std::memory_order_relaxed);
+        rawrAePending.store(0, std::memory_order_relaxed);
+        const CameraControlState initial = g.control;
+        prepareControlForRouteLocked(g.route, session, &initial);  // seeds rawrAePending (CAMERA_RAWR_AE_SEED)
+        // The session's context is still the lens in use's here; the incoming lens's manual WB uses its own white.
+        if (g.context) control.capabilities.wbDisplayCalibration = g.context->color;
+        IncomingControls in;
+        in.seed = rawrAePending.load(std::memory_order_relaxed);
+        if (in.seed && control.exposureMode != ExposureControlMode::Manual && rawrAeEligibleLocked()) {
+            control.rawrAeActive = true;
+            control.rawrAeExposureTimeNs = static_cast<int64_t>(in.seed >> 24);
+            control.rawrAeSensitivity = static_cast<int32_t>(in.seed & 0xFFFFFFu);
+        } else {
+            in.seed = 0;
+        }
+        in.control = control;
+        in.halShutter = halShutterPriority;
+        in.halIso = halIsoPriority;
+        control = savedControl;
+        halShutterPriority = savedShutter;
+        halIsoPriority = savedIso;
+        cadencePolicy = savedCadence;
+        rawrAePending.store(livePending, std::memory_order_relaxed);
+        rawrcam::geometry::stabilizerOisReported().store(savedOis, std::memory_order_relaxed);
+        publishProfileLocked();  // the lens in use's again (prepareControlForRouteLocked published the incoming's)
+        return in;
+    }
+    // The repeating request once with the incoming lens's controls; control stays the lens in use's (its in-flight
+    // results are still processed against it). Starts the cut: the serial the swap waits for.
+    bool submitCutLocked(const IncomingControls& in, const CameraDeviceSession* session, uint64_t generation) {
+        const CameraControlState kept = control;
+        const bool keptShutter = halShutterPriority, keptIso = halIsoPriority;
+        control = in.control;
+        halShutterPriority = in.halShutter;
+        halIsoPriority = in.halIso;
+        logicalCut = {};
+        const bool sent = submitRepeatingLocked();
+        const uint64_t serial = requests->latestSubmittedSerial();
+        control = kept;
+        halShutterPriority = keptShutter;
+        halIsoPriority = keptIso;
+        if (!sent) return false;
+        logicalCut.pending = true;
+        logicalCut.session = session;
+        logicalCut.sessionGeneration = session->sessionGeneration();
+        logicalCut.serial = serial;
+        logicalCut.generation = generation;
+        return true;
+    }
+    // Lock let go: the incoming lens's first result from the cut request, and a RAW of it held. Capped at the trailing
+    // frames' bound plus 4 frames (250 ms at 60 fps, 450 ms at 30 fps).
+    template <typename Current>
+    bool waitLogicalCutLocked(std::unique_lock<std::mutex>& lock, uint64_t generation, uint64_t heldAtCut,
+                              int64_t frameMs, const Current& stillCurrent) {
+        const auto ready = [&] { return logicalCut.seen && callbacks.heldRawFrames(generation) > heldAtCut; };
+        const auto deadline = std::chrono::steady_clock::now() +
+                              std::chrono::milliseconds(std::clamp<int64_t>(
+                                  int64_t(kTrailingRawFrames + 4) * frameMs + 50, 200, 1500));
+        while (stillCurrent() && !ready() && std::chrono::steady_clock::now() < deadline)
+            captureChanged.wait_for(lock, std::chrono::milliseconds(4));  // results wake it; frames are polled
+        return ready();
+    }
     // Camera 0 switch: the new lens's RAW joins the request beside the lens in use's, the swap waits for its first
     // frame (the lens in use on screen and recording meanwhile), then the viewfinder takes its reader and the request
     // goes out with its controls and its RAW alone. One session throughout: nothing opens or closes.
+    // Audit 10 (debug.rawr.cut_gate, logicalCutMode): 1 adds the cut after that first frame, 2 replaces both with it.
     bool logicalSwitchLocked(std::unique_lock<std::mutex>& lock, const std::string& value) {
         const auto diagFn = [this](const std::string& line) { diag(line); };
         const auto skip = [&](const char* reason) {
@@ -895,6 +1000,7 @@ struct NativeCameraController::Impl final : CameraEventSink {
             ~Done() {
                 self->logicalSwitching = false;
                 self->unparkRearming = false;
+                self->logicalCut.pending = false;  // audit 10: every way out ends the cut
                 self->captureChanged.notify_all();
             }
         } done{this};
@@ -912,39 +1018,149 @@ struct NativeCameraController::Impl final : CameraEventSink {
         const LensRoute route = g->route;
         const CameraControlState incomingControl = g->control;
         const uint64_t heldBefore = callbacks.heldRawFrames(generation);
-        if (!session->setGroupLensTargeted(value, true, diagFn)) return skip("target");
-        const auto arrived = [&] { return callbacks.heldRawFrames(generation) > heldBefore; };
-        // ~8 of its frames, longer for a slow manual shutter (review 10: 1.5 s was short of a 1/4 s exposure's).
-        const int64_t waitMs = std::clamp<int64_t>(8 * frameMs + 50, 300, std::max<int64_t>(1500, 4 * frameMs + 500));
-        const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(waitMs);
-        while (stillCurrent() && !arrived() && std::chrono::steady_clock::now() < deadline)
-            captureChanged.wait_for(lock, std::chrono::milliseconds(4));  // results wake it; frames are polled
-        const int64_t rearmMs = monotonicMs() - t0;
-        if (!stillCurrent()) {
-            diag("CAMERA_LOGICAL_SWITCH_SUPERSEDED from=" + fromLens + " to=" + value);
-            return false;  // the usual switch (or nothing, once stopped) brings the lens asked for
+        const int cutMode = logicalCutMode();
+        IncomingControls incoming;
+        bool cutSent = false;
+        int64_t cutWaitMs = 0;
+        uint64_t heldAtSeen = 0;
+        int64_t rearmMs = 0;
+        // The cut's request failed or found no frame: the lens in use's keys and controls back on the request.
+        const auto restoreLensInUse = [&] {
+            (void)session->restoreActiveLensKeys(value, diagFn);
+            (void)submitRepeatingLocked();
+        };
+        if (cutMode == 2) {
+            // Audit 10, mode 2: no pre-roll. One request moves the RAW target and carries the new lens's controls.
+            incoming = incomingControlsLocked(*g, *session);
+            (void)session->applyGroupLensKeys(value, diagFn);
+            if (!session->setGroupLensTargeted(value, true, diagFn, /*resubmit=*/false)) {
+                (void)session->restoreActiveLensKeys(value, diagFn);
+                return skip("target");
+            }
+            (void)session->setGroupLensTargeted(fromLens, false, diagFn, /*resubmit=*/false);
+            const int64_t c0 = monotonicMs();
+            const uint64_t heldAtCut = callbacks.heldRawFrames(generation);
+            if (!submitCutLocked(incoming, session, generation)) {
+                (void)session->setGroupLensTargeted(value, false, diagFn, /*resubmit=*/false);
+                (void)session->setGroupLensTargeted(fromLens, true, diagFn, /*resubmit=*/false);
+                restoreLensInUse();
+                return skip("cut_submit");
+            }
+            cutSent = true;
+            const bool cut = waitLogicalCutLocked(lock, generation, heldAtCut, frameMs, stillCurrent);
+            cutWaitMs = monotonicMs() - c0;
+            rearmMs = monotonicMs() - t0;
+            if (!stillCurrent()) {
+                logicalCut.pending = false;
+                diag("CAMERA_LOGICAL_SWITCH_SUPERSEDED from=" + fromLens + " to=" + value + " stage=cut");
+                return false;  // the usual switch (or nothing, once stopped) brings the lens asked for
+            }
+            if (!cut) {
+                logicalCut.pending = false;
+                (void)session->setGroupLensTargeted(fromLens, true, diagFn, /*resubmit=*/false);
+                (void)session->setGroupLensTargeted(value, false, diagFn, /*resubmit=*/false);
+                restoreLensInUse();  // the lens in use's controls again
+                diag("CAMERA_LOGICAL_SWITCH_NO_FRAME from=" + fromLens + " to=" + value + " mode=2 waitMs=" +
+                     std::to_string(cutWaitMs) + " seen=" + (logicalCut.seen ? "1" : "0"));
+                return false;  // the usual switch (camera 0 again, from scratch)
+            }
+        } else {
+            if (!session->setGroupLensTargeted(value, true, diagFn)) return skip("target");
+            const auto arrived = [&] { return callbacks.heldRawFrames(generation) > heldBefore; };
+            // ~8 of its frames, longer for a slow manual shutter (review 10: 1.5 s was short of a 1/4 s exposure's).
+            const int64_t waitMs =
+                std::clamp<int64_t>(8 * frameMs + 50, 300, std::max<int64_t>(1500, 4 * frameMs + 500));
+            const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(waitMs);
+            while (stillCurrent() && !arrived() && std::chrono::steady_clock::now() < deadline)
+                captureChanged.wait_for(lock, std::chrono::milliseconds(4));  // results wake it; frames are polled
+            rearmMs = monotonicMs() - t0;
+            if (!stillCurrent()) {
+                diag("CAMERA_LOGICAL_SWITCH_SUPERSEDED from=" + fromLens + " to=" + value);
+                return false;  // the usual switch (or nothing, once stopped) brings the lens asked for
+            }
+            if (!arrived()) {
+                (void)session->setGroupLensTargeted(value, false, diagFn);
+                diag("CAMERA_LOGICAL_SWITCH_NO_FRAME from=" + fromLens + " to=" + value + " waitMs=" +
+                     std::to_string(rearmMs));
+                return false;  // the usual switch (camera 0 again, from scratch)
+            }
+            if (cutMode == 1) {
+                // Audit 10, mode 1: the pre-roll warmed the new sensor's 3A. Now one request with its controls and
+                // seeded Rawr AE, both RAW targets still on; the lens in use stays on screen until the new lens's
+                // first result from it (the lens in use's frames from it on carry the new exposure: not shown).
+                const CameraDeviceSession::GroupLens* cutLens = session->groupLens(value);
+                if (!cutLens) return skip("not_in_group");
+                incoming = incomingControlsLocked(*cutLens, *session);
+                (void)session->applyGroupLensKeys(value, diagFn);  // the tele's optics position from the cut's frame
+                const int64_t c0 = monotonicMs();
+                const uint64_t heldAtCut = callbacks.heldRawFrames(generation);
+                if (submitCutLocked(incoming, session, generation)) {
+                    cutSent = true;
+                    const bool cut = waitLogicalCutLocked(lock, generation, heldAtCut, frameMs, stillCurrent);
+                    cutWaitMs = monotonicMs() - c0;
+                    if (!stillCurrent()) {
+                        logicalCut.pending = false;
+                        diag("CAMERA_LOGICAL_SWITCH_SUPERSEDED from=" + fromLens + " to=" + value + " stage=cut");
+                        return false;  // as the pre-roll's: the usual switch brings the lens asked for
+                    }
+                    if (!cut)
+                        diag("CAMERA_LOGICAL_CUT_TIMEOUT from=" + fromLens + " to=" + value +
+                             " waitMs=" + std::to_string(cutWaitMs));  // the swap goes ahead: today's
+                } else {
+                    (void)session->restoreActiveLensKeys(value, diagFn);  // the activation below moves them
+                    diag("CAMERA_LOGICAL_CUT_SKIP from=" + fromLens + " to=" + value + " reason=submit");
+                }
+            }
         }
-        if (!arrived()) {
-            (void)session->setGroupLensTargeted(value, false, diagFn);
-            diag("CAMERA_LOGICAL_SWITCH_NO_FRAME from=" + fromLens + " to=" + value + " waitMs=" +
-                 std::to_string(rearmMs));
-            return false;  // the usual switch (camera 0 again, from scratch)
+        if (cutSent) {
+            heldAtSeen = callbacks.heldRawFrames(generation);
+            diag("CAMERA_LOGICAL_CUT from=" + fromLens + " to=" + value + " mode=" + std::to_string(cutMode) +
+                 " serial=" + std::to_string(logicalCut.serial) + " waitMs=" + std::to_string(cutWaitMs) +
+                 " seen=" + (logicalCut.seen ? "1" : "0") + " seenTsNs=" + std::to_string(logicalCut.seenTimestampNs) +
+                 " hiddenOld=" + std::to_string(logicalCut.hiddenOld) + " earlyNew=" +
+                 std::to_string(logicalCut.earlyNew) + " deferred=" + (logicalCut.deferredSubmit ? "1" : "0") +
+                 " seed=" + std::to_string(incoming.seed >> 24) + "ns/iso" + std::to_string(incoming.seed & 0xFFFFFFu));
         }
+        logicalCut.pending = false;  // before the activation: from here results are matched by generation alone
         const int64_t s0 = monotonicMs();
         if (!session->activateGroupLens(value, diagFn)) {
-            (void)session->setGroupLensTargeted(value, false, diagFn);
+            if (cutMode == 2) (void)session->setGroupLensTargeted(fromLens, true, diagFn, /*resubmit=*/false);
+            if (cutSent) {
+                (void)session->setGroupLensTargeted(value, false, diagFn, /*resubmit=*/false);
+                restoreLensInUse();  // the cut left the new lens's controls on the request
+            } else {
+                (void)session->setGroupLensTargeted(value, false, diagFn);
+            }
             return skip("activate");
         }
         // The lens in use's controls are remembered under its camera; the incoming lens's come back (or start fresh).
         // Review 10: the AE seed prepareControlForRouteLocked computes stays (it was reset after it).
         rawrAePending.store(0, std::memory_order_relaxed);
         prepareControlForRouteLocked(route, *session, &incomingControl);
+        if (cutSent && incoming.seed && control.exposureMode != ExposureControlMode::Manual) {
+            // Audit 10: what the cut request sent; the swap's submit below must not change the exposure again.
+            control.rawrAeActive = true;
+            control.rawrAeExposureTimeNs = incoming.control.rawrAeExposureTimeNs;
+            control.rawrAeSensitivity = incoming.control.rawrAeSensitivity;
+        }
         activeRoute = route;
         lensId = value;
         stillExposureGuard.setActive(session->generation());
         results.reset();
+        syncSensitivityCacheLocked();  // audit 10, as swapInLocked: the lens's ISO coordinate, known from before
         sensitivityStartup.reset();
         publishRawrAeContextLocked(rawrAeEligibleLocked());
+        if (cutSent && incoming.seed) {
+            // Audit 10: kept until the new lens's Rawr AE solves (swapInLocked's rawrAeSeed), set after the context
+            // names the new lens (frame-lane steps of the lens left are ignored from there).
+            rawrAePending.store(incoming.seed, std::memory_order_relaxed);
+            cutSeed = incoming.seed;
+            cutSeedFrom = fromLens;
+            cutSeedTo = value;
+            cutSeedAtMs = monotonicMs();
+        } else {
+            cutSeedAtMs = -1;
+        }
         focusControls.reset(control);
         preparingFocus = false;
         retainFullSizeFocus = false;
@@ -974,15 +1190,18 @@ struct NativeCameraController::Impl final : CameraEventSink {
             return true;  // lensId is the new lens already: whatever took the session starts it
         }
         // The lens left behind stops: its RAW off the request, which goes out once with the new lens's controls.
-        (void)session->setGroupLensTargeted(fromLens, false, diagFn, /*resubmit=*/false);
+        // Mode 2's cut took it off already.
+        if (cutMode != 2 || !cutSent)
+            (void)session->setGroupLensTargeted(fromLens, false, diagFn, /*resubmit=*/false);
         logicalLeftAtMs[fromLens] = monotonicMs();
         if (opticalZoomCode) (void)session->applyOpticalZoomCode(diagFn);
         unparkRearming = false;  // submitRepeatingLocked sends what a capture would copy from now on
         const bool submitted = submitRepeatingLocked();
         diag("CAMERA_LOGICAL_SWITCH_DONE from=" + fromLens + " to=" + value + " generation=" +
-             std::to_string(newGeneration) + " rearmMs=" + std::to_string(rearmMs) + " swapMs=" +
-             std::to_string(monotonicMs() - s0) + " promoted=" + (promoted ? "1" : "0") + " submitted=" +
-             (submitted ? "1" : "0"));
+             std::to_string(newGeneration) + " rearmMs=" + std::to_string(rearmMs) + " cutMs=" +
+             std::to_string(cutWaitMs) + " swapMs=" + std::to_string(monotonicMs() - s0) + " lostNew=" +
+             std::to_string(cutSent ? callbacks.heldRawFrames(newGeneration) - heldAtSeen : uint64_t{0}) +
+             " promoted=" + (promoted ? "1" : "0") + " submitted=" + (submitted ? "1" : "0"));
         if (!promoted || !submitted) restartCurrentLensLocked(lock, "CAMERA_LOGICAL_RECOVER");
         return true;
     }
@@ -1390,7 +1609,7 @@ struct NativeCameraController::Impl final : CameraEventSink {
     // A RAW-less parked lens getting RAW back before its swap (unparkSwitchLocked; review 3: a capture started in that
     // wait was reset under it by the swap).
     bool unparkRearming = false;
-    bool captureBlockedLocked() const { return closingBeside > 0 || unparkRearming; }
+    bool captureBlockedLocked() const { return closingBeside > 0 || unparkRearming || logicalCutActiveLocked(); }
 
     // Closes the parked lenses (closeBesideLocked); resume: the lens in use is not being retired. Every parked lens
     // stops streaming before any closes (a camera closing while another streamed crashed the 17U's provider).
@@ -2466,6 +2685,13 @@ struct NativeCameraController::Impl final : CameraEventSink {
     }
 
     bool submitRepeatingLocked() {
+        // Rawr 17U fork (Dec 23, audit 10): during the camera 0 cut nothing but the cut request goes out (the lens in
+        // use's controls on a request that streams the incoming lens would be the flash the cut removes). The swap's
+        // own submit follows (closingBeside's precedent: refused, deferred).
+        if (logicalCutActiveLocked()) {
+            logicalCut.deferredSubmit = true;
+            return false;
+        }
         if (fullSizeSequence.failed() || (fullSizeSequence.busy() && !preparingFocus)) return false;
         if (deviceSession->viewfinderSessionDown()) return false;
         if (closingBeside > 0) return false;  // resumed (or restarted) once the close is done
@@ -2652,19 +2878,40 @@ struct NativeCameraController::Impl final : CameraEventSink {
         // exposure as the last lens saw it - the same shutter, the ISO scaled by the two apertures, the shutter
         // stretched up to a frame if the ISO runs out - instead of from the camera's own start. Rawr AE then takes
         // over from there as its frames come in (applyRawrAeLocked; it is dropped if Rawr AE isn't eligible).
-        if (hadCamera && !sameCameraRestart && cadencePolicy.videoMode() && rawrAeConfig.enabled &&
-            control.exposureMode == ExposureControlMode::Auto && previousControl.rawrAeActive &&
-            previousControl.rawrAeExposureTimeNs > 0 && previousControl.rawrAeSensitivity > 0 &&
-            previousControl.capabilities.aperture > 0.0f && control.capabilities.aperture > 0.0f) {
+        // Rawr 17U fork (Dec 23, audit 10): the camera 0 route (initial set) with the cut on seeds Photo too (the cut
+        // request goes out with AE off), from the last result when the lens going out ran no Rawr AE; S keeps the
+        // user's shutter and scales the ISO, I keeps the user's ISO and scales the shutter. Video elsewhere as before.
+        const bool logicalSeed = initial != nullptr && logicalCutMode() != 0;
+        int64_t prevExposure = previousControl.rawrAeActive ? previousControl.rawrAeExposureTimeNs : 0;
+        int32_t prevIso = previousControl.rawrAeActive ? previousControl.rawrAeSensitivity : 0;
+        if (logicalSeed && (prevExposure <= 0 || prevIso <= 0) && previousControl.appliedExposureTimeNs &&
+            previousControl.appliedSensitivity) {
+            prevExposure = *previousControl.appliedExposureTimeNs;
+            prevIso = *previousControl.appliedSensitivity;
+        }
+        const bool shutterKept = logicalSeed && control.exposureMode == ExposureControlMode::ShutterPriority &&
+                                 control.requestedExposureTimeNs > 0;
+        const bool isoKept = logicalSeed && control.exposureMode == ExposureControlMode::IsoPriority &&
+                             control.requestedSensitivity > 0;
+        if (hadCamera && !sameCameraRestart && (cadencePolicy.videoMode() || logicalSeed) && rawrAeConfig.enabled &&
+            (control.exposureMode == ExposureControlMode::Auto || shutterKept || isoKept) && prevExposure > 0 &&
+            prevIso > 0 && previousControl.capabilities.aperture > 0.0f && control.capabilities.aperture > 0.0f) {
             const auto& caps = control.capabilities;
             const double ratio = double(caps.aperture) * caps.aperture /
                                  (double(previousControl.capabilities.aperture) * previousControl.capabilities.aperture);
-            double iso = double(previousControl.rawrAeSensitivity) * ratio;
-            int64_t exposure = previousControl.rawrAeExposureTimeNs;
+            double iso = double(prevIso) * ratio;
+            int64_t exposure = prevExposure;
             const int32_t fps = std::max(1, cadencePolicy.videoFps());
-            int64_t longest = 1'000'000'000LL / fps;
+            int64_t longest = cadencePolicy.videoMode() ? int64_t(1'000'000'000LL / fps) : kViewfinderShutterMaxNs;
             if (caps.exposureTimeMaxNs > 0) longest = std::min(longest, caps.exposureTimeMaxNs);
-            if (caps.sensitivityMax > 0 && iso > caps.sensitivityMax) {
+            if (isoKept) {
+                iso = double(control.requestedSensitivity);
+                exposure = int64_t(double(prevExposure) * double(prevIso) * ratio / iso);
+            } else if (shutterKept) {
+                exposure = control.requestedExposureTimeNs;
+                iso = double(prevExposure) * double(prevIso) * ratio / double(exposure);
+            }
+            if (!shutterKept && !isoKept && caps.sensitivityMax > 0 && iso > caps.sensitivityMax) {
                 exposure = std::min<int64_t>(longest, int64_t(double(exposure) * iso / caps.sensitivityMax));
                 iso = caps.sensitivityMax;
             }
@@ -2675,8 +2922,8 @@ struct NativeCameraController::Impl final : CameraEventSink {
             if (exposure > 0 && sensitivity > 0 && sensitivity <= 0xFFFFFF) {
                 rawrAePending.store(uint64_t(exposure) << 24 | uint64_t(sensitivity), std::memory_order_relaxed);
                 diag("CAMERA_RAWR_AE_SEED from=" + previousControl.capabilities.cameraId + " to=" + route.cameraId +
-                     " prev=" + std::to_string(previousControl.rawrAeExposureTimeNs) + "ns/iso" +
-                     std::to_string(previousControl.rawrAeSensitivity) + " f/" +
+                     " prev=" + std::to_string(prevExposure) + "ns/iso" + std::to_string(prevIso) +
+                     (previousControl.rawrAeActive ? "" : " source=result") + " f/" +
                      std::to_string(previousControl.capabilities.aperture) + " seed=" + std::to_string(exposure) +
                      "ns/iso" + std::to_string(sensitivity) + " f/" + std::to_string(caps.aperture));
             }
@@ -3422,6 +3669,33 @@ struct NativeCameraController::Impl final : CameraEventSink {
             if (aeOff || aeDone) standbyAeSettled = true;
             captureChanged.notify_all();
             return;
+        }
+        // Rawr 17U fork (Dec 23, audit 10), camera 0 cut: before its swap the incoming lens's results only say when the
+        // cut request's frames arrive; the lens in use's frames from that request on carry the incoming lens's
+        // controls: not shown (no metadata, their RAW is trimmed unpaired) and kept out of control's applied state,
+        // AF/AE and the sensitivity startup. Provenance is read only while the session that owns it is the one cutting.
+        if (result && logicalCutActiveLocked()) {
+            void* userContext = nullptr;
+            const auto* provenance = requestCopy && requestCopy->userContext(&userContext) == ACAMERA_OK && userContext
+                                         ? static_cast<const CameraRequestProvenance*>(userContext)
+                                         : nullptr;
+            const bool cutRequest = provenance && provenance->requestSerial >= logicalCut.serial;
+            if (callbackGeneration == logicalCut.generation) {
+                if (cutRequest && !logicalCut.seen) {
+                    logicalCut.seen = true;
+                    ACameraMetadata_const_entry ts{};
+                    if (ACameraMetadata_getConstEntry(result, ACAMERA_SENSOR_TIMESTAMP, &ts) == ACAMERA_OK && ts.count)
+                        logicalCut.seenTimestampNs = ts.data.i64[0];
+                    captureChanged.notify_all();
+                } else if (!cutRequest) {
+                    ++logicalCut.earlyNew;
+                }
+                return;
+            }
+            if (callbackGeneration == deviceSession->generation() && cutRequest) {
+                ++logicalCut.hiddenOld;
+                return;
+            }
         }
         results.auditCallback(callbackGeneration, deviceSession->generation(), active,
                               bool(deviceSession->cameraContext()), result != nullptr);
@@ -4509,6 +4783,20 @@ struct NativeCameraController::Impl final : CameraEventSink {
     }
     void tickControls(int64_t nowMs) {
         std::unique_lock<std::mutex> lock(mutex);
+        // Rawr 17U fork (Dec 23, audit 10): the camera 0 cut is short (capped, ~250 ms at 60 fps); its swap submits the
+        // state as it stands when it ends.
+        if (logicalCutActiveLocked()) return;
+        if (cutSeedAtMs >= 0 && monotonicMs() - cutSeedAtMs >= 500) {
+            if (lensId == cutSeedTo && control.rawrAeActive && cutSeed && control.rawrAeExposureTimeNs > 0 &&
+                control.rawrAeSensitivity > 0) {
+                const double seedLog = std::log2(double(cutSeed >> 24) * double(cutSeed & 0xFFFFFFu));
+                const double nowLog =
+                    std::log2(double(control.rawrAeExposureTimeNs) * double(control.rawrAeSensitivity));
+                diag("CAMERA_LOGICAL_SEED_RESIDUAL from=" + cutSeedFrom + " to=" + cutSeedTo + " ev=" +
+                     std::to_string(nowLog - seedLog));
+            }
+            cutSeedAtMs = -1;
+        }
         if (busyRestartPending && active && !starting && !shutDown && !cadencePolicy.recording() && !captureBusyLocked()) {
             busyRestartPending = false;
             if (!parked.empty()) {

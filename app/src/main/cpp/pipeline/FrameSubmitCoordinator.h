@@ -14,6 +14,7 @@
 #include <mutex>
 #include <optional>
 #include <deque>
+#include <limits>
 #include <string>
 #include <utility>
 
@@ -450,6 +451,15 @@ class FrameSubmitCoordinator final {
     uint32_t raw10BridgeParityFrame_ = 0;
     rawrcam::vulkan::ImportedRaw& ingestRaw(const SubmitParams& params, uint32_t slotIndex);
     VideoDropReasons videoDropReasons_{};
+    // Rawr 17U fork (Dec 23, audit 10): the last encoder PTS this recording acquired (keyed by its startedAtNs). A
+    // frame at or before it is never encoded: camera 0 lenses' timestamps cross by up to ~60 ms at a switch (probe S).
+    // `adb shell setprop debug.rawr.pts_guard 0` turns it off (read once per recording).
+    int64_t videoPtsRecording_ = -1;
+    int64_t lastVideoPtsNs_ = std::numeric_limits<int64_t>::min();
+    uint64_t lastPresentedPtsNs_ = 0;  // log only (VIDEO_PTS_NONMONOTONIC_PRESENT): what reached the encoder last
+    uint32_t videoPtsGuardLogged_ = 0;
+    bool videoPtsGuard_ = true;
+    void notePresentedPts(uint64_t pts);
     std::string lastVideoSubmitFailure_;
     [[nodiscard]] bool videoActive() const noexcept;
     uint64_t previewSkippedDuringVideo_ = 0;
