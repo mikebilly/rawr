@@ -394,6 +394,7 @@ class FrameSubmitCoordinator final {
     // rendered from it (0 = none yet in this ring), for the lens-switch log lines; and the ring's capacity width.
     uint32_t lookaheadInWidth_ = 0, lookaheadOutWidth_ = 0;
     uint32_t lookaheadCapacityWidth() const;
+    static bool stabRingShared();  // debug.rawr.stab_ring (default on; "0" off), read when the ring is built or checked
     // The RAW stage for the frame about to be rendered (VideoSession::selectRawStage). False: none fits it.
     bool selectVideoRawStage(uint32_t rawWidth, uint32_t rawHeight,
                              const rawrcam::metadata::CameraContextMetadata* context);

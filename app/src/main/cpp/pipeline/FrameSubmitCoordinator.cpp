@@ -328,7 +328,9 @@ rawrcam::video::VideoLookahead* FrameSubmitCoordinator::lookaheadForRecording() 
     // 4080 wide beside 4096) fits, so a Tele switch keeps the buffered frames.
     if (recording == lookaheadRecording_) {
         if (lookaheadFailed_ || !lookahead_) return nullptr;
-        if (lookahead_->accepts(config_.rawWidth, config_.rawHeight, lookahead_->frames())) return lookahead_.get();
+        if (lookahead_->accepts(config_.rawWidth, config_.rawHeight, lookahead_->frames()) &&
+            (lookahead_->capacityWidth() == config_.rawWidth || stabRingShared()))
+            return lookahead_.get();
         LOGI("STAB_LOOKAHEAD_REBUILD raw=%ux%u ring=%ux%u (does not fit: buffered frames dropped)", config_.rawWidth,
              config_.rawHeight, lookahead_->capacityWidth(), lookahead_->ringHeight());
         return build(lookahead_->frames());
@@ -376,12 +378,19 @@ rawrcam::video::VideoLookahead* FrameSubmitCoordinator::lookaheadForRecording() 
 uint32_t FrameSubmitCoordinator::lookaheadCapacityWidth() const {
     // The widest RAW of this height the recording can switch to: this lens's, or another camera 0 lens's whose stage
     // was asked for (VideoSession::prebuildLens). Bounded to 1/8 wider than this lens's (a few MB a slot at 4K).
+    // `adb shell setprop debug.rawr.stab_ring 0`: the ring holds only its own lens's width (rebuilt at a Tele switch).
     uint32_t capacity = config_.rawWidth;
-    if (videoOutput_) {
+    if (videoOutput_ && stabRingShared()) {
         const uint32_t other = videoOutput_->lensRawWidthMax(config_.rawHeight);
         if (other > capacity && other <= config_.rawWidth + config_.rawWidth / 8u) capacity = other;
     }
     return capacity;
+}
+
+bool FrameSubmitCoordinator::stabRingShared() {
+    char value[PROP_VALUE_MAX] = {};
+    __system_property_get("debug.rawr.stab_ring", value);
+    return value[0] != '0';
 }
 
 bool FrameSubmitCoordinator::selectVideoRawStage(uint32_t rawWidth, uint32_t rawHeight,
