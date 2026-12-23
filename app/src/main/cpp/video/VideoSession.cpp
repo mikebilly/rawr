@@ -292,7 +292,7 @@ void VideoSession::videoPrewarmLoop() {
             height = prewarmHeight_;
             bitDepth = prewarmBitDepth_;
         }
-        (void)prewarmVideo(width, height, bitDepth);
+        if (prewarmVideo(width, height, bitDepth)) replayLensStages();  // no-ops for stages already built
         {
             std::lock_guard<std::mutex> lock(prewarmMutex_);
             prewarmBusy_ = false;

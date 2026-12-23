@@ -140,8 +140,30 @@ class VideoSession final {
     // reason in the log, when the new lens cannot fill the recording (its frames are then left out).
     bool switchLens(uint32_t rawWidth, uint32_t rawHeight);
     // Rawr 17U fork: the RAW stage of a lens running beside this one, built ahead (VideoProcessingResources::prebuildRaw).
+    // Lens12 phone test (Dec 23): camera 0 asks at its start, which after a cold start in Video comes before the video
+    // processing exists, so the request did nothing and the first Tele switch while recording built its stage then
+    // (283 ms of frames lost). The request is kept, and replayed once the prewarm has built the processing.
     void prebuildLens(uint32_t rawWidth, uint32_t rawHeight, const VideoKeptArea& kept) {
+        {
+            std::lock_guard<std::mutex> lock(lensStagesMutex_);
+            for (auto it = lensStages_.begin(); it != lensStages_.end(); ++it)
+                if (it->rawWidth == rawWidth && it->rawHeight == rawHeight && it->kept == kept) {
+                    lensStages_.erase(it);
+                    break;
+                }
+            lensStages_.push_back({rawWidth, rawHeight, kept});
+            // The RAW stage cache holds two (VideoProcessingResources kRawCacheSize): only the latest asks are kept.
+            if (lensStages_.size() > 2) lensStages_.erase(lensStages_.begin());
+        }
         resources_.prebuildRaw(rawWidth, rawHeight, kept);  // once the video processing exists (prewarm or recording)
+    }
+    void replayLensStages() {
+        std::vector<LensStage> stages;
+        {
+            std::lock_guard<std::mutex> lock(lensStagesMutex_);
+            stages = lensStages_;
+        }
+        for (const auto& s : stages) resources_.prebuildRaw(s.rawWidth, s.rawHeight, s.kept);
     }
     // Aspect crop (num:den, 0:0 = none) and the 2x halving the prewarm applies
     // to its base size, resolved when it runs so a lens change never leaves a
@@ -214,6 +236,12 @@ class VideoSession final {
     int lastReach_ = -2;  // stabilizerReach's last answer (-2: none yet, so the first one is logged)
     std::string startTimingJson_ = "{}";
     std::mutex prewarmMutex_;
+    struct LensStage {
+        uint32_t rawWidth = 0, rawHeight = 0;
+        VideoKeptArea kept{};
+    };
+    std::mutex lensStagesMutex_;
+    std::vector<LensStage> lensStages_;  // the other lenses' RAW stages asked for (prebuildLens), newest last
     std::condition_variable prewarmCv_;
     bool prewarmWanted_ = false, prewarmDirty_ = false, prewarmBusy_ = false, prewarmStop_ = false;
     uint32_t prewarmWidth_ = 0, prewarmHeight_ = 0, prewarmBitDepth_ = 10;
