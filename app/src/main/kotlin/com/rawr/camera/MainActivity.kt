@@ -282,10 +282,13 @@ class MainActivity : ComponentActivity() {
                             state.pendingCaptures.isNotEmpty()
                         // Review 3: not while a hand is on the screen (the stop restarts the lens in use: a freeze,
                         // the focus point and rawr AE reset, a shutter press refused); a pause of a few seconds does.
+                        // Review 4: idle while touching does nothing at all (the prewarm below brought every lens
+                        // back on a tap, and the stop restarted the lens 3 s later, at every tap).
                         val touching = now - lastInteractionAt < PARKED_IDLE_TOUCH_GRACE_MS
-                        if (!recording && !shooting && !touching && now - lastActive > PARKED_IDLE_MS) {
+                        if (!recording && !shooting && now - lastActive > PARKED_IDLE_MS) {
                             // Every second: native refuses it while busy (nothing parked: a no-op).
-                            captureViewModel.controller.dispatch(com.rawr.camera.architecture.PrewarmLens(PARKED_IDLE_LENS))
+                            if (!touching)
+                                captureViewModel.controller.dispatch(com.rawr.camera.architecture.PrewarmLens(PARKED_IDLE_LENS))
                             kotlinx.coroutines.delay(1000)
                             continue
                         }
@@ -954,6 +957,11 @@ class MainActivity : ComponentActivity() {
     override fun onUserInteraction() {
         super.onUserInteraction()
         lastInteractionAt = android.os.SystemClock.uptimeMillis()
+    }
+    // Review 4: every move of a drag or a hold on a dial too, not only the finger going down.
+    override fun dispatchTouchEvent(ev: android.view.MotionEvent): Boolean {
+        lastInteractionAt = android.os.SystemClock.uptimeMillis()
+        return super.dispatchTouchEvent(ev)
     }
     private var stockZoomSwitchTo: String? = null
     private var stockZoomResetLens: String? = null  // the optic to set back to 1x once a deferred switch is taken

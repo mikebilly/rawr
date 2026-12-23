@@ -191,7 +191,7 @@ struct NativeCameraController::Impl final : CameraEventSink {
     static bool rawlessParkEnabled() { return systemProperty("debug.rawr.rawless_park") == "1"; }
     bool allParkedRawless() const {
         for (const auto& p : parked)
-            if (!p->rawless) return false;
+            if (!p->rawless && !p->failed) return false;  // a failed one is paused, closed at the next restart
         return true;
     }
     size_t maxParked(bool candidateRawless = true) const {
@@ -894,14 +894,16 @@ struct NativeCameraController::Impl final : CameraEventSink {
         const auto diagFn = [this](const std::string& line) { diag(line); };
         std::string rearmTiming;
         // Its range with today's controls, decided before RAW goes back on (review 3: refused after the re-arm wait,
-        // the switch waited up to 1.2 s for nothing, and RAW went on and off beside the streaming lens).
+        // the switch waited up to 1.5 s for nothing, and RAW went on and off beside the streaming lens).
         if (p->rawless) {
             const CameraControlState savedControl = control;
             const bool savedShutter = halShutterPriority, savedIso = halIsoPriority;
             const auto savedCadence = cadencePolicy;
             const uint64_t livePending = rawrAePending.load(std::memory_order_relaxed);
+            const auto savedOis = rawrcam::geometry::stabilizerOisReported().load(std::memory_order_relaxed);
             prepareControlForRouteLocked(p->route, *p->session);
             rawrAePending.store(livePending, std::memory_order_relaxed);
+            rawrcam::geometry::stabilizerOisReported().store(savedOis, std::memory_order_relaxed);  // still this lens's
             if (p->rawrAeActive && p->rawrAeExposureTimeNs > 0 && p->rawrAeSensitivity > 0 &&
                 control.exposureMode != ExposureControlMode::Manual) {
                 control.rawrAeActive = true;
@@ -925,8 +927,7 @@ struct NativeCameraController::Impl final : CameraEventSink {
             uint64_t heldBefore = callbacks.heldRawFrames ? callbacks.heldRawFrames(generation) : 0;
             // Only frames past the RAW asked before it went RAW-less count (review 3).
             const int64_t frameMs = parkedFrameMs(*p);
-            const bool trailing =
-                monotonicMs() - p->rawlessAtMs < int64_t(kTrailingRawFrames) * frameMs + 50;
+            const bool trailing = monotonicMs() < p->rawlessAtMs + int64_t(kTrailingRawFrames) * frameMs + 50;
             if (trailing) heldBefore = std::max(heldBefore, p->rawlessHeld + kTrailingRawFrames);
             if (!p->session->setRawTargeted(true, diagFn)) {
                 diag("CAMERA_UNPARK_REFUSED lens=" + value + " reason=raw_target");
@@ -943,8 +944,21 @@ struct NativeCameraController::Impl final : CameraEventSink {
             const auto stillCurrent = [&] {
                 return active && !shutDown && lensId == fromLens && standbySession == rearming && !standbyFailed;
             };
+            // Review 4: the 8 trailing frames are a bound, not a count (usually 4-7 land): once the window has passed,
+            // a frame past the count then is RAW back (without it, a trailing unpark often ran to its timeout).
+            const int64_t trailingEndMs = p->rawlessAtMs + int64_t(kTrailingRawFrames) * frameMs + 50;
+            std::optional<uint64_t> heldAtTrailingEnd;
             const auto rawBack = [&] {
-                return callbacks.heldRawFrames && callbacks.heldRawFrames(generation) > heldBefore;
+                if (!callbacks.heldRawFrames) return false;
+                const uint64_t held = callbacks.heldRawFrames(generation);
+                if (held > heldBefore) return true;
+                if (!trailing) return false;
+                if (!heldAtTrailingEnd) {
+                    if (monotonicMs() < trailingEndMs) return false;
+                    heldAtTrailingEnd = held;
+                    return false;
+                }
+                return held > *heldAtTrailingEnd;
             };
             // ~8 frames of this lens's own range (its slowest frame), never under kRearmMaxWait (review 2: a 1/7 s
             // parked lens in Photo's low light never made 300 ms).
@@ -1064,7 +1078,8 @@ struct NativeCameraController::Impl final : CameraEventSink {
             if (other->hasSession()) (void)other->stopRepeating(diagFn);
             // A failed device never reports idle (review 3: the drain ran to its timeout, the worker blocked).
             std::vector<uint64_t> drain{other->hasSession() && !failed ? otherGeneration : 0};
-            if (pause && deviceSession->hasSession()) drain.push_back(deviceSession->generation());
+            if (pause && deviceSession->hasSession() && deviceSession->generation() != failedDeviceGeneration)
+                drain.push_back(deviceSession->generation());  // a failed device never goes idle (review 4)
             for (const auto& p : parked)
                 if (p->session && p->session->hasSession() && !p->deviceFailed) drain.push_back(p->session->generation());
             drain.insert(drain.end(), alsoDrain.begin(), alsoDrain.end());  // parked lenses still to close after
@@ -1102,7 +1117,9 @@ struct NativeCameraController::Impl final : CameraEventSink {
                                 const char* prefix) {
         size_t sessions = 0;
         for (const auto g : generations) sessions += g != 0;
-        if (sessions < 2 || systemProperty("debug.rawr.close_drain") == "0") return;
+        // Review 4: none, not under 2: a closing camera with a device but no session is a 0, and the lens in use must
+        // still be idle before that device closes.
+        if (sessions == 0 || systemProperty("debug.rawr.close_drain") == "0") return;
         // A generous cap costs nothing (waitAll returns as soon as all are idle). Review 3: it was sized from the lens
         // in use, but parked lenses run their own AE (one in M at 1/5 s outran the 1 s floor) and those being dropped
         // are no longer in `parked`: always the cap. A failed device is never in the list (it never goes idle).
@@ -1950,7 +1967,7 @@ struct NativeCameraController::Impl final : CameraEventSink {
                                 const std::vector<float>& evOffsets) {
         std::lock_guard<std::mutex> lock(mutex);
         if (captureBlockedLocked()) {
-            diag("CAMERA_BRACKET_REJECTED reason=closing_beside");
+            diag(std::string("CAMERA_BRACKET_REJECTED reason=") + (closingBeside > 0 ? "closing_beside" : "unpark_rearm"));
             return false;
         }
         if (!deviceSession->hasSession() || !deviceSession->request() || !control.capabilities.manualExposureSupported ||
@@ -2677,7 +2694,7 @@ struct NativeCameraController::Impl final : CameraEventSink {
             // Every camera idle before the lens in use closes (SessionIdle).
             if (deviceSession->hasSession()) {
                 (void)deviceSession->stopRepeating([this](const std::string& l) { diag(l); });
-                drain.push_back(deviceSession->generation());
+                if (deviceSession->generation() != failedDeviceGeneration) drain.push_back(deviceSession->generation());
             }
             drainBeforeCloseLocked(lock, drain, prefix);
         } else {
@@ -4119,7 +4136,10 @@ struct NativeCameraController::Impl final : CameraEventSink {
         }
         // Recording too (review 3): pending means the sent range is not the wanted one (it clears when the range comes
         // back), so the file would run at the wrong rate; a gap at its start is the lesser harm.
+        // Review 4: only when the range sent really is not the wanted one (a deferred trim or swap restart leaves the
+        // flag with the range right, and the file would get a gap for nothing).
         if (fpsRestartPending && !captureBusyLocked() && !standbySession && !retiringSession &&
+            (!cadencePolicy.recording() || currentFpsRangeLocked() != sentFpsRange) &&
             monotonicMs() - lastParkedReadyMs >= kParkedMinAgeMs) {
             fpsRestartPending = false;
             if (!parked.empty() && active && !starting && !shutDown) {
