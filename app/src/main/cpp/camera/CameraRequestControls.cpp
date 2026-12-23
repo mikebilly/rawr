@@ -130,7 +130,8 @@ CameraControlApplyResult applyCameraControlState(CameraRequest* request, const C
     // Auto gets the user-configured floor (default 15) so the HAL can prefer
     // longer exposure over post-raw digital boost in low light; 30 == off and
     // restores template behavior. Manual removes the entry.
-    if (const auto fps = cameraTargetFpsRange(state, aePriority != camera2_priority::kOff)) {
+    // Rawr 17U fork: S / I's range whoever runs their AE (cameraPriorityFpsRange; rawr AE is AE OFF, the HAL ignores it).
+    if (const auto fps = cameraTargetFpsRange(state, cameraPriorityFpsRange(state))) {
         result.aeTargetFpsRequested = true;
         result.aeTargetFpsStatus =
             request->setI32(ACAMERA_CONTROL_AE_TARGET_FPS_RANGE, 2, fps->data());

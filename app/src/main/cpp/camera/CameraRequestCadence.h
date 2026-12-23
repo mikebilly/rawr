@@ -24,6 +24,16 @@ inline int32_t cameraVideoPreviewFps(const CameraControlState& state) {
     return ceiling > 0 ? std::min(state.videoPreviewFps, ceiling) : state.videoPreviewFps;
 }
 
+// Rawr 17U fork (Dec 23): whether the repeating request asks S / I's priority range. Whoever runs S / I's AE (the
+// HAL's priority AE, or rawr AE with AE OFF, where the HAL ignores the range): rawr AE engaging or leaving then never
+// moves the range, which beside a parked lens crashed the 17U's provider (and looped restarts, lens6 log). The session
+// parameters already ask it for S / I alone (applyCameraSessionCadence).
+inline bool cameraPriorityFpsRange(const CameraControlState& state) {
+    return (state.exposureMode == ExposureControlMode::ShutterPriority &&
+            state.capabilities.halShutterPrioritySupported) ||
+           (state.exposureMode == ExposureControlMode::IsoPriority && state.capabilities.halIsoPrioritySupported);
+}
+
 // Shared by session parameters, repeating requests and frozen provenance.
 inline std::optional<std::array<int32_t, 2>> cameraTargetFpsRange(const CameraControlState& state,
                                                                   bool priorityRequested) {

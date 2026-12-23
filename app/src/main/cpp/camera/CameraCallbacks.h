@@ -8,6 +8,7 @@
 
 #include "camera/CameraCallbackLifetime.h"
 #include "camera/CameraRequest.h"
+#include "camera/SessionIdle.h"
 namespace rawrcam::camera {
 class CameraEventSink {
    public:
@@ -86,8 +87,13 @@ class CameraCallbacks final {
     static void onDisconnected(void*, ACameraDevice*);
     static void onError(void*, ACameraDevice*, int);
     static void onClosed(void*, ACameraCaptureSession*);
-    static void onReady(void*, ACameraCaptureSession*) {}
-    static void onActive(void*, ACameraCaptureSession*) {}
+    // SessionIdle: when the session last went idle (a close beside others waits for it).
+    static void onReady(void* context, ACameraCaptureSession*) {
+        if (context) SessionIdle::ready(static_cast<CameraSessionCallbackContext*>(context)->generation);
+    }
+    static void onActive(void* context, ACameraCaptureSession*) {
+        if (context) SessionIdle::active(static_cast<CameraSessionCallbackContext*>(context)->generation);
+    }
     static void onStarted(void*, ACameraCaptureSession*, const ACaptureRequest*, int64_t);
     static void onCompleted(void*, ACameraCaptureSession*, ACaptureRequest*, const ACameraMetadata*);
     static void onLogicalCompleted(void*, ACameraCaptureSession*, ACaptureRequest*, const ACameraMetadata*, size_t,

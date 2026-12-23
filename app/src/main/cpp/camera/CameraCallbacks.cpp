@@ -146,6 +146,8 @@ void CameraCallbacks::onError(void* context, ACameraDevice*, int error) {
     deviceError(static_cast<CameraDeviceCallbackContext*>(context), error);
 }
 void CameraCallbacks::onClosed(void* context, ACameraCaptureSession* session) {
+    // A closed session has nothing in flight (SessionIdle).
+    if (context) SessionIdle::ready(static_cast<CameraSessionCallbackContext*>(context)->generation);
     sessionClosed(static_cast<CameraSessionCallbackContext*>(context), session);
 }
 void CameraCallbacks::onStarted(void* context, ACameraCaptureSession*, const ACaptureRequest* request, int64_t timestamp) {

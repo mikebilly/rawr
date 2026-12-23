@@ -266,25 +266,23 @@ class MainActivity : ComponentActivity() {
                     // maxParked): the neighbour the zoom last moved toward.
                     kotlinx.coroutines.delay(1500)
                     val loopStart = android.os.SystemClock.uptimeMillis()
-                    var idleParked = false
                     while (true) {
                         val state = captureViewModel.controller.state.value
                         val now = android.os.SystemClock.uptimeMillis()
-                        val lastActive = maxOf(lastInteractionAt, stockZoomAt, loopStart)
+                        // Rawr 17U fork (Dec 23, power audit): only the zoom keeps the other lenses running (a lens
+                        // change restarts this loop: loopStart); any touch kept three cameras streaming all session.
+                        val lastActive = maxOf(stockZoomAt, loopStart)
                         // Nobody touching is not idle while the camera shoots by itself (INTERVAL, AUTO TRIGGER, a
                         // timer, a capture still being taken).
                         val shooting = com.rawr.camera.burst.BurstDrive.run.value != null ||
                             autoTriggerJob?.isActive == true || state.selfTimerRemainingMs != null ||
                             state.pendingCaptures.isNotEmpty()
                         if (!recording && !shooting && now - lastActive > PARKED_IDLE_MS) {
-                            if (!idleParked) {
-                                idleParked = true
-                                captureViewModel.controller.dispatch(com.rawr.camera.architecture.PrewarmLens(PARKED_IDLE_LENS))
-                            }
+                            // Every second: native refuses it while busy (nothing parked: a no-op).
+                            captureViewModel.controller.dispatch(com.rawr.camera.architecture.PrewarmLens(PARKED_IDLE_LENS))
                             kotlinx.coroutines.delay(1000)
                             continue
                         }
-                        idleParked = false
                         val optics = stockZoomOptics(state)
                         // Dec 23 audit: no rear lens runs beside the front camera (selected, or the PIP/DUAL one the
                         // native side cannot see: its closes would break the close-ordering rules). They stop once.
@@ -310,7 +308,8 @@ class MainActivity : ComponentActivity() {
                         wanted.forEach {
                             captureViewModel.controller.dispatch(com.rawr.camera.architecture.PrewarmLens(it.lens.id))
                         }
-                        kotlinx.coroutines.delay(2000)
+                        // 1 s (was 2): the front PIP opens 1.2 s after it is turned on; the lenses must stop first.
+                        kotlinx.coroutines.delay(1000)
                     }
                 }
             }
@@ -1337,7 +1336,7 @@ class MainActivity : ComponentActivity() {
         const val STOCK_ZOOM_STEP = 1.02
         const val STOCK_ZOOM_CLICK = 1.06
         // Parked lenses stop after this long without a touch or a zoom (not while recording).
-        const val PARKED_IDLE_MS = 60_000L
+        const val PARKED_IDLE_MS = 20_000L
         const val PARKED_IDLE_LENS = "-idle"  // native NativeCameraController.prewarmLens: stop the parked lenses
         const val EXTRA_CAMERA_ROUTE = "camera_route"
         const val EXTRA_DIAGNOSTIC_MODE = "diagnostic_mode"
