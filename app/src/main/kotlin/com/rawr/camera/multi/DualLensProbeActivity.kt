@@ -5,6 +5,7 @@ import android.app.Activity
 import android.content.ContentValues
 import android.content.Intent
 import android.content.IntentFilter
+import android.content.pm.ActivityInfo
 import android.graphics.Color
 import android.graphics.ImageFormat
 import android.graphics.Typeface
@@ -48,6 +49,8 @@ import java.util.concurrent.TimeUnit
  *
  * Dec 23 (lens8): by default it now runs the camera 0 power test instead (runPower): which way of keeping three lenses
  * ready costs the least power and switches the smoothest, at 60 fps. Run it unplugged. Extra "full" = the old tests.
+ * Dec 23 (lens10): a steady camera 0 step for power (C, E) apart from the switching step (S), D with RAW configured as
+ * the app parks, early and late repeats against heat, and the report rewritten after every step.
  */
 @SuppressLint("MissingPermission", "SetTextI18n")
 class DualLensProbeActivity : Activity() {
@@ -69,12 +72,28 @@ class DualLensProbeActivity : Activity() {
         }
         setContentView(ScrollView(this).apply { setBackgroundColor(Color.BLACK); addView(view) })
         line(if (intent.getBooleanExtra(EXTRA_FULL, false)) "Dual-lens probe: keep the phone still and wait (about a minute)."
-             else "Camera 0 power test: UNPLUG the phone, keep it still, screen on, and wait (about 4 minutes).")
+             else "Camera 0 power test: UNPLUG the phone, keep it still, screen on, and wait (about 7 minutes).")
+        // A turn would rebuild the screen and start a second run beside this one's cameras.
+        requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_LOCKED
+        if (!busy.compareAndSet(false, true)) {
+            line("!! the last run is still closing its cameras: go back and open this screen again in a few seconds.")
+            return
+        }
         val t = HandlerThread("dual-probe").also { it.start() }
         thread = t
         handler = Handler(t.looper)
         val full = intent.getBooleanExtra(EXTRA_FULL, false)
-        Thread({ if (full) runAll() else runPower() }, "dual-probe-main").start()
+        Thread({
+            try { if (full) runAll() else runPower() } finally { busy.set(false) }
+        }, "dual-probe-main").start()
+    }
+
+    override fun onStop() {
+        // Leaving mid-run (Back, Home, power button): stop now and close every probe camera, before the viewfinder
+        // opens its own beside them (a camera closing beside another that streams crashes the camera provider).
+        cancelled = true
+        if (!isChangingConfigurations) finish()
+        super.onStop()
     }
 
     override fun onDestroy() {
@@ -186,6 +205,12 @@ class DualLensProbeActivity : Activity() {
             val s = synchronized(stamps) { stamps.toList() }
             if (s.size < 3) return 0.0
             return (s.size - 1) * 1e9 / (s.last() - s.first())
+        }
+        /** The rate while this lens was asked for: the median gap between its own back-to-back frames. */
+        fun steadyFps(): Double {
+            val s = synchronized(stamps) { stamps.toList() }
+            val d = s.zipWithNext { a, b -> b - a }.filter { it in 1..100_000_000L }.sorted()
+            return if (d.isEmpty()) 0.0 else 1e9 / d[d.size / 2]
         }
         fun close() = reader.close()
     }
@@ -465,45 +490,89 @@ class DualLensProbeActivity : Activity() {
 
     // ---- Dec 23: camera 0 power test ----
 
+    /** Sleeps in short steps; false once the screen is left (the windows stop early, the camera teardown still runs). */
+    private fun nap(ms: Long): Boolean {
+        val end = System.nanoTime() + ms * 1_000_000L
+        while (!cancelled) {
+            val left = (end - System.nanoTime()) / 1_000_000L
+            if (left <= 0) return true
+            Thread.sleep(minOf(left, 100L))
+        }
+        return false
+    }
+
+    /** Every camera idle before any closes, the last opened (the tele) first: the provider's crash rules, as in the app. */
+    private fun teardown(sessions: List<CameraCaptureSession>, devices: List<CameraDevice>) {
+        sessions.forEach { try { it.stopRepeating() } catch (_: Exception) {} }
+        if (sessions.isNotEmpty()) Thread.sleep(600)
+        for (k in devices.indices.reversed()) {
+            sessions.getOrNull(k)?.let { try { it.close() } catch (_: Exception) {} }
+            try { devices[k].close() } catch (_: Exception) {}
+            Thread.sleep(400)
+        }
+    }
+
+    private class Reading(val watts: Double, val spread: Double, val milliamps: Double, val samples: Int, val suspect: String)
+    private class Sample(val watts: Double, val milliamps: Double, val plugged: Boolean, val negative: Boolean)
+
     /** Battery power, sampled every 500 ms while it runs (CURRENT_NOW x voltage; unplugged, it is the phone's draw). */
     private inner class Power {
-        private val watts = java.util.Collections.synchronizedList(mutableListOf<Double>())
+        private val samples = java.util.Collections.synchronizedList(mutableListOf<Sample>())
         @Volatile private var running = true
+        @Volatile private var result: Reading? = null
         private val sampler = Thread({
             while (running) {
-                sample()?.let { watts += it }
+                try { sample()?.let { samples += it } } catch (_: Exception) {}
                 try { Thread.sleep(500) } catch (_: InterruptedException) { break }
             }
         }, "probe-power").also { it.start() }
-        fun stop(): Double {
+
+        /** Stops sampling (once; later calls give the same reading). */
+        fun stop(): Reading {
+            result?.let { return it }
             running = false
             sampler.interrupt()
             sampler.join(1000)
-            val w = synchronized(watts) { watts.toList() }
-            // The first second still carries the step before (the camera opening): left out.
-            val steady = if (w.size > 4) w.drop(2) else w
-            return if (steady.isEmpty()) Double.NaN else steady.average()
+            val all = synchronized(samples) { samples.toList() }
+            // The first two seconds still carry the step before (the camera opening): left out.
+            val s = if (all.size > 8) all.drop(4) else all
+            val suspect = buildList {
+                if (s.any { it.plugged }) add("PLUGGED IN")
+                if (s.any { it.negative } && s.any { !it.negative }) add("current changed sign")
+                if (s.size < 10) add("only ${s.size} samples")
+            }.joinToString(", ")
+            val r = if (s.isEmpty()) Reading(Double.NaN, Double.NaN, Double.NaN, 0, suspect.ifEmpty { "no samples" }) else {
+                val mean = s.map { it.watts }.average()
+                val spread = kotlin.math.sqrt(s.map { (it.watts - mean) * (it.watts - mean) }.average())
+                Reading(mean, spread, s.map { it.milliamps }.average(), s.size, suspect)
+            }
+            result = r
+            return r
         }
     }
-    private fun sample(): Double? {
+    private fun sample(): Sample? {
         val bm = getSystemService(BatteryManager::class.java) ?: return null
         val raw = bm.getLongProperty(BatteryManager.BATTERY_PROPERTY_CURRENT_NOW)
         if (raw == Long.MIN_VALUE || raw == 0L) return null
         val battery = registerReceiver(null, IntentFilter(Intent.ACTION_BATTERY_CHANGED)) ?: return null
         val mv = battery.getIntExtra(BatteryManager.EXTRA_VOLTAGE, 0)
         if (mv <= 0) return null
+        val plugged = battery.getIntExtra(BatteryManager.EXTRA_PLUGGED, 0) != 0
         // Microamps by the API; some kernels report milliamps (|value| under 20 A as mA would be > 20000).
-        val amps = kotlin.math.abs(raw).let { if (it < 20_000) it / 1e3 else it / 1e6 }
-        return amps * mv / 1000.0
+        val ma = kotlin.math.abs(raw).let { if (it < 20_000) it.toDouble() else it / 1e3 }
+        return Sample(ma * mv / 1e6, ma, plugged, raw < 0)
+    }
+    private fun pluggedIn(): Boolean {
+        val battery = registerReceiver(null, IntentFilter(Intent.ACTION_BATTERY_CHANGED))
+        return (battery?.getIntExtra(BatteryManager.EXTRA_PLUGGED, 0) ?: 0) != 0
     }
     private fun thermal(): String {
         val pm = getSystemService(PowerManager::class.java)
         val battery = registerReceiver(null, IntentFilter(Intent.ACTION_BATTERY_CHANGED))
         val temp = (battery?.getIntExtra(BatteryManager.EXTRA_TEMPERATURE, 0) ?: 0) / 10.0
-        val plugged = (battery?.getIntExtra(BatteryManager.EXTRA_PLUGGED, 0) ?: 0) != 0
         val headroom = try { pm?.getThermalHeadroom(10) ?: Float.NaN } catch (_: Exception) { Float.NaN }
         return "battery %.1f C, thermal status %d, headroom %.2f%s".format(Locale.US, temp, pm?.currentThermalStatus ?: -1,
-            headroom, if (plugged) ", PLUGGED IN (power numbers are not valid)" else "")
+            headroom, if (pluggedIn()) ", PLUGGED IN (power numbers are not valid)" else "")
     }
 
     /** A small YUV stream (what a RAW-less parked lens sends in the app). */
@@ -522,15 +591,26 @@ class DualLensProbeActivity : Activity() {
         fun close() = reader.close()
     }
 
-    private data class Row(val name: String, val watts: Double, val fps: Double, val note: String)
+    private class Row(val name: String, val reading: Reading, val fps: String, val note: String)
     private val rows = mutableListOf<Row>()
+
+    private fun addRow(reading: Reading, fps: String, note: String) {
+        rows += Row(current, reading, fps, note)
+        line("   %.2f W (spread %.2f, %.0f mA, %d samples)%s; %s fps; %s".format(Locale.US, reading.watts, reading.spread,
+            reading.milliamps, reading.samples, if (reading.suspect.isEmpty()) "" else " !! ${reading.suspect}", fps, note))
+    }
 
     private fun runPower() {
         try {
+            // Give the main camera time to close (the probe is opened from Settings).
             Thread.sleep(1500)
             val manager = getSystemService(CameraManager::class.java)
             line("device=${android.os.Build.MODEL} android=${android.os.Build.VERSION.RELEASE}")
             line("start: ${thermal()}")
+            if (pluggedIn()) {
+                line("!! the phone is plugged in: charging hides what the cameras draw. Unplug it and open this screen again.")
+                return
+            }
             val logical = manager.getCameraCharacteristics(LOGICAL)
             val physical = logical.physicalCameraIds
             line("logical $LOGICAL physical=${physical.joinToString()}")
@@ -543,32 +623,45 @@ class DualLensProbeActivity : Activity() {
                 line("!! the three rear lenses are not all in camera $LOGICAL: stop")
                 return
             }
+            // Heat builds up over the run: the camera 0 and 1x steps run twice, early and late, so they can be compared
+            // with D (in the middle) fairly.
             val tests = listOf<Pair<String, () -> Unit>>(
-                "A no camera (screen on)" to { idleWindow() },
-                "B 1x alone, RAW (one camera, the floor)" to { singleLens(manager, mainSize) },
-                "C camera 0: three lenses ready, RAW from one, switching" to { logicalSwitching(manager, mainSize, wideSize, teleSize) },
-                "D three cameras, two RAW-less (the app today)" to { threeDevicesRawless(manager, mainSize) },
-                "E camera 0 again (heat order check)" to { logicalSwitching(manager, mainSize, wideSize, teleSize) },
+                "A  no camera (screen on)" to { idleWindow() },
+                "B  1x alone, RAW (one camera: the floor)" to { singleLens(manager, mainSize) },
+                "C1 camera 0: 1x RAW only configured" to { logicalSteady(manager, mainSize, wideSize, teleSize, alone = true) },
+                "C  camera 0: 3 lenses ready, RAW from 1x only" to { logicalSteady(manager, mainSize, wideSize, teleSize) },
+                "S  camera 0: switching lens every 1.6 s" to { logicalSwitching(manager, mainSize, wideSize, teleSize) },
+                "D  3 cameras, 2 RAW-less (the app today)" to { threeDevicesRawless(manager, mainSize, wideSize, teleSize) },
+                "E  camera 0 steady again (heat check)" to { logicalSteady(manager, mainSize, wideSize, teleSize) },
+                "B2 1x alone again (heat check)" to { singleLens(manager, mainSize) },
+                "A2 no camera again" to { idleWindow() },
             )
-            for ((name, run) in tests) {
-                if (cancelled) return
+            for ((k, test) in tests.withIndex()) {
+                if (cancelled) break
                 line("")
-                line("===== $name =====")
-                current = name
-                run()
+                line("===== ${test.first} (${k + 1}/${tests.size}) =====")
+                current = test.first
+                try { test.second() } catch (e: Exception) { line("   error: ${e.javaClass.simpleName} ${e.message}") }
                 line("   ${thermal()}")
-                if (cancelled) return
+                save()
+                if (cancelled || k == tests.lastIndex) break
                 line("   cooling 15 s (camera closed)")
-                Thread.sleep(15_000)
+                if (!nap(15_000)) break
             }
-            line("")
-            line("===== RESULT (60 fps, ${WINDOW_MS / 1000} s each) =====")
-            for (r in rows) line("%-58s %5.2f W  %5.1f fps  %s".format(Locale.US, r.name, r.watts, r.fps, r.note))
-            line("end: ${thermal()}")
-            line("done")
         } catch (e: Throwable) {
             line("!! probe stopped: ${e.javaClass.simpleName}: ${e.message}")
         } finally {
+            if (rows.isNotEmpty()) {
+                line("")
+                line("===== RESULT (60 fps, ${WINDOW_MS / 1000} s each, unplugged) =====")
+                for (r in rows) line("%-46s %5.2f W ±%.2f %5.0f mA %6s fps %s%s".format(Locale.US, r.name, r.reading.watts,
+                    r.reading.spread, r.reading.milliamps, r.fps, if (r.reading.suspect.isEmpty()) "" else "!! ${r.reading.suspect} ", r.note))
+                line("read: C/E against B/B2 = the cost of keeping 0.6 and tele ready in camera 0; against D = the app today;")
+                line("      C against C1 = whether a lens configured but not asked for still runs (wake = its first frame after 25 s).")
+            }
+            if (cancelled) line("stopped early: the screen was left")
+            line("end: ${thermal()}")
+            line("done")
             save()
             thread?.quitSafely()
         }
@@ -592,160 +685,230 @@ class DualLensProbeActivity : Activity() {
 
     private fun idleWindow() {
         val power = Power()
-        Thread.sleep(WINDOW_MS)
-        val w = power.stop()
-        line("   %.2f W".format(Locale.US, w))
-        rows += Row(current, w, 0.0, "")
+        try {
+            if (!nap(WINDOW_MS)) return
+            addRow(power.stop(), "-", "")
+        } finally {
+            power.stop()
+        }
     }
 
     private fun singleLens(manager: CameraManager, size: Size) {
         val h = handler ?: return
-        val device = open(manager, MAIN) ?: return
         val sink = Sink("1x", size, h)
+        val devices = mutableListOf<CameraDevice>()
+        val sessions = mutableListOf<CameraCaptureSession>()
+        var power: Power? = null
         try {
-            val session = configure(device, listOf(OutputConfiguration(sink.reader.surface))) ?: run { line("   REFUSED"); return }
+            val device = open(manager, MAIN)?.also { devices += it } ?: return
+            val session = configure(device, listOf(OutputConfiguration(sink.reader.surface)))?.also { sessions += it }
+                ?: run { line("   REFUSED"); return }
             session.setRepeatingRequest(request(device, 60, listOf(sink)), null, handler)
-            Thread.sleep(1500)
+            if (!nap(1500)) return
             sink.clear()
-            val power = Power()
-            Thread.sleep(WINDOW_MS)
-            val w = power.stop()
-            line("   1x %.1f fps (%d frames), %.2f W".format(Locale.US, sink.fps(), sink.count(), w))
-            rows += Row(current, w, sink.fps(), "")
-            session.stopRepeating()
-            Thread.sleep(300)
-            session.close()
+            val p = Power().also { power = it }
+            if (!nap(WINDOW_MS)) return
+            addRow(p.stop(), "%.1f".format(Locale.US, sink.fps()), "%d frames".format(Locale.US, sink.count()))
         } catch (e: Exception) {
             line("   error: ${e.javaClass.simpleName} ${e.message}")
         } finally {
-            device.close()
-            Thread.sleep(400)
+            power?.stop()
+            teardown(sessions, devices)
             sink.close()
         }
     }
 
-    /** Camera 0 with each lens's RAW configured; the request asks for one lens at a time, switching every 2 s. */
-    private fun logicalSwitching(manager: CameraManager, mainSize: Size, wideSize: Size, teleSize: Size) {
+    /** Camera 0 with each lens's RAW as a physical output; if three are refused, 1x + tele. */
+    private fun logicalSession(device: CameraDevice, sinks: List<Pair<String, Sink>>): Pair<CameraCaptureSession, List<Sink>>? {
+        for (tried in listOf(sinks, sinks.filter { it.first != WIDE })) {
+            val outputs = tried.map { (id, sink) -> OutputConfiguration(sink.reader.surface).apply { setPhysicalCameraId(id) } }
+            val session = configure(device, outputs)
+            if (session != null) {
+                if (tried.size < sinks.size) line("   !! three lenses refused: 1x + tele only")
+                return session to tried.map { it.second }
+            }
+            line("   ${tried.size} physical RAW outputs refused")
+        }
+        return null
+    }
+
+    /**
+     * Camera 0 with each lens's RAW configured, the request asking for the 1x only: the cost of having 0.6 and tele ready
+     * (alone: only the 1x configured, the floor through camera 0). After the window the tele is asked for once: how long
+     * a lens left alone for 25 s takes to give its first frame.
+     */
+    private fun logicalSteady(manager: CameraManager, mainSize: Size, wideSize: Size, teleSize: Size, alone: Boolean = false) {
         val h = handler ?: return
-        val device = open(manager, LOGICAL) ?: return
         val main = Sink("1x", mainSize, h)
         val wide = Sink("0.6", wideSize, h)
         val tele = Sink("tele", teleSize, h)
+        val devices = mutableListOf<CameraDevice>()
+        val sessions = mutableListOf<CameraCaptureSession>()
+        var power: Power? = null
         try {
-            val outputs = listOf(
-                OutputConfiguration(main.reader.surface).apply { setPhysicalCameraId(MAIN) },
-                OutputConfiguration(wide.reader.surface).apply { setPhysicalCameraId(WIDE) },
-                OutputConfiguration(tele.reader.surface).apply { setPhysicalCameraId(TELE) }
-            )
-            val session = configure(device, outputs) ?: run { line("   REFUSED"); return }
-            val only = mapOf(main to request(device, 60, listOf(main)), wide to request(device, 60, listOf(wide)),
-                tele to request(device, 60, listOf(tele)))
-            session.setRepeatingRequest(only.getValue(main), null, handler)
-            Thread.sleep(1500)
+            val device = open(manager, LOGICAL)?.also { devices += it } ?: return
+            val (session, ready) = logicalSession(device,
+                if (alone) listOf(MAIN to main) else listOf(MAIN to main, WIDE to wide, TELE to tele))
+                ?: run { line("   REFUSED"); return }
+            sessions += session
+            session.setRepeatingRequest(request(device, 60, listOf(main)), null, handler)
+            if (!nap(1500)) return
             listOf(main, wide, tele).forEach { it.clear() }
-            val power = Power()
+            val p = Power().also { power = it }
+            if (!nap(WINDOW_MS)) return
+            val reading = p.stop()
+            val stray = wide.count() + tele.count()
+            var wake = ""
+            if (tele in ready) {
+                val lastMain = synchronized(main.stamps) { main.stamps.lastOrNull() }
+                val asked = System.nanoTime()
+                session.setRepeatingRequest(request(device, 60, listOf(tele)), null, handler)
+                while (tele.count() == 0 && System.nanoTime() - asked < 1_500_000_000L && !cancelled) Thread.sleep(5)
+                val first = synchronized(tele.stamps) { tele.stamps.firstOrNull() }
+                wake = if (first == null) ", wake: no tele frame in 1.5 s" else
+                    ", wake: tele first frame %.0f ms after asking (gap %.0f ms)".format(Locale.US,
+                        (System.nanoTime() - asked) / 1e6, if (lastMain != null) (first - lastMain) / 1e6 else Double.NaN)
+            }
+            addRow(reading, "%.1f".format(Locale.US, main.fps()),
+                "${ready.size} configured" + (if (stray > 0) ", the others sent $stray RAW frames" else "") + wake)
+        } catch (e: Exception) {
+            line("   error: ${e.javaClass.simpleName} ${e.message}")
+        } finally {
+            power?.stop()
+            teardown(sessions, devices)
+            main.close(); wide.close(); tele.close()
+        }
+    }
+
+    /** Camera 0 switching the request between lenses: the gap at each switch and each lens's own frame rate. */
+    private fun logicalSwitching(manager: CameraManager, mainSize: Size, wideSize: Size, teleSize: Size) {
+        val h = handler ?: return
+        val main = Sink("1x", mainSize, h)
+        val wide = Sink("0.6", wideSize, h)
+        val tele = Sink("tele", teleSize, h)
+        val devices = mutableListOf<CameraDevice>()
+        val sessions = mutableListOf<CameraCaptureSession>()
+        var power: Power? = null
+        try {
+            val device = open(manager, LOGICAL)?.also { devices += it } ?: return
+            val (session, ready) = logicalSession(device, listOf(MAIN to main, WIDE to wide, TELE to tele))
+                ?: run { line("   REFUSED"); return }
+            sessions += session
+            val only = ready.associateWith { request(device, 60, listOf(it)) }
+            session.setRepeatingRequest(only.getValue(main), null, handler)
+            if (!nap(1500)) return
+            listOf(main, wide, tele).forEach { it.clear() }
+            val p = Power().also { power = it }
             val start = System.nanoTime()
-            val order = listOf(wide, main, tele, main)
+            val order = if (wide in ready) listOf(wide, main, tele, main) else listOf(tele, main)
             var from = main
+            var fromStart = 0  // where the current lens's frames begin in its list (earlier turns are not this switch)
             var i = 0
+            var timeouts = 0
             val gaps = mutableListOf<Double>()
-            while (System.nanoTime() - start < WINDOW_MS * 1_000_000L && !cancelled) {
-                Thread.sleep(SWITCH_EVERY_MS)
+            while (System.nanoTime() - start < WINDOW_MS * 1_000_000L) {
+                if (!nap(SWITCH_EVERY_MS)) break
                 val to = order[i++ % order.size]
                 val toIndex = to.count()
                 session.setRepeatingRequest(only.getValue(to), null, handler)
-                Thread.sleep(400)  // the new lens's first frames
-                val fromLast = synchronized(from.stamps) { from.stamps.lastOrNull() }
+                // Up to 1.5 s for the new lens's first frame (a slow wake-up is what this measures), then a little for
+                // the old lens's last frames still in flight.
+                val asked = System.nanoTime()
+                while (to.count() <= toIndex && System.nanoTime() - asked < 1_500_000_000L && !cancelled) Thread.sleep(5)
+                Thread.sleep(150)
+                val fromLast = synchronized(from.stamps) { if (from.stamps.size > fromStart) from.stamps.last() else null }
                 val toFirst = synchronized(to.stamps) { to.stamps.getOrNull(toIndex) }
                 if (fromLast != null && toFirst != null) {
                     val gapMs = (toFirst - fromLast) / 1e6
                     gaps += gapMs
                     line("   ${from.name} -> ${to.name}: gap %.1f ms".format(Locale.US, gapMs))
-                } else line("   ${from.name} -> ${to.name}: no frames (from ${fromLast != null}, to ${toFirst != null})")
+                } else {
+                    if (toFirst == null) timeouts++
+                    line("   ${from.name} -> ${to.name}: no frames (old ${fromLast != null}, new ${toFirst != null} in 1.5 s)")
+                }
                 from = to
+                fromStart = toIndex
             }
-            val seconds = (System.nanoTime() - start) / 1e9
-            val w = power.stop()
-            val frames = main.count() + wide.count() + tele.count()
-            val fps = frames / seconds
+            val reading = p.stop()
             val sorted = gaps.sorted()
-            val note = if (sorted.isEmpty()) "no switches" else
-                "%d switches, gap median %.0f ms, worst %.0f ms (16.7 ms = none)".format(Locale.US, sorted.size,
-                    sorted[sorted.size / 2], sorted.last())
-            line("   frames %d in %.1f s = %.1f fps, %.2f W; %s".format(Locale.US, frames, seconds, fps, w, note))
-            rows += Row(current, w, fps, note)
-            session.stopRepeating()
-            Thread.sleep(300)
-            session.close()
+            val perLens = ready.joinToString(" ") { "%s %.0f".format(Locale.US, it.name, it.steadyFps()) }
+            val note = if (sorted.isEmpty()) "no switches, $timeouts timeouts" else
+                "%d switches, gap median %.0f ms, worst %.0f ms, %d timeouts (16.7 ms = no gap)".format(Locale.US,
+                    sorted.size, sorted[sorted.size / 2], sorted.last(), timeouts)
+            addRow(reading, perLens, note)
         } catch (e: Exception) {
             line("   error: ${e.javaClass.simpleName} ${e.message}")
         } finally {
-            device.close()
-            Thread.sleep(400)
+            power?.stop()
+            teardown(sessions, devices)
             main.close(); wide.close(); tele.close()
         }
     }
 
-    /** What the app runs today with RAW-less parking: 1x RAW, 0.6 and tele as their own cameras sending a small YUV. */
-    private fun threeDevicesRawless(manager: CameraManager, mainSize: Size) {
+    /**
+     * What the app runs today with RAW-less parking: 1x RAW, and 0.6 and tele as their own cameras with RAW configured
+     * (as a parked lens's session has it) but the request asking only for a small YUV.
+     */
+    private fun threeDevicesRawless(manager: CameraManager, mainSize: Size, wideSize: Size, teleSize: Size) {
         val h = handler ?: return
-        val ids = listOf(MAIN, WIDE, TELE)
-        val devices = mutableListOf<CameraDevice>()
-        val sessions = mutableListOf<CameraCaptureSession>()
         val main = Sink("1x", mainSize, h)
+        val wideRaw = Sink("0.6 RAW", wideSize, h)
+        val teleRaw = Sink("tele RAW", teleSize, h)
         val wide = SmallSink("0.6", h)
         val tele = SmallSink("tele", h)
+        val devices = mutableListOf<CameraDevice>()
+        val sessions = mutableListOf<CameraCaptureSession>()
+        var power: Power? = null
         try {
-            for (id in ids) {
-                val d = open(manager, id) ?: run { line("   camera $id refused with ${devices.size} open"); return }
-                devices += d
+            for (id in listOf(MAIN, WIDE, TELE)) {
+                devices += open(manager, id) ?: run { line("   camera $id refused with ${devices.size} open"); return }
             }
-            val surfaces = listOf(main.reader.surface, wide.reader.surface, tele.reader.surface)
-            for ((d, surface) in devices.zip(surfaces)) {
-                val s = configure(d, listOf(OutputConfiguration(surface))) ?: run { line("   REFUSED"); return }
-                sessions += s
+            val outputs = listOf(listOf(main.reader.surface), listOf(wideRaw.reader.surface, wide.reader.surface),
+                listOf(teleRaw.reader.surface, tele.reader.surface))
+            val targets = listOf(main.reader.surface, wide.reader.surface, tele.reader.surface)
+            for ((k, d) in devices.withIndex()) {
+                sessions += configure(d, outputs[k].map { OutputConfiguration(it) }) ?: run { line("   REFUSED (camera ${d.id})"); return }
             }
             for ((k, s) in sessions.withIndex()) {
                 val req = devices[k].createCaptureRequest(CameraDevice.TEMPLATE_RECORD).apply {
-                    addTarget(surfaces[k])
+                    addTarget(targets[k])
                     set(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE, Range(60, 60))
                 }.build()
                 s.setRepeatingRequest(req, null, handler)
             }
-            Thread.sleep(1500)
-            main.clear(); wide.frames = 0; tele.frames = 0
-            val power = Power()
-            Thread.sleep(WINDOW_MS)
-            val w = power.stop()
-            val note = "0.6 %d, tele %d small frames".format(Locale.US, wide.frames, tele.frames)
-            line("   1x %.1f fps, %.2f W; %s".format(Locale.US, main.fps(), w, note))
-            rows += Row(current, w, main.fps(), note)
+            if (!nap(1500)) return
+            main.clear(); wideRaw.clear(); teleRaw.clear(); wide.frames = 0; tele.frames = 0
+            val p = Power().also { power = it }
+            if (!nap(WINDOW_MS)) return
+            addRow(p.stop(), "%.1f".format(Locale.US, main.fps()), "0.6 %d, tele %d small frames; parked RAW frames %d".format(
+                Locale.US, wide.frames, tele.frames, wideRaw.count() + teleRaw.count()))
         } catch (e: Exception) {
             line("   error: ${e.javaClass.simpleName} ${e.message}")
         } finally {
-            // Every camera idle before any closes, the tele first (the provider's crash rules, as in the app).
-            sessions.forEach { try { it.stopRepeating() } catch (_: Exception) {} }
-            Thread.sleep(600)
-            for (k in listOf(2, 1, 0)) {
-                sessions.getOrNull(k)?.let { try { it.close() } catch (_: Exception) {} }
-                devices.getOrNull(k)?.close()
-                Thread.sleep(400)
-            }
-            main.close(); wide.close(); tele.close()
+            power?.stop()
+            teardown(sessions, devices)
+            main.close(); wideRaw.close(); teleRaw.close(); wide.close(); tele.close()
         }
     }
 
+    @Volatile private var saved: android.net.Uri? = null
+
+    /** Writes the report so far (the same file each time: a run cut short still leaves everything up to then). */
     private fun save() {
-        val name = "dual_probe_" + SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date()) + ".txt"
         try {
-            val values = ContentValues().apply {
-                put(MediaStore.Downloads.DISPLAY_NAME, name)
-                put(MediaStore.Downloads.MIME_TYPE, "text/plain")
-                put(MediaStore.Downloads.RELATIVE_PATH, "${Environment.DIRECTORY_DOWNLOADS}/RAWR")
+            val uri = saved ?: run {
+                val name = "dual_probe_" + SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date()) + ".txt"
+                val values = ContentValues().apply {
+                    put(MediaStore.Downloads.DISPLAY_NAME, name)
+                    put(MediaStore.Downloads.MIME_TYPE, "text/plain")
+                    put(MediaStore.Downloads.RELATIVE_PATH, "${Environment.DIRECTORY_DOWNLOADS}/RAWR")
+                }
+                checkNotNull(contentResolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values)).also {
+                    saved = it
+                    line("report: Download/RAWR/$name (rewritten after every step)")
+                }
             }
-            val uri = checkNotNull(contentResolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values))
-            contentResolver.openOutputStream(uri)?.use { it.write(synchronized(report) { report.toString() }.toByteArray()) }
-            line("saved Download/RAWR/$name")
+            contentResolver.openOutputStream(uri, "wt")?.use { it.write(synchronized(report) { report.toString() }.toByteArray()) }
         } catch (e: Exception) {
             line("!! save failed: ${e.message}")
         }
@@ -760,5 +923,7 @@ class DualLensProbeActivity : Activity() {
         const val EXTRA_FULL = "full"
         const val WINDOW_MS = 25_000L
         const val SWITCH_EVERY_MS = 1_600L
+        /** One run at a time: a screen opened again while the last run still closes its cameras waits for it. */
+        val busy = java.util.concurrent.atomic.AtomicBoolean(false)
     }
 }

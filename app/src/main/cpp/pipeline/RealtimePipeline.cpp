@@ -222,8 +222,11 @@ bool RealtimePipeline::configureGeometry(uint64_t generation, uint32_t width, ui
         // images and stages (none of them depend on the lens) and only retargets the frame submit: the GPU wait,
         // teardown and rebuild took ~50 ms, 1-3 frames dropped from a recording at every switch.
         // `adb shell setprop debug.rawr.vf_reuse 0` rebuilds as before.
+        // Audit 9: only while the zero-copy and diagnostic settings are the ones the stages were built for (a change
+        // to them waits for the next rebuild, which this path would otherwise skip on every same-size restart).
         if (configured_ && width == rawWidth_ && height == rawHeight_ && generation != generation_ &&
-            !capturePort_.detachedCaptureActive()) {
+            !capturePort_.detachedCaptureActive() && realtime_.experimentalZeroCopy() == builtZeroCopy_ &&
+            realtime_.diagnosticMode() == builtDiagnosticMode_) {
             char reuse[PROP_VALUE_MAX]{};
             if (!(__system_property_get("debug.rawr.vf_reuse", reuse) > 0 && reuse[0] == '0')) {
                 // The GPU still waits idle (~15 ms, not the ~50 ms rebuild): realtime_.configure resets the
@@ -256,6 +259,8 @@ bool RealtimePipeline::configureGeometry(uint64_t generation, uint32_t width, ui
             }
         }
 
+        builtZeroCopy_ = realtime_.experimentalZeroCopy();
+        builtDiagnosticMode_ = realtime_.diagnosticMode();
         preserveHqStillAcrossReconfigure = capturePort_.detachedCaptureActive();
         if (preserveHqStillAcrossReconfigure) {
             emit("STILL_FOREGROUND_CAMERA_RECONFIG_PRESERVE hqStillPreserved=true generation=" +

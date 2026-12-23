@@ -185,6 +185,7 @@ void SessionFrameCallbacks::updateRawrAe(const image_scopes::SceneExposureStatsD
     if (!context.engaged) {
         if (rawrAe_->primed()) rawrAe_->reset();
         rawrAeStash_.clear();
+        lastShownResidualEv_.reset();  // audit 9: an old lift on the first frames after A comes back
         if (loficAe_.primed()) loficAe_.reset();
         loficPreviewIso_.reset();
         loficNormal_.reset();
@@ -399,12 +400,17 @@ float SessionFrameCallbacks::postGainFor(const rawrcam::metadata::FrameMetadataS
                 }
             }
             if (const auto residual = rawrAe_->residualEvFor(metadata.timestampNs, exposure->logExposure())) {
-                if (!tagged) lastShownResidualEv_ = *residual;
+                if (!tagged) {
+                    lastShownResidualEv_ = *residual;
+                    lastShownResidualNs_ = metadata.timestampNs;
+                }
                 return std::clamp(std::exp2(*residual), 1.0f / 16.0f, tonemap::kMaxAePostGain);
             }
             // A new lens's first frames, before its AE has metered one, at the exposure Rawr AE gave it (AE off):
             // shown with the lift the last lens had (the highlight headroom Rawr AE keeps), not without any.
-            if (!tagged && metadata.aeMode == 0 && lastShownResidualEv_)
+            // Audit 9: only the lift of a frame just before (a switch), not one from before a pause or a restart.
+            if (!tagged && metadata.aeMode == 0 && lastShownResidualEv_ &&
+                metadata.timestampNs >= lastShownResidualNs_ && metadata.timestampNs - lastShownResidualNs_ < 1'500'000'000ULL)
                 return std::clamp(std::exp2(*lastShownResidualEv_), 1.0f / 16.0f, tonemap::kMaxAePostGain);
         }
     }

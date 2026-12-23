@@ -6,6 +6,7 @@
 #include <chrono>
 #include <condition_variable>
 #include <cstdint>
+#include <iterator>
 #include <mutex>
 #include <thread>
 #include <unordered_map>
@@ -29,7 +30,13 @@ class SessionIdle {
     static void ready(uint64_t generation) {
         {
             std::lock_guard<std::mutex> g(state().mutex);
-            state().readyAtMs[generation] = nowMs();
+            auto& map = state().readyAtMs;
+            map[generation] = nowMs();
+            // Audit 9: one entry per session ever opened (onClosed adds one too). Sessions 64 generations back are long
+            // closed (one generation per session, process-wide): forgotten.
+            if (map.size() > 128)
+                for (auto it = map.begin(); it != map.end();)
+                    it = generation > 64 && it->first < generation - 64 ? map.erase(it) : std::next(it);
         }
         state().changed.notify_all();
     }

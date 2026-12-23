@@ -98,6 +98,8 @@ class RealtimePipeline final : public RealtimeResources {
     FrameSubmitCoordinator realtime_;
     bool configured_ = false;
     uint64_t generation_ = 0;
+    bool builtZeroCopy_ = false;         // the settings the viewfinder's stages were last built with (the reuse path)
+    uint32_t builtDiagnosticMode_ = 0;
     uint32_t rawWidth_ = 0, rawHeight_ = 0, previewWidth_ = 0, previewHeight_ = 0, cfa_ = 0;
     uint32_t cfaBlock_ = 1;  // >1: ingress remosaics the block CFA (CameraContextMetadata::cfaBlock)
     uint32_t cfaQuality_ = 1;  // CameraContextMetadata::cfaLiveQuality

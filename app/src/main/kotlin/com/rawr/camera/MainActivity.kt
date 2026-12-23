@@ -303,8 +303,15 @@ class MainActivity : ComponentActivity() {
                             continue
                         }
                         // lens8 log: a restart (mode, frame rate) dropped the lenses, the loop opened the tele again
-                        // and the idle stop closed it 3.5 s later. None in the last seconds before the stop.
-                        if (!keepAll || now - lastActive > PARKED_IDLE_MS - PARKED_IDLE_NO_PREWARM_MS) {
+                        // and the idle stop closed it 3.5 s later. None in the last seconds before the stop (audit 9:
+                        // only when a stop can come; while recording or shooting none does, and they stay ready).
+                        // Audit 9: and only once the zoom has been used lately. A user who never zooms ran three cameras
+                        // for 20 s after every launch, mode change and recording, then had the lens in use restart to
+                        // drop them (a freeze, the focus point and rawr AE reset). The zoom's approach prewarm and the
+                        // swap itself (the lens left parks) still make a zooming user's switches seamless.
+                        val zoomedLately = stockZoomAt != 0L && now - stockZoomAt < PARKED_IDLE_MS - PARKED_IDLE_NO_PREWARM_MS
+                        if (!keepAll || !zoomedLately ||
+                            (!recording && !shooting && now - lastActive > PARKED_IDLE_MS - PARKED_IDLE_NO_PREWARM_MS)) {
                             kotlinx.coroutines.delay(1000)
                             continue
                         }

@@ -174,6 +174,9 @@ struct NativeCameraController::Impl final : CameraEventSink {
         // a pipeline's depth after (review 3: a swap right behind the prewarm that parked it took them for RAW back).
         int64_t rawlessAtMs = 0;
         uint64_t rawlessHeld = 0;
+        // Audit 9: its viewfinder frame time when it parked in M/S/I (its exposure, capped at 1/5 s): the frame-rate
+        // range is empty there, and a 33 ms guess made the RAW-back wait give up on a 1/5 s lens.
+        int64_t manualFrameMs = 0;
     };
     std::vector<std::unique_ptr<ParkedLens>> parked;
     std::optional<double> opticalZoomCode;  // the tele's optics position, for every session of it
@@ -206,7 +209,10 @@ struct NativeCameraController::Impl final : CameraEventSink {
         if (!p.session) return;
         const auto diagFn = [this](const std::string& line) { diag(line); };
         // The limit holds whatever the property says now (it may flip between admission and here: review 2).
-        p.rawless = rawlessParkEnabled() && p.session->canParkRawless() && p.session->setRawTargeted(false, diagFn);
+        // Audit 9: Video only. In Photo the swap then waited for RAW to come back, and a shutter press in that wait was
+        // refused (flash, long exposure, night and AEB fell back silently); Photo parks two lenses with RAW anyway.
+        p.rawless = cadencePolicy.videoMode() && rawlessParkEnabled() && p.session->canParkRawless() &&
+                    p.session->setRawTargeted(false, diagFn);
         if (p.rawless) {
             p.rawlessAtMs = monotonicMs();
             p.rawlessHeld = callbacks.heldRawFrames ? callbacks.heldRawFrames(p.session->generation()) : 0;
@@ -412,6 +418,9 @@ struct NativeCameraController::Impl final : CameraEventSink {
     // Generation whose device reported an error (onError): its session's onClosed
     // only arrives once the device is closed, so retiring it doesn't wait.
     uint64_t failedDeviceGeneration = 0;
+    // Audit 9: the lens in use's device failed or was disconnected (another app took the camera): it never goes idle,
+    // so no drain waits for it (a disconnect cost 2.5 s per parked lens closing).
+    uint64_t deadDeviceGeneration = 0;
     // Generation the start ladder watches for its first frame; 0 = none. Lets
     // per-frame and capture-failure callbacks skip the mutex.
     std::atomic<uint64_t> ladderGeneration{0};
@@ -510,7 +519,12 @@ struct NativeCameraController::Impl final : CameraEventSink {
     static int64_t parkedFrameMs(const ParkedLens& p) {
         int64_t ms = p.fpsRange ? 1000 / std::max<int32_t>((*p.fpsRange)[0], 1) : 33;
         if (p.rawrAeActive) ms = std::max<int64_t>(ms, p.rawrAeExposureTimeNs / 1'000'000);
+        ms = std::max<int64_t>(ms, p.manualFrameMs);
         return std::max<int64_t>(ms, 33);
+    }
+    static int64_t manualFrameMsFor(const CameraControlState& c) {
+        if (c.exposureMode == ExposureControlMode::Auto || c.requestedExposureTimeNs <= 0) return 0;
+        return std::min(c.requestedExposureTimeNs, kViewfinderShutterMaxNs) / 1'000'000;
     }
     // prewarmOnly: the next lens is brought up and parked, not swapped in (prewarmLens: the zoom nears it).
     // swapParked: a prewarm from the zoom nearing this lens (MainActivity sends it with a '+'): in Video, where one
@@ -550,6 +564,9 @@ struct NativeCameraController::Impl final : CameraEventSink {
         const auto plain = [](const LensRoute& r) { return overlapPlainRoute(r); };
         (void)applyCameraApiOverride(*to, systemProperty("debug.rawr.camera_api"));
         if (!plain(*from) || !plain(*to)) return skip("lens_mode");
+        // Audit 9: the front never runs beside a rear lens (a front->rear switch parked the front, streaming RAW10;
+        // front and rear together were never tested against the provider's crash).
+        if (from->lensId.rfind("Front", 0) == 0 || to->lensId.rfind("Front", 0) == 0) return skip("front");
         if (from->cameraId.empty() || to->cameraId.empty() || from->cameraId == to->cameraId)
             return skip("same_camera");
         if (const ParkedLens* p = parkedLens(value); p && !p->failed) {
@@ -697,6 +714,7 @@ struct NativeCameraController::Impl final : CameraEventSink {
             p->route = route;
             p->companionDetach = recipe.companion.has_value() && recipe.companion->detach;
             p->fpsRange = fpsRangeFor(nextControl);
+            p->manualFrameMs = manualFrameMsFor(nextControl);
             parked.push_back(std::move(p));
             standbySession = nullptr;
             // Warmed up with RAW (its 3A settled as it will be used); parked, the companion alone.
@@ -749,6 +767,7 @@ struct NativeCameraController::Impl final : CameraEventSink {
     bool swapInLocked(std::unique_lock<std::mutex>& lock, SwapIn in) {
         const int64_t swapStart = monotonicMs();
         const auto oldFpsRange = in.outgoingSet ? in.outgoingFpsRange : currentFpsRangeLocked();
+        const int64_t oldManualFrameMs = manualFrameMsFor(control);
         const bool oldRawrAe = in.outgoingSet ? in.outgoingRawrAe : control.rawrAeActive;
         const int64_t oldRawrAeExposure = in.outgoingSet ? in.outgoingExposureNs : control.rawrAeExposureTimeNs;
         const int32_t oldRawrAeSensitivity = in.outgoingSet ? in.outgoingSensitivity : control.rawrAeSensitivity;
@@ -835,6 +854,7 @@ struct NativeCameraController::Impl final : CameraEventSink {
             p->rawrAeExposureTimeNs = oldRawrAeExposure;
             p->rawrAeSensitivity = oldRawrAeSensitivity;
             p->fpsRange = oldFpsRange;
+            p->manualFrameMs = oldManualFrameMs;
             parked.push_back(std::move(p));
             retiringSession = nullptr;
             // The lens now in use (just opened, or unparked) runs beside the parked one from here: a range restart
@@ -1081,7 +1101,7 @@ struct NativeCameraController::Impl final : CameraEventSink {
             if (other->hasSession()) (void)other->stopRepeating(diagFn);
             // A failed device never reports idle (review 3: the drain ran to its timeout, the worker blocked).
             std::vector<uint64_t> drain{other->hasSession() && !failed ? otherGeneration : 0};
-            if (pause && deviceSession->hasSession() && deviceSession->generation() != failedDeviceGeneration)
+            if (pause && deviceSession->hasSession() && deviceSession->generation() != deadDeviceGeneration)
                 drain.push_back(deviceSession->generation());  // a failed device never goes idle (review 4)
             for (const auto& p : parked)
                 if (p->session && p->session->hasSession() && !p->deviceFailed) drain.push_back(p->session->generation());
@@ -1249,7 +1269,18 @@ struct NativeCameraController::Impl final : CameraEventSink {
         if (lensSwitchMode() < 2 || value == lensId || !active || starting || shutDown) return;
         if (const ParkedLens* p = parkedLens(value); !p || p->failed) {
             if (!overlapLensSwitchLocked(lock, value, /*prewarmOnly=*/true, /*swapParked=*/approach)) {
-                if (restartPending) restartCurrentLensLocked(lock, "CAMERA_PREWARM_RESTART");
+                if (restartPending) {
+                    // Audit 9: a prewarm that failed while recording or shooting does not restart the lens in use (a
+                    // hole in the file, a lost photo) when it streams again: the lenses it paused are set aside
+                    // (failed: never unparked, closed at the next restart).
+                    if ((cadencePolicy.recording() || captureBusyLocked()) && !pausedBeside &&
+                        deviceSession->hasSession()) {
+                        for (auto& p : parked) p->failed = true;
+                        diag("CAMERA_PREWARM_RESTART_DEFERRED lens=" + value);
+                    } else {
+                        restartCurrentLensLocked(lock, "CAMERA_PREWARM_RESTART");
+                    }
+                }
                 return;
             }
         }
@@ -2697,7 +2728,7 @@ struct NativeCameraController::Impl final : CameraEventSink {
             // Every camera idle before the lens in use closes (SessionIdle).
             if (deviceSession->hasSession()) {
                 (void)deviceSession->stopRepeating([this](const std::string& l) { diag(l); });
-                if (deviceSession->generation() != failedDeviceGeneration) drain.push_back(deviceSession->generation());
+                if (deviceSession->generation() != deadDeviceGeneration) drain.push_back(deviceSession->generation());
             }
             drainBeforeCloseLocked(lock, drain, prefix);
         } else {
@@ -2963,6 +2994,7 @@ struct NativeCameraController::Impl final : CameraEventSink {
                 }
             if (generation != deviceSession->generation()) return;
             if (deviceError) failedDeviceGeneration = generation;
+            deadDeviceGeneration = generation;
             // The restart that follows (acquisitionFailed below) uses the new step.
             (void)noteLadderOutcomeLocked(startLadder.deviceFailed(generation), "device_error");
             fullSizeSequence.fail();
@@ -3834,7 +3866,9 @@ struct NativeCameraController::Impl final : CameraEventSink {
         // use restarts alone instead of taking the new range beside them.
         const auto rangeBefore = currentFpsRangeLocked();
         const auto restartsAlone = [&] {
-            if (parked.empty() || !active || currentFpsRangeLocked() == rangeBefore) return false;
+            // Audit 9: also a restart still deferred (the sent range is not the wanted one), or Record was refused.
+            if (parked.empty() || !active || (currentFpsRangeLocked() == rangeBefore && !fpsRestartPending))
+                return false;
             restartCurrentLensLocked(lock, "CAMERA_PARKED_MODE_RESTART", /*waitBeside=*/true);
             return true;
         };
@@ -4131,7 +4165,9 @@ struct NativeCameraController::Impl final : CameraEventSink {
         // parked, no idle stop, a pending range restart never ran: controls frozen). It expires 3 s past its hold.
         if (const int64_t submit = longExposureSubmitMs.load(std::memory_order_relaxed);
             longExposureTag.load(std::memory_order_relaxed) != 0 && submit >= 0 && !fullSizeSequence.busy() &&
-            monotonicMs() - submit > longExposureTotalMs.load(std::memory_order_relaxed) + 3000) {
+            // Audit 9: twice its estimate past the hold (a HAL's long-exposure post-process outran 3 s; a capture still
+            // running, not busy, could be restarted under it).
+            monotonicMs() - submit > 2 * longExposureTotalMs.load(std::memory_order_relaxed) + 3000) {
             diag("CAMERA_LONG_EXPOSURE_EXPIRED tag=" + std::to_string(longExposureTag.load(std::memory_order_relaxed)));
             longExposureTag.store(0, std::memory_order_relaxed);
             longExposureStartMs.store(-1, std::memory_order_relaxed);

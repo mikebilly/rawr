@@ -127,6 +127,7 @@ class SessionFrameCallbacks final : public pipeline::FrameLifecyclePort,
     // Makes `generation`'s controller current (guarded by rawrAeMutex_); returns false when it starts fresh.
     bool selectRawrAeLocked(std::uint64_t generation);
     std::optional<float> lastShownResidualEv_;  // guarded by rawrAeMutex_; the viewfinder's last Rawr AE lift
+    std::uint64_t lastShownResidualNs_ = 0;     // its frame's sensor timestamp
     bool rawrAeEngaged() const;
     // WB sampler: turns the measured sample into a Manual WB request. Rawr 17U fork.
     void updateWbPick(const image_scopes::SceneExposureStatsData* stats);
