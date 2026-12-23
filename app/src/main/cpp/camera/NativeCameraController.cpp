@@ -24,6 +24,7 @@
 #include <map>
 #include <mutex>
 #include <optional>
+#include <limits>
 #include <set>
 #include <sstream>
 #include <string_view>
@@ -300,6 +301,8 @@ struct NativeCameraController::Impl final : CameraEventSink {
         ACameraManager* manager = ACameraManager_create();
         ACameraMetadata* chars = nullptr;
         if (manager && ACameraManager_getCameraCharacteristics(manager, "0", &chars) == ACAMERA_OK && chars) {
+            // Audit 12: answered: no physical ids means camera 0 is one sensor, not "ask again in 5 s".
+            cameraZeroIdsRetryMs = std::numeric_limits<int64_t>::max();
             ACameraMetadata_const_entry e{};
             if (ACameraMetadata_getConstEntry(chars, ACAMERA_LOGICAL_MULTI_CAMERA_PHYSICAL_IDS, &e) == ACAMERA_OK &&
                 e.data.u8) {
@@ -683,6 +686,9 @@ struct NativeCameraController::Impl final : CameraEventSink {
         };
         if (lensSwitchMode() == 0) return skip("off");
         if (grouped()) return skip("camera0");  // a lens outside camera 0's session: the usual switch
+        // Audit 12: camera 0 left with this lens alone (its group's readers refused) is still camera 0: no device of
+        // its own beside it (untested, the provider crash's layout); the usual switch.
+        if (activeRoute && activeRoute->logicalGroup) return skip("camera0_alone");
         // A lens camera 0 carries starts there (the usual switch), not as a device of its own beside this one.
         if (logicalRouteWanted() && !logicalRouteFailed) {
             const auto to = routeForLens(profile, value);
@@ -1945,6 +1951,14 @@ struct NativeCameraController::Impl final : CameraEventSink {
         if (!routeChanged && active && grouped()) {
             const auto& lenses = deviceSession->groupLenses();
             bool changed = lenses.size() != groupRoutesBefore.size();
+            // Audit 12: a lens the edit made eligible (or took out) changes the group camera 0 would form now.
+            if (!changed && activeRoute) {
+                std::set<std::string> running, wanted;
+                for (const auto& l : lenses) running.insert(l.route.lensId);
+                if (const auto mainRoute = routeForLens(profile, lensId))
+                    for (const auto& other : logicalGroupFor(*mainRoute)) wanted.insert(other.lensId);
+                changed = running != wanted;
+            }
             for (size_t i = 0; !changed && i < lenses.size(); ++i) {
                 const auto route = routeForLens(profile, lenses[i].route.lensId);
                 changed = !route || describeRoute(*route) != groupRoutesBefore[i] || !logicalLensEligible(*route);
@@ -3216,7 +3230,10 @@ struct NativeCameraController::Impl final : CameraEventSink {
             logicalStart && std::any_of(group.begin(), group.end(), [](const auto& g) { return !g.window; });
         if (groupReaderRefused) destroyGroupWindows();  // camera 0 with this lens alone: switches take the usual path
         lock.lock();
-        if (groupReaderRefused) diag("CAMERA_LOGICAL_GROUP_REFUSED lens=" + route.lensId + " reason=reader");
+        if (groupReaderRefused) {
+            diag("CAMERA_LOGICAL_GROUP_REFUSED lens=" + route.lensId + " reason=reader");
+            logicalRouteFailed = true;  // audit 12: the next start goes direct (a lone camera 0 escapes its guards)
+        }
         if (!active || shutDown || setupGeneration != deviceSession->generation()) {
             lock.unlock();
             if (window && callbacks.destroyRawWindow) callbacks.destroyRawWindow(setupGeneration);
@@ -3339,7 +3356,7 @@ struct NativeCameraController::Impl final : CameraEventSink {
         companionDetachGeneration.store(companionDetachAfterStart ? deviceSession->generation() : 0,
                                         std::memory_order_release);
         diag("CAMERA_START_DONE generation=" + std::to_string(deviceSession->generation()));
-        if (deviceSession->grouped()) {
+        if (deviceSession->grouped() || (activeRoute && activeRoute->logicalGroup)) {
             logicalWatchUntilMs = monotonicMs() + 2500 + std::min<int64_t>(manualFrameMsFor(control) * 4, 4000);
             logicalWatchGeneration.store(deviceSession->generation(), std::memory_order_release);
         } else {
@@ -4912,7 +4929,8 @@ struct NativeCameraController::Impl final : CameraEventSink {
         if (const auto watched = logicalWatchGeneration.load(std::memory_order_acquire);
             watched != 0 && nowMs > logicalWatchUntilMs && active && !starting && !shutDown) {
             logicalWatchGeneration.store(0, std::memory_order_release);
-            if (watched == deviceSession->generation() && deviceSession->grouped()) {
+            if (watched == deviceSession->generation() &&
+                (deviceSession->grouped() || (activeRoute && activeRoute->logicalGroup))) {
                 logicalRouteFailed = true;
                 diag("CAMERA_LOGICAL_FALLBACK lens=" + lensId + " reason=no_first_frame");
                 restartCurrentLensLocked(lock, "CAMERA_LOGICAL_NO_FIRST_FRAME");
