@@ -220,7 +220,10 @@ class MainActivity : ComponentActivity() {
                 val left = stockZoomResetLens ?: return@collect
                 if (lens != left) {
                     stockZoomResetLens = null
-                    com.rawr.camera.settings.model.DigitalZoomSettings.set(left, 1f)
+                    // Only the switch it waited for (a burst lasts seconds): a lens change much later is another one
+                    // (Dec 23 audit: a refused switch left it set, and any later change reset that optic to 1x).
+                    if (android.os.SystemClock.uptimeMillis() - stockZoomResetAt < STOCK_ZOOM_RESET_WINDOW_MS)
+                        com.rawr.camera.settings.model.DigitalZoomSettings.set(left, 1f)
                 }
             }
         }
@@ -951,6 +954,7 @@ class MainActivity : ComponentActivity() {
     }
     private var stockZoomSwitchTo: String? = null
     private var stockZoomResetLens: String? = null  // the optic to set back to 1x once a deferred switch is taken
+    private var stockZoomResetAt = 0L
     private var stockZoomSwitchAt = 0L
     private var stockZoomPrewarm: String? = null
     private var stockZoomPrewarmAt = 0L
@@ -1119,7 +1123,10 @@ class MainActivity : ComponentActivity() {
                 // Not taken yet (deferred while a burst runs, or refused): the lever keeps driving the lens in use,
                 // and the one left goes back to 1x when the switch does happen (collector above).
                 stockZoomSwitchTo = null
-                if (digital) stockZoomResetLens = current.lens.id
+                if (digital) {
+                    stockZoomResetLens = current.lens.id
+                    stockZoomResetAt = now
+                }
             }
         } else if (!switching) {
             stockZoomSwitchTo = null
@@ -1340,6 +1347,7 @@ class MainActivity : ComponentActivity() {
         const val STOCK_ZOOM_CLICK = 1.06
         // Parked lenses stop after this long without a touch or a zoom (not while recording).
         const val PARKED_IDLE_MS = 20_000L
+        const val STOCK_ZOOM_RESET_WINDOW_MS = 10_000L
         const val PARKED_IDLE_LENS = "-idle"  // native NativeCameraController.prewarmLens: stop the parked lenses
         const val EXTRA_CAMERA_ROUTE = "camera_route"
         const val EXTRA_DIAGNOSTIC_MODE = "diagnostic_mode"

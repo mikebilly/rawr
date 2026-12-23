@@ -51,6 +51,7 @@ struct DigitalZoomHold {
     std::atomic<std::int64_t> sinceNs{0};
     std::atomic<std::uint32_t> taps{0};
     std::atomic<float> settingAtTap[8]{};
+    std::mutex mutex;  // hold vs release (one per tap or switch; never on the frame path)
 };
 inline DigitalZoomHold& digitalZoomHold() {
     static DigitalZoomHold hold;
@@ -65,6 +66,7 @@ inline float currentDigitalZoom();
 inline std::uint32_t digitalZoomHoldTaps() { return digitalZoomHold().taps.load(std::memory_order_acquire); }
 inline void holdDigitalZoom() {
     auto& h = digitalZoomHold();
+    std::lock_guard<std::mutex> guard(h.mutex);
     const float z = currentDigitalZoom();  // the held one while held
     const std::uint32_t tap = h.taps.load(std::memory_order_relaxed) + 1;
     h.settingAtTap[tap & 7u].store(digitalZoomSetting().load(std::memory_order_relaxed), std::memory_order_relaxed);
@@ -75,6 +77,7 @@ inline void holdDigitalZoom() {
 // tap: digitalZoomHoldTaps() as the switch began.
 inline void releaseDigitalZoomHold(std::uint32_t tap) {
     auto& h = digitalZoomHold();
+    std::lock_guard<std::mutex> guard(h.mutex);
     const std::uint32_t now = h.taps.load(std::memory_order_acquire);
     if (now != tap && now - tap < 8u) {
         if (h.zoom.load(std::memory_order_acquire) > 0.0f) {

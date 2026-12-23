@@ -2,6 +2,7 @@
 #include "camera/CameraRequestCadence.h"
 #include "camera/NativeCameraController.h"
 #include "camera/SessionIdle.h"
+#include "camera/StillLeases.h"
 #include "camera/JavaCameraDriver.h"
 #include "capture/BurstLimits.h"
 #include "capture/multiframe/MergeExposure.h"
@@ -223,7 +224,8 @@ struct NativeCameraController::Impl final : CameraEventSink {
     static bool closesFirst(const std::string& lens) { return lens.rfind("Tele", 0) == 0; }
     // A capture or its preparation under way: no lens restarts for power (CAMERA_PARKED_IDLE / _SWAP).
     bool captureBusyLocked() {
-        return fullSizeSequence.busy() || control.flashSequence || flashFrameTag.load(std::memory_order_relaxed) != 0 ||
+        return stillCapturesInFlight().load(std::memory_order_relaxed) != 0 || fullSizeSequence.busy() ||
+               control.flashSequence || flashFrameTag.load(std::memory_order_relaxed) != 0 ||
                longExposureTag.load(std::memory_order_relaxed) != 0 || photoSessionBusyLocked() || deviceSession->photoSessionOpen() ||
                deviceSession->viewfinderSessionDown() || deviceSession->monitorConfigured() || fullSizeRestorePending ||
                fullSizeRestoreInProgress || retainFullSizeFocus || preparingFocus;
@@ -4004,6 +4006,17 @@ struct NativeCameraController::Impl final : CameraEventSink {
     }
     void tickControls(int64_t nowMs) {
         std::unique_lock<std::mutex> lock(mutex);
+        // Rawr 17U fork (Dec 23 audit): a long exposure on the repeating session clears its tag only on its last
+        // paired frame; one frame the pairer dropped left it set for good, and captureBusyLocked() with it (nothing
+        // parked, no idle stop, a pending range restart never ran: controls frozen). It expires 3 s past its hold.
+        if (const int64_t submit = longExposureSubmitMs.load(std::memory_order_relaxed);
+            longExposureTag.load(std::memory_order_relaxed) != 0 && submit >= 0 && !fullSizeSequence.busy() &&
+            monotonicMs() - submit > longExposureTotalMs.load(std::memory_order_relaxed) + 3000) {
+            diag("CAMERA_LONG_EXPOSURE_EXPIRED tag=" + std::to_string(longExposureTag.load(std::memory_order_relaxed)));
+            longExposureTag.store(0, std::memory_order_relaxed);
+            longExposureStartMs.store(-1, std::memory_order_relaxed);
+            longExposureSubmitMs.store(-1, std::memory_order_relaxed);
+        }
         if (fpsRestartPending && !captureBusyLocked() && !standbySession && !retiringSession &&
             !cadencePolicy.recording() && monotonicMs() - lastParkedReadyMs >= kParkedMinAgeMs) {
             fpsRestartPending = false;

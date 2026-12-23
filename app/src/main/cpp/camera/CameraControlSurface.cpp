@@ -6,6 +6,7 @@
 #include "camera/CameraControlSerialization.h"
 #include "camera/CameraProfileJson.h"
 #include "camera/NativeCameraController.h"
+#include "camera/StillLeases.h"
 #include "diagnostics/logging/NativeLog.h"
 #include "diagnostics/logging/RuntimeTraceRecorder.h"
 
@@ -68,6 +69,7 @@ void CameraControlSurface::setStillCaptureInFlight(bool begin) {
         while (count > 0 && !stillLeases_.compare_exchange_weak(count, count - 1, std::memory_order_relaxed)) {
         }
     }
+    stillCapturesInFlight().store(stillLeases_.load(std::memory_order_relaxed), std::memory_order_relaxed);
 }
 bool CameraControlSurface::canRecoverStills() const {
     return foregroundDesired_.load(std::memory_order_relaxed) && surfaceReady_.load(std::memory_order_relaxed);
