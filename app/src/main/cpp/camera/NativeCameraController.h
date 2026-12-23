@@ -34,6 +34,10 @@ struct PreviewCallbacks {
     // Parked lens: the reader a switch left behind (its frames still dropped) is the standby again, to be configured
     // and promoted as one; false when it is not that reader.
     std::function<bool(uint64_t)> unparkRawWindow;
+    // Rawr 17U fork (Dec 23), RAW-less parking (debug.rawr.rawless_park): the RAW frames that have reached this
+    // generation's reader while it was not the viewfinder's (0 when none yet). Lock-free: called with the controller's
+    // lock held, to see a parked lens's RAW come back before the swap.
+    std::function<uint64_t(uint64_t)> heldRawFrames;
     // Full-size still reader of a LensRoute::photoStream route (same
     // generation lifecycle as the RAW window).
     std::function<ANativeWindow*(uint64_t, uint32_t, uint32_t, geometry::RawPixelFormat)> createCaptureWindow;

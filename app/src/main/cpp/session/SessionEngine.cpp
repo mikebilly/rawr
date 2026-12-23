@@ -289,6 +289,13 @@ SessionEngine::SessionEngine(std::string filesDir) : filesDir_(std::move(filesDi
              otherSlotOf(generation));
         return true;
     };
+    callbacks.heldRawFrames = [this](uint64_t generation) -> uint64_t {
+        // No mu_: the controller calls this with its own lock held.
+        for (int i = 0; i < kRawSlots; ++i)
+            if (generation != 0 && heldFrameGeneration_[i].load(std::memory_order_acquire) == generation)
+                return heldFrameCount_[i].load(std::memory_order_acquire);
+        return 0;
+    };
     callbacks.promoteStandbyRawWindow = [this](uint64_t generation) {
         std::lock_guard<std::mutex> lock(mu_);
         const int next = otherSlotOf(generation);
@@ -771,6 +778,12 @@ void SessionEngine::enqueueRawFrame(imaging::AcquiredRawFrame frame) { ingressQu
 // straight back to the camera; the viewfinder's go on as before.
 void SessionEngine::onRawIngressFrame(int slot, imaging::AcquiredRawFrame frame) {
     if (frameIngressSlot_.load(std::memory_order_acquire) != slot) {
+        // RAW-less parking: the controller watches a parked lens's RAW come back here before it swaps the lens in.
+        if (heldFrameGeneration_[slot].load(std::memory_order_relaxed) != frame.generation) {
+            heldFrameCount_[slot].store(0, std::memory_order_relaxed);
+            heldFrameGeneration_[slot].store(frame.generation, std::memory_order_release);
+        }
+        heldFrameCount_[slot].fetch_add(1, std::memory_order_release);
         if (frame.acquireFenceFd >= 0) close(frame.acquireFenceFd);
         if (frame.image) AImage_delete(frame.image);
         return;

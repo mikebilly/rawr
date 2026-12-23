@@ -167,6 +167,8 @@ struct NativeCameraController::Impl final : CameraEventSink {
         // The frame-rate range its request carries: back in use with another one, it is not resent beside a streaming
         // lens (the usual switch instead).
         std::optional<std::array<int32_t, 2>> fpsRange;
+        // RAW-less parking: its request targets only the companion (CameraDeviceSession::setRawTargeted).
+        bool rawless = false;
     };
     std::vector<std::unique_ptr<ParkedLens>> parked;
     std::optional<double> opticalZoomCode;  // the tele's optics position, for every session of it
@@ -175,9 +177,44 @@ struct NativeCameraController::Impl final : CameraEventSink {
     // lens parks in Video (at 30 fps too: ~0.75 GB/s of RAW each), the neighbour the zoom moves toward (MainActivity).
     // Not tied to recording itself: the limit changing at REC would trim, and a trim restarts the lens in use.
     // Dec 23 audit: none while the front camera runs as PIP / DUAL (opened from Java, invisible to the close rules).
-    size_t maxParked() const {
+    // Rawr 17U fork (Dec 23): RAW-less parking (`adb shell setprop debug.rawr.rawless_park 1`; off by default, see
+    // tmp/audit7/rawless-park.md). A parked lens keeps its session, its 3A and its frame-rate range, but its repeating
+    // request targets only the companion (a ~320x240 YUV stream every plain lens's session then carries), so no full
+    // RAW frame is written while it waits (~1.5 GB/s each at 4K60). The swap puts RAW back first and waits for its
+    // first frame (unparkSwitchLocked). With it, Video keeps two lenses parked: 0.6x, 1x and Tele all switch by swap.
+    // candidateRawless: whether the lens about to park can go RAW-less (default: the limit as it stands).
+    static bool rawlessParkEnabled() { return systemProperty("debug.rawr.rawless_park") == "1"; }
+    bool allParkedRawless() const {
+        for (const auto& p : parked)
+            if (!p->rawless) return false;
+        return true;
+    }
+    size_t maxParked(bool candidateRawless = true) const {
         if (rawrcam::video::pip::enabled()) return 0;
-        return lensSwitchMode() >= 3 && !cadencePolicy.videoMode() ? 2 : 1;
+        if (!cadencePolicy.videoMode()) return lensSwitchMode() >= 3 ? 2 : 1;
+        return lensSwitchMode() >= 3 && rawlessParkEnabled() && candidateRawless && allParkedRawless() ? 2 : 1;
+    }
+    // A lens that has just parked: RAW off its request (RAW-less parking), or paused and set aside if that fails
+    // while the limit counted on it (two RAW lenses parked in Video are what overheated the 17U).
+    void parkRawlessLocked(ParkedLens& p) {
+        if (!rawlessParkEnabled() || !p.session) return;
+        const auto diagFn = [this](const std::string& line) { diag(line); };
+        p.rawless = p.session->canParkRawless() && p.session->setRawTargeted(false, diagFn);
+        if (p.rawless || parked.size() <= maxParked(false)) return;
+        diag("CAMERA_PARKED_RAWLESS_FAILED lens=" + p.lens + " action=pause");
+        (void)p.session->stopRepeating(diagFn);
+        p.failed = true;  // the next switch or restart closes it
+    }
+    // The routes a seamless switch takes (overlapLensSwitchLocked).
+    static bool overlapPlainRoute(const LensRoute& r) {
+        return r.physicalCameraId.empty() && !r.photoStream && !r.separatePhotoSession && r.vendorGate.empty() &&
+               !r.lofic && !r.auxJpegSize && !r.rawBufferUsage && r.rawBufferCount == 0 && !r.highResLive &&
+               effectiveCameraApi(r) != CameraApi::Java;
+    }
+    // RAW-less parking needs the companion in every plain lens's session (the 17U, a verified model, streams RAW alone):
+    // the lens in use only targets it on its first frame (detached after, CAMERA_COMPANION_TARGET_DETACHED).
+    bool parkCompanionWanted(const LensRoute& route) const {
+        return rawlessParkEnabled() && lensSwitchMode() >= 2 && overlapPlainRoute(route);
     }
     // Rawr 17U fork (Dec 22): on the 17U the tele's pipeline runs Xiaomi's scene segmentation (CamX TrackerNode,
     // libLMSceneSeg_SOT), and another camera closing while the tele was open crashed the provider there (SIGSEGV, 4 of
@@ -457,6 +494,9 @@ struct NativeCameraController::Impl final : CameraEventSink {
     static constexpr int kOverlapWarmResults = 3;
     static constexpr std::chrono::milliseconds kOverlapSettleWait{350};
     static constexpr std::chrono::milliseconds kOverlapMaxWait{1200};
+    // RAW-less parking: the longest a swap waits for a parked lens's RAW to come back (~4-7 frames: 70-120 ms at
+    // 60 fps, 130-230 ms at 30); past it the swap goes on (the viewfinder then waits for that lens's first frame).
+    static constexpr std::chrono::milliseconds kRearmMaxWait{300};
     // prewarmOnly: the next lens is brought up and parked, not swapped in (prewarmLens: the zoom nears it).
     // swapParked: a prewarm from the zoom nearing this lens (MainActivity sends it with a '+'): in Video, where one
     // lens parks, it may replace the parked one.
@@ -492,11 +532,7 @@ struct NativeCameraController::Impl final : CameraEventSink {
         const auto from = routeForLens(profile, lensId);
         auto to = routeForLens(profile, value);
         if (!from || !to) return skip("route");
-        const auto plain = [](const LensRoute& r) {
-            return r.physicalCameraId.empty() && !r.photoStream && !r.separatePhotoSession && r.vendorGate.empty() &&
-                   !r.lofic && !r.auxJpegSize && !r.rawBufferUsage && r.rawBufferCount == 0 && !r.highResLive &&
-                   effectiveCameraApi(r) != CameraApi::Java;
-        };
+        const auto plain = [](const LensRoute& r) { return overlapPlainRoute(r); };
         (void)applyCameraApiOverride(*to, systemProperty("debug.rawr.camera_api"));
         if (!plain(*from) || !plain(*to)) return skip("lens_mode");
         if (from->cameraId.empty() || to->cameraId.empty() || from->cameraId == to->cameraId)
@@ -560,7 +596,8 @@ struct NativeCameraController::Impl final : CameraEventSink {
         const CameraWorkarounds workarounds = effectiveWorkarounds(route);
         const std::string companionOverride = systemProperty("debug.rawr.companion_stream");
         const std::string companionRouteKey = route.cameraId + '/' + route.physicalCameraId;
-        const bool companionByRule = !route.disableCompanion && companionOverride != "0" && !builtInMatch.verified &&
+        const bool companionByRule = !route.disableCompanion && companionOverride != "0" &&
+                                     (!builtInMatch.verified || parkCompanionWanted(route)) &&
                                      !workarounds.noAutoCompanion;
         const std::string ladderKey = route.lensId + '|' + describeRoute(route);
         const SessionRecipe recipe = resolveSessionRecipe(
@@ -594,6 +631,9 @@ struct NativeCameraController::Impl final : CameraEventSink {
             return false;
         };
         if (recipe.lofic || recipe.auxJpeg || !recipe.gate.empty()) return abandon("recipe");
+        // RAW-less parking: Video's second parked lens only if this one can go RAW-less too (it has a companion).
+        if (prewarmOnly && parked.size() >= maxParked(rawlessParkEnabled() && recipe.companion.has_value()))
+            return abandon("parked_full_raw");
 
         lock.unlock();
         window = callbacks.createStandbyRawWindow(standbyGeneration, route.stream.width, route.stream.height,
@@ -644,10 +684,13 @@ struct NativeCameraController::Impl final : CameraEventSink {
             p->fpsRange = fpsRangeFor(nextControl);
             parked.push_back(std::move(p));
             standbySession = nullptr;
+            // Warmed up with RAW (its 3A settled as it will be used); parked, the companion alone.
+            parkRawlessLocked(*parked.back());
             publishProfileLocked();  // the lens in use's again
             lastParkedReadyMs = monotonicMs();
             diag("CAMERA_PREWARM_DONE lens=" + value + " openMs=" + std::to_string(opened - t0) + " configureMs=" +
-                 std::to_string(configuredAt - opened) + " warmMs=" + std::to_string(warmAt - configuredAt));
+                 std::to_string(configuredAt - opened) + " warmMs=" + std::to_string(warmAt - configuredAt) +
+                 " rawless=" + (parkedLens(value) && parkedLens(value)->rawless ? "1" : "0"));
             return true;
         }
 
@@ -762,7 +805,10 @@ struct NativeCameraController::Impl final : CameraEventSink {
         if (promoted && (in.resubmit || zoomApplied) && lensId == in.lens) (void)submitRepeatingLocked();
 
         // The old lens: parked beside this one, or closed behind it (its frames are dropped as stale).
-        const bool park = promoted && oldRoute && !shutDown && parked.size() < maxParked() && lensSwitchMode() >= 2;
+        // RAW-less parking: Video's second parked lens only if the old one can go RAW-less (its session has a companion).
+        const bool oldRawless = rawlessParkEnabled() && old->canParkRawless();
+        const bool park =
+            promoted && oldRoute && !shutDown && parked.size() < maxParked(oldRawless) && lensSwitchMode() >= 2;
         if (park) {
             auto p = std::make_unique<ParkedLens>();
             p->session = std::move(old);
@@ -779,6 +825,8 @@ struct NativeCameraController::Impl final : CameraEventSink {
             // The lens now in use (just opened, or unparked) runs beside the parked one from here: a range restart
             // waits as after a prewarm (kParkedMinAgeMs).
             lastParkedReadyMs = monotonicMs();
+            // Its request as it was (controls, range), RAW off: its frames were dropped from the promote anyway.
+            parkRawlessLocked(*parked.back());
         } else if (!closesFirst(in.fromLens) && teleOpenBesideLocked()) {
             setAsideForRestartLocked(std::move(old), std::move(oldRequests), in.fromLens, oldRoute);
             retiringSession = nullptr;
@@ -791,7 +839,7 @@ struct NativeCameraController::Impl final : CameraEventSink {
         diag("CAMERA_OVERLAP_SWITCH_DONE from=" + in.fromLens + " to=" + in.lens + " generation=" +
              std::to_string(newGeneration) + in.timing + " swapMs=" + std::to_string(swappedAt - swapStart) +
              " oldCloseMs=" + std::to_string(monotonicMs() - swappedAt) + " promoted=" + (promoted ? "1" : "0") +
-             " parked=" + (park ? "1" : "0"));
+             " parked=" + (park ? (parked.back()->rawless ? "rawless" : "1") : "0"));
         if (promoted && !restartPending) return true;
         if (promoted) {
             restartCurrentLensLocked(lock, "CAMERA_OVERLAP_RESTART");
@@ -825,6 +873,50 @@ struct NativeCameraController::Impl final : CameraEventSink {
             parked.push_back(std::move(p));
             return false;  // the usual switch, which closes the parked lenses first
         }
+        // RAW-less parking: RAW back on its request first (the same request, targets only: no range change), and the
+        // swap waits for its first RAW frame, the lens in use on screen meanwhile. Swapped at once, the viewfinder and
+        // the recording would wait out the camera's pipeline (~4-7 frames) with no frame. Before control becomes the
+        // incoming lens's: the lock is let go here, and anything submitting meanwhile must send the lens in use's.
+        const auto diagFn = [this](const std::string& line) { diag(line); };
+        std::string rearmTiming;
+        if (p->rawless) {
+            const int64_t r0 = monotonicMs();
+            const uint64_t heldBefore = callbacks.heldRawFrames ? callbacks.heldRawFrames(generation) : 0;
+            if (!p->session->setRawTargeted(true, diagFn)) {
+                diag("CAMERA_UNPARK_REFUSED lens=" + value + " reason=raw_target");
+                p->failed = true;  // its request is unknown now: the usual switch closes it
+                parked.push_back(std::move(p));
+                return false;
+            }
+            p->rawless = false;
+            CameraDeviceSession* const rearming = p->session.get();
+            standbySession = rearming;  // a device failure (cameraDeviceFailed) and its results reach it as a standby's
+            standbyFailed = false;
+            standbyResults = 0;
+            const auto stillCurrent = [&] {
+                return active && !shutDown && lensId == fromLens && standbySession == rearming && !standbyFailed;
+            };
+            const auto rawBack = [&] {
+                return callbacks.heldRawFrames && callbacks.heldRawFrames(generation) > heldBefore;
+            };
+            const auto deadline = std::chrono::steady_clock::now() + kRearmMaxWait;
+            while (stillCurrent() && !rawBack() && std::chrono::steady_clock::now() < deadline)
+                captureChanged.wait_for(lock, std::chrono::milliseconds(4));  // results wake it; frames are polled
+            const bool back = rawBack();
+            const bool current = stillCurrent();
+            const int rearmResults = standbyResults;
+            if (standbySession == rearming) standbySession = nullptr;
+            if (!current) {
+                diag("CAMERA_UNPARK_REFUSED lens=" + value + " reason=rearm_superseded failed=" +
+                     (standbyFailed ? "1" : "0"));
+                p->failed = true;
+                p->deviceFailed = standbyFailed;
+                parked.push_back(std::move(p));
+                return false;
+            }
+            rearmTiming = " rearmMs=" + std::to_string(monotonicMs() - r0) + " rawBack=" + (back ? "1" : "0") +
+                          " rearmResults=" + std::to_string(rearmResults);
+        }
         const bool outRawrAe = control.rawrAeActive;
         const int64_t outExposure = control.rawrAeExposureTimeNs;
         const int32_t outSensitivity = control.rawrAeSensitivity;
@@ -855,6 +947,7 @@ struct NativeCameraController::Impl final : CameraEventSink {
             halIsoPriority = outHalIso;
             cadencePolicy = outCadence;
             parked.push_back(std::move(p));  // its reader stays marked: the usual switch frees it with the lens
+            if (!rearmTiming.empty()) parkRawlessLocked(*parked.back());  // RAW off again until the usual switch
             return false;
         }
         SwapIn in;
@@ -877,7 +970,7 @@ struct NativeCameraController::Impl final : CameraEventSink {
         in.lens = value;
         in.fromLens = fromLens;
         in.resubmit = true;
-        in.timing = " unparked=1 prepareMs=" + std::to_string(monotonicMs() - t0);
+        in.timing = " unparked=1 prepareMs=" + std::to_string(monotonicMs() - t0) + rearmTiming;
         return swapInLocked(lock, std::move(in));
     }
 
@@ -2286,8 +2379,10 @@ struct NativeCameraController::Impl final : CameraEventSink {
         // require it. Other recipes can explicitly opt out.
         // The companion the unverified-device rule adds may be dropped by the
         // start ladder; a forced one (override, capture-stream route) may not.
+        // RAW-less parking needs it on every plain lens, verified models too (parkCompanionWanted).
         const bool companionByRule = !route.disableCompanion && companionOverride != "0" &&
-                                     !builtInMatch.verified && !workarounds.noAutoCompanion;
+                                     (!builtInMatch.verified || parkCompanionWanted(route)) &&
+                                     !workarounds.noAutoCompanion;
         const bool ladderEligible = CameraStartLadder::eligible(companionByRule, route.photoStream.has_value(),
                                                                 route.companionSize.has_value(), companionOverride == "1");
         const std::string ladderKey = route.lensId + '|' + describeRoute(route);

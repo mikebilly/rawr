@@ -299,7 +299,10 @@ class MainActivity : ComponentActivity() {
                         }
                         val fits = !recording || optics.size <= 1
                         val others = optics.filter { it.lens.id != state.selectedLensId && (fits || stockZoomFits(it.lens.id)) }
-                        val wanted = if (state.captureMode != CaptureMode.Video || others.size <= 1) others else {
+                        // RAW-less parking (debug.rawr.rawless_park 1): parked lenses write no RAW, so Video keeps
+                        // both other lenses too (native maxParked allows it only when each can go RAW-less).
+                        val rawlessPark = com.rawr.camera.integration.SystemPropertiesUtil.get("debug.rawr.rawless_park") == "1"
+                        val wanted = if (state.captureMode != CaptureMode.Video || others.size <= 1 || rawlessPark) others else {
                             val at = optics.indexOfFirst { it.lens.id == state.selectedLensId }
                             val toward = optics.getOrNull(at + stockZoomDirection)?.takeIf { it in others }
                                 ?: optics.getOrNull(at - stockZoomDirection)?.takeIf { it in others }

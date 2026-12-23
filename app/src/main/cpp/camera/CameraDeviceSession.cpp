@@ -118,6 +118,7 @@ void CameraDeviceSession::releaseRequestOutputs(bool orphan) noexcept {
         companionReader_ = nullptr;
         companionWindow_ = nullptr;
         companionTargeted_ = false;
+        rawUntargeted_ = parkCompanionAdded_ = false;
         companionFromProfile_ = false;
         auxJpegReader_ = nullptr;
     monitorConfigured_ = monitorTargeted_ = false;
@@ -138,6 +139,7 @@ void CameraDeviceSession::releaseRequestOutputs(bool orphan) noexcept {
     stillKeys_.clear();
     companionWindow_ = nullptr;
     companionTargeted_ = false;
+    rawUntargeted_ = parkCompanionAdded_ = false;
     monitorConfigured_ = monitorTargeted_ = false;
     if (companionReader_) AImageReader_delete(companionReader_);
     companionReader_ = nullptr;
@@ -776,6 +778,72 @@ bool CameraDeviceSession::detachCompanionTarget(const Diagnostic& diag) {
     companionTargeted_ = false;
     return true;
 }
+// Rawr 17U fork (Dec 23), RAW-less parking. Only the targets change: the request object keeps the controls and the
+// frame-rate range it was last sent with (a range change beside another streaming camera crashed the 17U's provider).
+// The companion is added before RAW goes, so the request never has no target; on failure the targets are put back.
+bool CameraDeviceSession::setRawTargeted(bool targeted, const Diagnostic& diag) {
+    if (!session_ || !request_ || !rawWindow_) return false;
+    if (targeted == !rawUntargeted_) return true;
+    if (!targeted && !canParkRawless()) return false;
+    RequestStatus s = ACAMERA_OK;
+    bool companionAdded = false, companionRemoved = false;
+    const auto undo = [&] {
+        if (targeted) {
+            (void)request_->removeTarget(rawWindow_);
+            if (companionRemoved) (void)request_->addTarget(companionWindow_);
+        } else {
+            (void)request_->addTarget(rawWindow_);
+            if (companionAdded) (void)request_->removeTarget(companionWindow_);
+        }
+    };
+    const auto fail = [&](const char* stage) {
+        diag(std::string("CAMERA_PARK_RAW_TARGET targeted=") + (targeted ? "1" : "0") + " stage=" + stage +
+             " status=" + statusText(s) + " generation=" + std::to_string(generation_));
+        return false;
+    };
+    if (targeted) {
+        s = request_->addTarget(rawWindow_);
+        if (!ok(s)) return fail("add_raw");
+        if (parkCompanionAdded_ && companionWindow_) {
+            s = request_->removeTarget(companionWindow_);
+            if (!ok(s)) {
+                (void)request_->removeTarget(rawWindow_);
+                return fail("remove_companion");
+            }
+            companionRemoved = true;
+        }
+    } else {
+        if (!companionTargeted_) {
+            s = request_->addTarget(companionWindow_);
+            if (!ok(s)) return fail("add_companion");
+            companionAdded = true;
+        }
+        s = request_->removeTarget(rawWindow_);
+        if (!ok(s)) {
+            if (companionAdded) (void)request_->removeTarget(companionWindow_);
+            return fail("remove_raw");
+        }
+    }
+    int sequenceId = 0;
+    s = session_->setRepeating(*request_, &sequenceId);
+    if (!ok(s)) {
+        undo();
+        return fail("repeating");
+    }
+    rawUntargeted_ = !targeted;
+    if (companionAdded) {
+        companionTargeted_ = true;
+        parkCompanionAdded_ = true;
+    }
+    if (companionRemoved) {
+        companionTargeted_ = false;
+        parkCompanionAdded_ = false;
+    }
+    diag(std::string("CAMERA_PARK_RAW_TARGET targeted=") + (targeted ? "1" : "0") + " status=0 companion=" +
+         (companionTargeted_ ? "1" : "0") + " generation=" + std::to_string(generation_) +
+         " sequenceId=" + std::to_string(sequenceId));
+    return true;
+}
 bool CameraDeviceSession::setMonitorTargeted(bool targeted, const Diagnostic& diag) {
     if (!monitorConfigured_ || !monitorWindow_ || !request_ || monitorTargeted_ == targeted) return false;
     const RequestStatus s = targeted ? request_->addTarget(monitorWindow_) : request_->removeTarget(monitorWindow_);
@@ -866,6 +934,7 @@ bool CameraDeviceSession::createSession(ANativeWindow* window, const std::option
     rawWindow_ = window;
     companionFacts_.reset();
     companionDetachable_ = false;
+    rawUntargeted_ = parkCompanionAdded_ = false;  // a new request_ below targets RAW
     stillGate_ = recipe.gate;
 
     if (!device_ || !rawWindow_) {

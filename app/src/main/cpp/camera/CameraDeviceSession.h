@@ -134,6 +134,16 @@ class CameraDeviceSession final {
     // Removes the companion target from the repeating request; the stream stays
     // configured. True when a target was removed (resubmit to apply).
     bool detachCompanionTarget(const Diagnostic&);
+    // Rawr 17U fork (Dec 23), RAW-less parking: a parked lens's repeating request targets only the companion (the
+    // small YUV stream, configured already), so the lens keeps its session, its 3A and its frame-rate range while no
+    // full RAW frame is written. The same request object is sent again with the targets changed and nothing else
+    // (no control, no range): setRawTargeted(true) puts RAW back (and takes off a companion it added).
+    bool canParkRawless() const noexcept {
+        return session_ && request_ && rawWindow_ && companionWindow_ && !monitorConfigured_ && !loficVideoWindow_ &&
+               !captureConfigured_;
+    }
+    bool rawTargeted() const noexcept { return !rawUntargeted_; }
+    bool setRawTargeted(bool targeted, const Diagnostic&);
     // Integer value of a vendor result tag, looked up by name once per open
     // camera; nullopt when the camera or this result lacks it.
     std::optional<int64_t> vendorResultValue(const ACameraMetadata* result, const std::string& name);
@@ -215,6 +225,9 @@ class CameraDeviceSession final {
     AImageReader* companionReader_ = nullptr;
     ANativeWindow* companionWindow_ = nullptr;  // set once the companion is part of the session
     bool companionTargeted_ = false;
+    // RAW-less parking (setRawTargeted): RAW taken off the repeating request; the companion added for it.
+    bool rawUntargeted_ = false;
+    bool parkCompanionAdded_ = false;
     // What addCompanionStream configured, for the session recipe log line.
     std::optional<SessionRecipeFacts::Companion> companionFacts_;
     // The lens profile's companion: also targeted by full-size stills.
