@@ -396,9 +396,24 @@ void FrameSubmitCoordinator::trimPairer() {
     const bool firstPairPending = firstPairGeneration_.load(std::memory_order_relaxed) != config_.generation;
     const bool late = packed14_.load(std::memory_order_relaxed) || lateResults_.load(std::memory_order_relaxed) ||
                       firstPairPending;
+    // Audit 12 (frame loss): while recording, a RAW whose result is more than a frame late was evicted (~0.3-0.4% of a
+    // 4K60 take). `adb shell setprop debug.rawr.video_pairer 2` lets two wait while recording (it takes the readers'
+    // last spare image); default off until a phone test shows it doesn't starve the camera instead.
+    static std::atomic<int64_t> pairerPropAtMs{-1};
+    static std::atomic<int> pairerPropValue{0};
+    if (const int64_t nowMs = std::chrono::duration_cast<std::chrono::milliseconds>(
+                                  std::chrono::steady_clock::now().time_since_epoch())
+                                  .count();
+        nowMs - pairerPropAtMs.load(std::memory_order_relaxed) > 2000) {
+        char value[PROP_VALUE_MAX] = {};
+        __system_property_get("debug.rawr.video_pairer", value);
+        pairerPropValue.store(value[0] == '2' ? 2 : 0, std::memory_order_relaxed);
+        pairerPropAtMs.store(nowMs, std::memory_order_relaxed);
+    }
+    const size_t videoPairer = videoActive() && pairerPropValue.load(std::memory_order_relaxed) == 2 ? 2 : 0;
     const size_t maxImages = capturePort_.fullSizeStillPending() ? kMaxPairerImagesFullSize
                              : late ? kMaxPairerImagesLofic
-                                    : kMaxPairerImages;
+                                    : std::max(kMaxPairerImages, videoPairer);
     const uint64_t dropped = framePairer_->trim(maxImages, kMaxPairerMetadata);
     performanceTracker_.recordDropped(dropped);
     if (videoActive()) videoDropReasons_.pairer += dropped;
