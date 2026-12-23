@@ -93,6 +93,7 @@ struct LensZoomTable {
     std::mutex mutex;
     std::vector<LensZoom> lenses;
     std::string shown[2];  // per reader (Viewfinder, Video): the lens of its last frame
+    std::string active;    // the lens in use (the controller's): its stills take its zoom
     int logFrames[2]{};
 };
 inline LensZoomTable& lensZoomTable() {
@@ -207,6 +208,27 @@ inline void releaseDigitalZoomHold(std::uint32_t tap) {
         return;
     }
     if (h.zoom.exchange(0.0f, std::memory_order_acq_rel) > 0.0f) snapDigitalZoom();
+}
+// The lens in use, as the controller names it at each start and switch (audit 11).
+inline void setDigitalZoomActiveLens(const std::string& lens) {
+    auto& t = lensZoomTable();
+    std::lock_guard<std::mutex> guard(t.mutex);
+    t.active = lens;
+}
+inline float currentDigitalZoom();
+// A still's crop: the lens in use's zoom. Its frames are that lens's even in the frame between a swap and that lens's
+// first drawn frame, where the last drawn lens is still the old one (audit 11: a tele still cropped x3.2).
+inline float stillDigitalZoom() {
+    if (zoomPerLens()) {
+        std::string lens;
+        {
+            auto& t = lensZoomTable();
+            std::lock_guard<std::mutex> guard(t.mutex);
+            lens = t.active;
+        }
+        if (!lens.empty()) return digitalZoomForLens(lens, ZoomReader::Peek);
+    }
+    return currentDigitalZoom();
 }
 inline float currentDigitalZoom() {
     // Per lens: the zoom of the lens the viewfinder (else the recording) last drew - stills, DNG / JPEG, the

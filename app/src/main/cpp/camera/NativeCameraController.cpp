@@ -1839,6 +1839,7 @@ struct NativeCameraController::Impl final : CameraEventSink {
     }
 
     void publishProfileLocked() {
+        setDigitalZoomActiveLens(lensId);  // stills take the lens in use's zoom (audit 11)
         const std::string sizesKey = profile.id + "#" + std::to_string(profile.lenses.size());
         if (sizesKey != rawSizesKey) {
             std::map<std::string, std::pair<uint32_t, uint32_t>> sizes;
@@ -3715,7 +3716,9 @@ struct NativeCameraController::Impl final : CameraEventSink {
                 }
                 return;
             }
-            if (callbackGeneration == deviceSession->generation() && cutRequest) {
+            // Audit 11: not while a still waits for a frame of the lens in use (it would fail on the new lens's).
+            if (callbackGeneration == deviceSession->generation() && cutRequest &&
+                stillCapturesInFlight().load(std::memory_order_relaxed) == 0) {
                 ++logicalCut.hiddenOld;
                 return;
             }
