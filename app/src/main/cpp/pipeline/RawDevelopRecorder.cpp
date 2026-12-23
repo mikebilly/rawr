@@ -576,6 +576,10 @@ RawDevelopRecordResult RawDevelopRecorder::record(const RawDevelopRecordInput& i
     rawRecord.height = in.rawHeight;
     // The preview is the RAW binned by 2 * cellScale (RealtimePipeline picks it).
     rawRecord.cellScale = std::max(1u, in.rawWidth / std::max(1u, 2u * in.previewWidth));
+    // Audit 10: RawPreview's per-output caches (Inpaint Opposed images, highlight guide) follow the slot images, which
+    // may be wider than this lens's output (debug.rawr.vf_max_extent), so a wider lens never overruns them.
+    rawRecord.outputCapacityWidth = slot.linear.width;
+    rawRecord.outputCapacityHeight = slot.linear.height;
     rawRecord.parameters = params;
     if (in.lensShadingCorrectionEnabled && !in.metadata.lensShadingMap.empty()) {
         if (auditSubmitCount < 3u && audit_) {
@@ -871,6 +875,10 @@ RawDevelopRecordResult RawDevelopRecorder::record(const RawDevelopRecordInput& i
         // 17U: scopes skip padded bottom/right raw edges (the 512 blank rows of
         // the 60 fps modes). Top/left padding, if any, is still sampled.
         MonitorFrame scopeFrame = monitorFrame;
+        // Audit 10: this lens's extent, not the images' (0 = the whole image, whose right-hand columns a narrower
+        // lens leaves unwritten under debug.rawr.vf_max_extent).
+        scopeFrame.scopeWidth = in.previewWidth;
+        scopeFrame.scopeHeight = in.previewHeight;
         const auto* context = in.metadata.cameraContext.get();
         if (in.diagnosticMode == 0u && context && in.rawWidth && in.rawHeight) {
             const auto kept = rawrcam::video::contextKeptArea(in.rawWidth, in.rawHeight, *context, in.videoHighFps);

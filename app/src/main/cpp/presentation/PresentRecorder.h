@@ -41,6 +41,8 @@ struct RecordInfo {
     // half of the source x between dualX0 and dualX1 (the record window) and shows its centre, as recorded.
     uint32_t dualMode = 0;
     float dualX0 = 0.0f, dualX1 = 1.0f;
+    // Audit 10: the frame's share of the source texture width (1 = all of it); every UV above stays in frame UV.
+    float sourceScaleX = 1.0f;
     std::array<ScopeDraw, 3> scopes{};
 };
 class PresentRecorder final {

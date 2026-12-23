@@ -105,7 +105,8 @@ void SwapchainRenderer::setFrameSources(
     const std::array<VkImageView, rawrcam::imaging::kRealtimeFramesInFlight>& linearViews,
     const std::array<VkImageView, rawrcam::imaging::kRealtimeFramesInFlight>& overlayViews,
     const std::array<std::array<VkImageView, 3>, rawrcam::imaging::kRealtimeFramesInFlight>& scopeViews,
-    float scopeSourceAspect) {
+    float scopeSourceAspect, uint32_t sourceWidth) {
+    frameSourceWidth_ = sourceWidth;
     tonemappedViews_ = tonemappedViews;
     linearViews_ = linearViews;
     overlayViews_ = overlayViews;
@@ -132,6 +133,7 @@ void SwapchainRenderer::clearFrameSources() noexcept {
     linearSets_.fill(VK_NULL_HANDLE);
     for (auto& sets : scopeSets_) sets.fill(VK_NULL_HANDLE);
     hasFrameSources_ = false;
+    frameSourceWidth_ = 0;
 }
 
 VkResult SwapchainRenderer::acquireNextImage(VkSemaphore imageAvailable, uint32_t* imageIndex) const {
@@ -174,6 +176,15 @@ void SwapchainRenderer::record(VkCommandBuffer command, uint32_t frameSlot, uint
     info.linearSet = linearSets_[frameSlot];
     info.previewWidth = previewWidth;
     info.previewHeight = previewHeight;
+    // Audit 10 (debug.rawr.vf_max_extent): a lens narrower than the viewfinder's images fills only their left part;
+    // video-source frames have textures of their own.
+    info.sourceScaleX = !videoSource && previewWidth != 0u && frameSourceWidth_ > previewWidth
+                            ? float(previewWidth) / float(frameSourceWidth_)
+                            : 1.0f;
+    if (!videoSource && info.sourceScaleX != lastSourceScaleX_) {
+        lastSourceScaleX_ = info.sourceScaleX;
+        recorder_.resetLogging();  // PRESENTATION_MAP again, with the new srcScaleX
+    }
     // Crop applies to preview-source frames only; video-source frames carry
     // their own record crop already.
     info.cropX = videoSource ? 0u : cropX;

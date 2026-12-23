@@ -40,7 +40,7 @@ class SwapchainRenderer final {
         const std::array<VkImageView, rawrcam::imaging::kRealtimeFramesInFlight>& linearViews,
         const std::array<VkImageView, rawrcam::imaging::kRealtimeFramesInFlight>& overlayViews,
         const std::array<std::array<VkImageView, 3>, rawrcam::imaging::kRealtimeFramesInFlight>& scopeViews,
-        float scopeSourceAspect);
+        float scopeSourceAspect, uint32_t sourceWidth = 0);
     void setVideoFrameSources(const std::array<VkImageView, rawrcam::imaging::kRealtimeFramesInFlight>& views);
     void setScopePresentationState(const rawrcam::monitoring::ScopePresentationState& state) noexcept {
         scopeState_ = state;
@@ -103,6 +103,8 @@ class SwapchainRenderer final {
         // Rawr 17U fork: DUAL front camera; keep in step with PresentRecorder.cpp's copy (the pipeline layout's size).
         uint32_t dualMode;
         float dualX0, dualX1;
+        // Audit 10: the frame's share of the texture width (< 1 when a narrower lens reuses the viewfinder). 128 bytes.
+        float srcScaleX;
     };
 
     std::pair<uint64_t, int64_t> livePresentation_{};
@@ -146,6 +148,9 @@ class SwapchainRenderer final {
     float scopeSourceAspect_ = 1.0f;
     bool hasFrameSources_ = false;
     bool hasVideoFrameSources_ = false;
+    // Audit 10: width of the frame-source textures (0 = the frame's own); the last scale presented (re-logs the map).
+    uint32_t frameSourceWidth_ = 0;
+    float lastSourceScaleX_ = 1.0f;
 };
 
 }  // namespace rawrcam::presentation

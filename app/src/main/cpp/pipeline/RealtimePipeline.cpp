@@ -48,6 +48,21 @@ namespace rawrcam::pipeline {
 namespace {
 // Wider RAW frames are vendor full-size modes (8160 px); 12 MP sensors are ~4096.
 constexpr uint32_t kFullSizeRawWidth = 6000;
+// The viewfinder bins 2x2 Bayer cells; full-size (50 MP) frames bin 4x4.
+uint32_t viewfinderBin(uint32_t rawWidth) { return rawWidth > kFullSizeRawWidth ? 4u : 2u; }
+// Rawr 17U fork, audit 10: a lens whose RAW is a few columns narrower than the one the viewfinder was built for (the
+// 17U tele's 4080 against the 4096 of the 1x and 0.6x) reuses the build. Same rows and bin, whole binned cells.
+constexpr uint32_t kViewfinderMaxPadColumns = 64;
+bool fitsViewfinderAllocation(uint32_t width, uint32_t height, uint32_t allocWidth, uint32_t allocHeight) {
+    return allocWidth != 0u && height == allocHeight && width <= allocWidth &&
+           allocWidth - width <= kViewfinderMaxPadColumns && viewfinderBin(width) == viewfinderBin(allocWidth) &&
+           width % (2u * viewfinderBin(width)) == 0u;
+}
+// `adb shell setprop debug.rawr.vf_max_extent 0`: only equal RAW sizes reuse the viewfinder (as before audit 10).
+bool viewfinderMaxExtent() {
+    char value[PROP_VALUE_MAX] = {};
+    return __system_property_get("debug.rawr.vf_max_extent", value) <= 0 || value[0] != '0';
+}
 }  // namespace
 
 namespace {
@@ -162,7 +177,8 @@ void RealtimePipeline::ensureMultiframeBridge(bool frameNeedsIt) {
         // queue before publishing new images into them.
         std::lock_guard<std::mutex> queueLock(queueSubmitMutex_);
         vkCheck(vkQueueWaitIdle(vulkanContext_.queue()), "vkQueueWaitIdle multiframe bridge");
-        allocated = frameSlots_.ensureBridgeImages(rawWidth_, rawHeight_, vulkanContext_.queue());
+        // The allocation's size: a narrower lens of the group may reuse these images (audit 10).
+        allocated = frameSlots_.ensureBridgeImages(allocRawWidth_, allocRawHeight_, vulkanContext_.queue());
     }
     if (!allocated) return;
     const char* reason = frameNeedsIt ? "frame_without_import_buffer" : "multiframe_live";
@@ -224,7 +240,15 @@ bool RealtimePipeline::configureGeometry(uint64_t generation, uint32_t width, ui
         // `adb shell setprop debug.rawr.vf_reuse 0` rebuilds as before.
         // Audit 9: only while the zero-copy and diagnostic settings are the ones the stages were built for (a change
         // to them waits for the next rebuild, which this path would otherwise skip on every same-size restart).
-        if (configured_ && width == rawWidth_ && height == rawHeight_ && generation != generation_ &&
+        // Audit 10 (`debug.rawr.vf_max_extent`, default 1): the size the viewfinder was allocated for decides, not
+        // the last lens's. A lens up to kViewfinderMaxPadColumns narrower, same rows and bin (17U: tele 4080 against
+        // 4096), runs in the same images: every stage gets this lens's extent per frame and the right-hand columns
+        // stay unwritten, outside the scopes, the overlay and the screen (present.frag srcScaleX). The ~62 ms
+        // rebuild at every switch to or from the tele (3-4 frames at 60 fps) goes. Diagnostic modes keep exact sizes.
+        const bool sameAllocation = width == allocRawWidth_ && height == allocRawHeight_;
+        const bool fitsAllocation = !sameAllocation && builtDiagnosticMode_ == 0u && viewfinderMaxExtent() &&
+                                    fitsViewfinderAllocation(width, height, allocRawWidth_, allocRawHeight_);
+        if (configured_ && (sameAllocation || fitsAllocation) && generation != generation_ &&
             !capturePort_.detachedCaptureActive() && realtime_.experimentalZeroCopy() == builtZeroCopy_ &&
             realtime_.diagnosticMode() == builtDiagnosticMode_) {
             char reuse[PROP_VALUE_MAX]{};
@@ -236,7 +260,17 @@ bool RealtimePipeline::configureGeometry(uint64_t generation, uint32_t width, ui
                 realtime_.releaseCompletedSlots(true);
                 if (rawAhbImporter_) rawAhbImporter_->forgetAll();
                 capturePort_.resetStillProcessing();
+                const bool resized = width != rawWidth_ || height != rawHeight_;
                 generation_ = generation;
+                rawWidth_ = width;
+                rawHeight_ = height;
+                previewWidth_ = width / viewfinderBin(width);
+                previewHeight_ = height / viewfinderBin(width);
+                if (resized) {
+                    rawCpuCopyProbe_.configure(width, height);
+                    // The one-shot RAW probe is sized for the build's lens: drop it rather than read past this one.
+                    rawIntegrityProbe_.reset();
+                }
                 cfa_ = cfa;
                 cfaBlock_ = cfaBlock;
                 cfaQuality_ = cfaQuality;
@@ -252,9 +286,12 @@ bool RealtimePipeline::configureGeometry(uint64_t generation, uint32_t width, ui
                     0.25f * (black_[0] + black_[1] + black_[2] + black_[3])});
                 realtime_.setDisplayRotationDegrees(displayRotationDegrees_);
                 realtime_.setScopeDeviceRotationDegrees(scopeDeviceRotationDegrees_);
-                SESSION_LOGI("configured generation=%llu RAW=%ux%u reused=1 CFA=%u",
-                             static_cast<unsigned long long>(generation_), rawWidth_, rawHeight_, cfa_);
-                emit("CAMERA_CONFIG generation=" + std::to_string(generation_) + " reused=1");
+                SESSION_LOGI("configured generation=%llu RAW=%ux%u preview=%ux%u alloc=%ux%u reused=1 resized=%d CFA=%u",
+                             static_cast<unsigned long long>(generation_), rawWidth_, rawHeight_, previewWidth_,
+                             previewHeight_, allocRawWidth_, allocRawHeight_, resized ? 1 : 0, cfa_);
+                emit("CAMERA_CONFIG generation=" + std::to_string(generation_) + " reused=1 raw=" +
+                     std::to_string(rawWidth_) + "x" + std::to_string(rawHeight_) + " alloc=" +
+                     std::to_string(allocRawWidth_) + "x" + std::to_string(allocRawHeight_));
                 return true;
             }
         }
@@ -287,9 +324,12 @@ bool RealtimePipeline::configureGeometry(uint64_t generation, uint32_t width, ui
         rawHeight_ = height;
         // The viewfinder bins 2x2 Bayer cells; full-size (50 MP) frames bin
         // 4x4 so the live pipeline stays at the ~12 MP sensors' cost.
-        const uint32_t bin = width > kFullSizeRawWidth ? 4u : 2u;
+        const uint32_t bin = viewfinderBin(width);
         previewWidth_ = width / bin;
         previewHeight_ = height / bin;
+        // A rebuild allocates for this lens; a narrower one of its group then reuses it (audit 10).
+        allocRawWidth_ = width;
+        allocRawHeight_ = height;
         cfa_ = cfa;
         cfaBlock_ = cfaBlock;
         cfaQuality_ = cfaQuality;
@@ -453,7 +493,8 @@ bool RealtimePipeline::configureGeometry(uint64_t generation, uint32_t width, ui
                 }
             }
             swapchainRenderer_.setFrameSources(tonemappedViews, linearViews, overlayViews, scopeViews,
-                                               rawrcam::monitoring::ImageScopesProcessor::renderAspect());
+                                               rawrcam::monitoring::ImageScopesProcessor::renderAspect(),
+                                               frameSlots_[0].tonemapped.width);
             swapchainRenderer_.setScopePresentationState(monitoring_.scopes().presentationState());
         }
 
@@ -513,6 +554,7 @@ void RealtimePipeline::destroyCameraResources(bool preserveHqStill, bool teardow
     frameSlots_.destroyImages();
     realtime_.releaseCpuUpload();
     if (rawAhbImporter_) rawAhbImporter_->clear();
+    allocRawWidth_ = allocRawHeight_ = 0;
     configured_ = false;
 }
 }  // namespace rawrcam::pipeline

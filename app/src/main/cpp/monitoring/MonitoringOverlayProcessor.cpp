@@ -98,16 +98,21 @@ VkImage MonitoringOverlayProcessor::overlayImage(uint32_t frameSlot) const {
 
 void MonitoringOverlayProcessor::record(VkCommandBuffer command, uint32_t frameSlot, VkImageView linearView,
                                         VkImage linearImage, VkImageView tonemappedView, VkImage tonemappedImage,
-                                        float shadowsUI, float blacksUI, float focusDetailScale) {
+                                        float shadowsUI, float blacksUI, float focusDetailScale, uint32_t width,
+                                        uint32_t height) {
     if (!backend_ || frameSlot >= rawrcam::imaging::kRealtimeFramesInFlight) return;
     if (!layers_.any()) return;
+    // Audit 10: this frame's extent when the lens is narrower than the images (debug.rawr.vf_max_extent), so the
+    // peaking and false-colour kernels clamp at the frame's own edge, not in its unwritten columns.
+    const uint32_t w = width != 0u && width <= width_ ? width : width_;
+    const uint32_t h = height != 0u && height <= height_ ? height : height_;
     (void)linearView;
     (void)linearImage;
 
     monitoring_overlays::CombinedRecordInfo info{};
     info.commandBuffer = command;
     info.frameSlot = frameSlot;
-    info.output = {overlay_[frameSlot].view, VK_FORMAT_R8G8B8A8_UNORM, VK_IMAGE_LAYOUT_GENERAL, width_, height_};
+    info.output = {overlay_[frameSlot].view, VK_FORMAT_R8G8B8A8_UNORM, VK_IMAGE_LAYOUT_GENERAL, w, h};
     info.focusParams.enabled = false;
     info.falseColorParams.enabled = false;
     info.tonemapShadowParams.enabled = false;
@@ -118,11 +123,11 @@ void MonitoringOverlayProcessor::record(VkCommandBuffer command, uint32_t frameS
     const bool needsDisplay = layers_.focusPeaking || layers_.falseColor || layers_.tonemapShadows;
     if (needsDisplay) {
         computeWriteToComputeRead(command, tonemappedImage);
-        info.display = {tonemappedView, VK_FORMAT_R8G8B8A8_UNORM, VK_IMAGE_LAYOUT_GENERAL, width_, height_};
+        info.display = {tonemappedView, VK_FORMAT_R8G8B8A8_UNORM, VK_IMAGE_LAYOUT_GENERAL, w, h};
     }
     if (layers_.rawHighlights) {
         computeWriteToComputeRead(command, rawState_[frameSlot].image);
-        info.rawState = {rawState_[frameSlot].view, VK_FORMAT_R16_UINT, VK_IMAGE_LAYOUT_GENERAL, width_, height_};
+        info.rawState = {rawState_[frameSlot].view, VK_FORMAT_R16_UINT, VK_IMAGE_LAYOUT_GENERAL, w, h};
         info.rawParams.highlightEnabled = true;
     }
     if (layers_.focusPeaking) {
