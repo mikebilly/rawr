@@ -44,6 +44,16 @@ struct CameraSessionCallbackContext {
     std::vector<std::string> outputLabels = {};
     // CameraWorkarounds::ignoreLostCompanion: a lost companion buffer is logged, not a failed frame.
     bool ignoreLostCompanion = false;
+    // Rawr 17U fork (Dec 23), camera 0 route: one session streams several lenses of a logical camera, each with its
+    // own generation (its reader's). Each physical result is reported with its lens's generation; the other events
+    // with the lens in use's (lensGeneration, moved at each switch). `generation` stays the session's (SessionIdle,
+    // the close). lensGenerations is set before the session is created and never changes after.
+    std::vector<std::pair<std::string, uint64_t>> lensGenerations = {};
+    std::atomic<uint64_t> lensGeneration{0};
+    uint64_t eventGeneration() const {
+        const uint64_t g = lensGeneration.load(std::memory_order_acquire);
+        return g ? g : generation;
+    }
     const char* outputLabel(size_t index) const {
         return index < outputLabels.size() ? outputLabels[index].c_str() : nullptr;
     }
@@ -78,6 +88,8 @@ class CameraCallbacks final {
     static void sessionClosed(CameraSessionCallbackContext*, const void* session);  // deletes the context
     static void captureStarted(CameraSessionCallbackContext*, const CameraRequest*, int64_t timestamp);
     static void captureCompleted(CameraSessionCallbackContext*, const CameraRequest*, const ACameraMetadata*);
+    static void captureCompleted(CameraSessionCallbackContext*, const CameraRequest*, const ACameraMetadata*,
+                                 uint64_t generation);
     // target: the lost buffer's output label, or null.
     static void captureFailed(CameraSessionCallbackContext*, const char* kind, int64_t frameNumber, int reason,
                               int sequenceId, const CameraRequest*, const char* target = nullptr);

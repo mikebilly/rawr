@@ -546,6 +546,113 @@ std::optional<LensRoute> CameraDeviceSession::select(const LensRoute& requested,
 CameraControlState CameraDeviceSession::initialControls(const LensRoute& route) const {
     return readInitialCameraControlState(characteristics_, route, generation_);
 }
+CameraControlState CameraDeviceSession::physicalInitialControls(const LensRoute& route) const {
+    CameraControlState state = readInitialCameraControlState(characteristics_, route, generation_);
+    if (route.physicalCameraId.empty() || !manager_) return state;
+    ACameraMetadata* physical = nullptr;
+    if (!ok(ACameraManager_getCameraCharacteristics(manager_, route.physicalCameraId.c_str(), &physical)) || !physical)
+        return state;
+    // The lens's own sensor and optics limits; modes, ranges and the rest stay the logical camera's (what its
+    // requests are checked against).
+    const CameraControlState own = readInitialCameraControlState(physical, route, generation_);
+    ACameraMetadata_free(physical);
+    auto& c = state.capabilities;
+    const auto& o = own.capabilities;
+    c.cameraId = route.physicalCameraId;  // its controls are remembered per lens, not per logical camera
+    if (o.sensitivityMax > 0) {
+        c.sensitivityMin = o.sensitivityMin;
+        c.sensitivityMax = o.sensitivityMax;
+        c.advertisedSensitivityMax = o.advertisedSensitivityMax;
+    }
+    if (o.exposureTimeMaxNs > 0) {
+        c.exposureTimeMinNs = o.exposureTimeMinNs;
+        c.exposureTimeMaxNs = o.exposureTimeMaxNs;
+        c.advertisedExposureTimeMaxNs = o.advertisedExposureTimeMaxNs;
+    }
+    if (o.maxFrameDurationNs > 0) c.maxFrameDurationNs = o.maxFrameDurationNs;
+    if (o.aperture > 0.0f) c.aperture = o.aperture;
+    c.minimumFocusDistance = o.minimumFocusDistance;
+    c.hyperfocalDistance = o.hyperfocalDistance;
+    c.manualFocusSupported = o.manualFocusSupported;
+    c.focusDistanceReadoutTrustworthy = o.focusDistanceReadoutTrustworthy;
+    c.oisSupported = o.oisSupported;
+    c.tapAfSupported = o.tapAfSupported;
+    return state;
+}
+CameraDeviceSession::GroupLens CameraDeviceSession::takeSelectedAsGroupLens(const LensRoute& selected) const {
+    GroupLens g;
+    g.route = selected;
+    g.generation = generation_;
+    g.context = cameraContext_;
+    g.staticLevels = staticLevelsForStream(selected, false);
+    g.captureStaticLevels = staticLevelsForStream(selected, true);
+    g.control = physicalInitialControls(selected);
+    return g;
+}
+bool CameraDeviceSession::setGroupLensTargeted(const std::string& lensId, bool targeted, const Diagnostic& diag,
+                                               bool resubmit) {
+    if (!session_ || !request_) return false;
+    ANativeWindow* window = nullptr;
+    if (viewfinderRoute_ && viewfinderRoute_->lensId == lensId) window = rawWindow_;
+    for (const auto& g : groupLenses_)
+        if (g.route.lensId == lensId) window = g.window;
+    if (!window) return false;
+    RequestStatus s = targeted ? request_->addTarget(window) : request_->removeTarget(window);
+    if (!ok(s)) {
+        diag("CAMERA_LOGICAL_TARGET lens=" + lensId + " targeted=" + (targeted ? "1" : "0") +
+             " stage=target status=" + statusText(s));
+        return false;
+    }
+    if (!resubmit) return true;  // the caller's next submit sends it
+    int sequenceId = 0;
+    s = session_->setRepeating(*request_, &sequenceId);
+    if (!ok(s)) {
+        (void)(targeted ? request_->removeTarget(window) : request_->addTarget(window));
+        diag("CAMERA_LOGICAL_TARGET lens=" + lensId + " targeted=" + (targeted ? "1" : "0") +
+             " stage=repeating status=" + statusText(s));
+        return false;
+    }
+    return true;
+}
+std::optional<LensRoute> CameraDeviceSession::activateGroupLens(const std::string& lensId, const Diagnostic& diag) {
+    if (!viewfinderRoute_ || !cameraContext_) return std::nullopt;
+    auto it = std::find_if(groupLenses_.begin(), groupLenses_.end(),
+                           [&](const GroupLens& g) { return g.route.lensId == lensId; });
+    if (it == groupLenses_.end()) return std::nullopt;
+    GroupLens out;
+    out.route = *viewfinderRoute_;
+    out.generation = generation_;
+    out.context = cameraContext_;
+    out.window = rawWindow_;
+    out.staticLevels = staticLevels_;
+    out.captureStaticLevels = captureStaticLevels_;
+    out.control = physicalInitialControls(out.route);  // its own limits (generation_ is still its own here)
+    GroupLens in = std::move(*it);
+    *it = std::move(out);
+    const LensRoute leaving = it->route;
+    viewfinderRoute_ = in.route;
+    generation_ = in.generation;
+    readerGeneration_ = in.generation;
+    cameraContext_ = in.context;
+    rawWindow_ = in.window;
+    staticLevels_ = in.staticLevels;
+    captureStaticLevels_ = in.captureStaticLevels;
+    if (sessionContext_) sessionContext_->lensGeneration.store(generation_, std::memory_order_release);
+    if (deviceContext_) deviceContext_->generation.store(generation_, std::memory_order_release);
+    // Its request-scope keys (the tele's optics position) on the request; the next submit sends them.
+    if (request_) {
+        const auto keys = keysForLens(in.route);
+        (void)applyCameraKeySettings(request_.get(), characteristics_, keys, in.route.cameraId.c_str(),
+                                     CameraKeySetting::Scope::Request, "lens", diag);
+        resultKeys_ = keys;
+        resultKeysLensId_ = in.route.lensId;
+        resultKeysCameraId_ = in.route.cameraId;
+        resultKeysPending_ = !resultKeys_.empty();
+    }
+    diag("CAMERA_LOGICAL_ACTIVE lens=" + in.route.lensId + " physicalCameraId=" + in.route.physicalCameraId +
+         " generation=" + std::to_string(generation_) + " from=" + leaving.lensId);
+    return leaving;
+}
 void CameraDeviceSession::closeKeptDevice(const Diagnostic& diag, const std::string& reason) {
     if (!deviceKept_) return;
     deviceKept_ = false;
@@ -1041,13 +1148,29 @@ bool CameraDeviceSession::createSession(ANativeWindow* window, const std::option
         imaging::LoficGrab::instance().setActive(true);
     }
 
+    // Camera 0 route: the other lenses' RAW, one physical output each (no request targets them until a switch).
+    for (const auto& g : groupLenses_) {
+        if (!g.window || g.route.physicalCameraId.empty() || lofic || companionWindow_ || captureWindow_ ||
+            monitorConfigured_ || recipe.auxJpeg)
+            return fail("logical_group", "reason=unsupported_layout lens=" + g.route.lensId);
+        outputs.push_back({g.window, g.route.physicalCameraId, recipe.rawStreamUseCase});
+    }
     auto* callbackContext = callbacks.sessionContext(generation_);
+    sessionGeneration_ = groupLenses_.empty() ? 0 : generation_;
     callbackContext->physicalCameraId = physicalCameraId;
+    if (!groupLenses_.empty()) {
+        callbackContext->lensGenerations.emplace_back(physicalCameraId, generation_);
+        for (const auto& g : groupLenses_)
+            callbackContext->lensGenerations.emplace_back(g.route.physicalCameraId, g.generation);
+        callbackContext->lensGeneration.store(generation_, std::memory_order_release);
+    }
     callbackContext->outputWindows.clear();
     callbackContext->outputLabels.clear();
     for (const auto& o : outputs) {
         callbackContext->outputWindows.push_back(o.window);
-        callbackContext->outputLabels.push_back(o.window == rawWindow_         ? "raw"
+        const bool groupRaw = std::any_of(groupLenses_.begin(), groupLenses_.end(),
+                                          [&](const GroupLens& g) { return g.window == o.window; });
+        callbackContext->outputLabels.push_back(o.window == rawWindow_ || groupRaw ? "raw"
                                                 : o.window == companionWindow_ ? "companion"
                                                 : o.window == monitorWindow_ && monitorConfigured_ ? "raw_video_monitor"
                                                 : o.window == captureWindow_   ? "capture"
@@ -1235,7 +1358,7 @@ bool CameraDeviceSession::retire(std::unique_lock<std::mutex>& lock, std::option
     if (!session_) return true;
 
     CameraSessionDriver* const retiringSession = session_.get();
-    const uint64_t retiringGeneration = generation_;
+    const uint64_t retiringGeneration = sessionGeneration();
     closePending_ = true;
     closeGeneration_ = retiringGeneration;
 
@@ -1347,7 +1470,10 @@ CameraReaderRetirement CameraDeviceSession::release(const Diagnostic& diag) {
     }
     releaseCharacteristics();
     cameraContext_.reset();
-    const auto reader = CameraReaderRetirement{readerGeneration_, !minimal};
+    auto reader = CameraReaderRetirement{readerGeneration_, !minimal, {}};
+    for (const auto& g : groupLenses_) reader.others.push_back(g.generation);
+    groupLenses_.clear();
+    sessionGeneration_ = 0;
     rawWindow_ = nullptr;
     diag("CAMERA_NDK_STOP generation=" + std::to_string(generation_));
     return reader;
@@ -1359,7 +1485,7 @@ void CameraDeviceSession::rollbackUnacceptedContext() noexcept {
     }
 }
 void CameraDeviceSession::sessionClosed(uint64_t callbackGeneration, const void* closedSession) {
-    if (session_ && session_->identity() == closedSession && callbackGeneration == generation_) {
+    if (session_ && session_->identity() == closedSession && callbackGeneration == sessionGeneration()) {
         closedSession_ = std::move(session_);
         sessionContext_ = nullptr;
     }

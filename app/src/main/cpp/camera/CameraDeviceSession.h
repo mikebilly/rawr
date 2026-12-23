@@ -9,6 +9,7 @@
 #include <optional>
 #include <set>
 #include <string>
+#include <vector>
 
 #include "camera/CameraBackend.h"
 #include "camera/CameraCallbacks.h"
@@ -21,6 +22,7 @@ namespace rawrcam::camera {
 struct CameraReaderRetirement {
     uint64_t generation = 0;
     bool destroy = false;
+    std::vector<uint64_t> others;  // camera 0 route: the other lenses' readers (destroy them too)
 };
 class CameraDeviceSession final {
    public:
@@ -40,6 +42,41 @@ class CameraDeviceSession final {
     // has opened before: the id comes back once the HAL finishes closing the device (after a forced close).
     bool lastSelectRejectedTransient() const noexcept { return selectRejectedTransient_; }
     CameraControlState initialControls(const LensRoute& route) const;
+
+    // Rawr 17U fork (Dec 23), camera 0 route: one session on a logical camera streams the RAW of several of its lenses
+    // (one physical output each, its own reader and generation); the repeating request targets the lens in use only,
+    // and a switch only moves the target (no second device, so none of the provider's close-beside crashes). The
+    // session's own fields are the lens in use's; groupLenses_ holds the others and trades places at a switch.
+    struct GroupLens {
+        LensRoute route;  // as select() resolved it (cameraId = the logical camera, physicalCameraId = the lens)
+        uint64_t generation = 0;
+        metadata::CameraContextMetadataPtr context;
+        ANativeWindow* window = nullptr;
+        std::optional<LevelOverride> staticLevels, captureStaticLevels;
+        CameraControlState control;  // its initial controls (its own physical camera's limits)
+    };
+    // The other lenses, before createSession (their readers already made). Cleared by release().
+    void setGroupLenses(std::vector<GroupLens> lenses) { groupLenses_ = std::move(lenses); }
+    bool grouped() const noexcept { return !groupLenses_.empty(); }
+    const std::vector<GroupLens>& groupLenses() const noexcept { return groupLenses_; }
+    const GroupLens* groupLens(const std::string& lensId) const noexcept {
+        for (const auto& g : groupLenses_)
+            if (g.route.lensId == lensId) return &g;
+        return nullptr;
+    }
+    // A selected route as a group lens (its generation, context and levels), for another session's group: this
+    // object only selected it, it never opens.
+    GroupLens takeSelectedAsGroupLens(const LensRoute& selected) const;
+    // Adds (or takes off) a group lens's output on the repeating request and sends it again as it is (targets only).
+    bool setGroupLensTargeted(const std::string& lensId, bool targeted, const Diagnostic&, bool resubmit = true);
+    // The group lens becomes the lens in use: its generation, context, window, levels and route trade places with the
+    // lens in use's; its request-scope keys go on the request. The request's targets do not change, nothing is sent.
+    // Returns the route of the lens that went out.
+    std::optional<LensRoute> activateGroupLens(const std::string& lensId, const Diagnostic&);
+    // The session's own generation (its callbacks' SessionIdle and close key): the lens in use's until a switch.
+    uint64_t sessionGeneration() const noexcept { return sessionGeneration_ ? sessionGeneration_ : generation_; }
+    // A lens's initial controls from its own physical camera (a logical camera's limits are its main lens's).
+    CameraControlState physicalInitialControls(const LensRoute& route) const;
     // Releases the controller lock while waiting; stillCurrent is checked with
     // that lock held before touching session state after each wait.
     bool open(const LensRoute&, CameraCallbacks&, const Diagnostic&, std::unique_lock<std::mutex>&,
@@ -171,6 +208,8 @@ class CameraDeviceSession final {
     // The lens's profile keys with the optical zoom position above applied.
     std::vector<CameraKeySetting> keysForLens(const LensRoute& route) const;
     std::optional<double> opticalZoomCode_;
+    std::vector<GroupLens> groupLenses_;
+    uint64_t sessionGeneration_ = 0;
     void releaseRequestOutputs(bool orphan) noexcept;
     // After the viewfinder session has closed for a photo session: its requests and the outputs only it uses
     // (companion, aux JPEG). The RAW and photo windows stay.
