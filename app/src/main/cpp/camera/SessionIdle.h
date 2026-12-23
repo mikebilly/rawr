@@ -6,6 +6,7 @@
 #include <chrono>
 #include <condition_variable>
 #include <cstdint>
+#include <deque>
 #include <iterator>
 #include <mutex>
 #include <thread>
@@ -30,13 +31,22 @@ class SessionIdle {
     static void ready(uint64_t generation) {
         {
             std::lock_guard<std::mutex> g(state().mutex);
-            auto& map = state().readyAtMs;
-            map[generation] = nowMs();
-            // Audit 9: one entry per session ever opened (onClosed adds one too). Sessions 64 generations back are long
-            // closed (one generation per session, process-wide): forgotten.
-            if (map.size() > 128)
-                for (auto it = map.begin(); it != map.end();)
-                    it = generation > 64 && it->first < generation - 64 ? map.erase(it) : std::next(it);
+            state().readyAtMs[generation] = nowMs();
+        }
+        state().changed.notify_all();
+    }
+    // onClosed: idle for good. Audit 9: closed sessions are forgotten once 64 more have closed (an entry per session
+    // ever opened otherwise); a live session's entry is never dropped.
+    static void closed(uint64_t generation) {
+        {
+            std::lock_guard<std::mutex> g(state().mutex);
+            state().readyAtMs[generation] = nowMs();
+            auto& order = state().closedOrder;
+            order.push_back(generation);
+            while (order.size() > 64) {
+                state().readyAtMs.erase(order.front());
+                order.pop_front();
+            }
         }
         state().changed.notify_all();
     }
@@ -70,6 +80,7 @@ class SessionIdle {
         std::mutex mutex;
         std::condition_variable changed;
         std::unordered_map<uint64_t, int64_t> readyAtMs;
+        std::deque<uint64_t> closedOrder;
     };
     static State& state() {
         static State s;

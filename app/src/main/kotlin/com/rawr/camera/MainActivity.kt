@@ -309,7 +309,9 @@ class MainActivity : ComponentActivity() {
                         // for 20 s after every launch, mode change and recording, then had the lens in use restart to
                         // drop them (a freeze, the focus point and rawr AE reset). The zoom's approach prewarm and the
                         // swap itself (the lens left parks) still make a zooming user's switches seamless.
-                        val zoomedLately = stockZoomAt != 0L && now - stockZoomAt < PARKED_IDLE_MS - PARKED_IDLE_NO_PREWARM_MS
+                        // Recording or shooting, no stop comes: a zoom any time before keeps the lenses ready.
+                        val zoomedLately = stockZoomAt != 0L &&
+                            (recording || shooting || now - stockZoomAt < PARKED_IDLE_MS - PARKED_IDLE_NO_PREWARM_MS)
                         if (!keepAll || !zoomedLately ||
                             (!recording && !shooting && now - lastActive > PARKED_IDLE_MS - PARKED_IDLE_NO_PREWARM_MS)) {
                             kotlinx.coroutines.delay(1000)

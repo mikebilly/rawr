@@ -59,6 +59,7 @@ class DualLensProbeActivity : Activity() {
     private var thread: HandlerThread? = null
     private var handler: Handler? = null
     @Volatile private var cancelled = false
+    private var probe: Thread? = null
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -83,15 +84,17 @@ class DualLensProbeActivity : Activity() {
         thread = t
         handler = Handler(t.looper)
         val full = intent.getBooleanExtra(EXTRA_FULL, false)
-        Thread({
+        probe = Thread({
             try { if (full) runAll() else runPower() } finally { busy.set(false) }
-        }, "dual-probe-main").start()
+        }, "dual-probe-main").also { it.start() }
     }
 
     override fun onStop() {
         // Leaving mid-run (Back, Home, power button): stop now and close every probe camera, before the viewfinder
         // opens its own beside them (a camera closing beside another that streams crashes the camera provider).
         cancelled = true
+        // Review: wait (up to 3 s) for its cameras to close, so a camera app opened right after finds them closed.
+        try { probe?.join(3000) } catch (_: InterruptedException) {}
         if (!isChangingConfigurations) finish()
         super.onStop()
     }
@@ -760,14 +763,17 @@ class DualLensProbeActivity : Activity() {
             val stray = wide.count() + tele.count()
             var wake = ""
             if (tele in ready) {
-                val lastMain = synchronized(main.stamps) { main.stamps.lastOrNull() }
+                tele.clear()  // a stray frame would read as an instant wake
                 val asked = System.nanoTime()
                 session.setRepeatingRequest(request(device, 60, listOf(tele)), null, handler)
                 while (tele.count() == 0 && System.nanoTime() - asked < 1_500_000_000L && !cancelled) Thread.sleep(5)
+                val wokeMs = (System.nanoTime() - asked) / 1e6
+                Thread.sleep(150)  // the 1x's last frames still in flight
+                val lastMain = synchronized(main.stamps) { main.stamps.lastOrNull() }
                 val first = synchronized(tele.stamps) { tele.stamps.firstOrNull() }
                 wake = if (first == null) ", wake: no tele frame in 1.5 s" else
                     ", wake: tele first frame %.0f ms after asking (gap %.0f ms)".format(Locale.US,
-                        (System.nanoTime() - asked) / 1e6, if (lastMain != null) (first - lastMain) / 1e6 else Double.NaN)
+                        wokeMs, if (lastMain != null) (first - lastMain) / 1e6 else Double.NaN)
             }
             addRow(reading, "%.1f".format(Locale.US, main.fps()),
                 "${ready.size} configured" + (if (stray > 0) ", the others sent $stray RAW frames" else "") + wake)

@@ -523,7 +523,10 @@ struct NativeCameraController::Impl final : CameraEventSink {
         return std::max<int64_t>(ms, 33);
     }
     static int64_t manualFrameMsFor(const CameraControlState& c) {
-        if (c.exposureMode == ExposureControlMode::Auto || c.requestedExposureTimeNs <= 0) return 0;
+        // M and S set the shutter; I's stored one is left over from them (the AE picks it there).
+        if (c.exposureMode == ExposureControlMode::Auto || c.exposureMode == ExposureControlMode::IsoPriority ||
+            c.requestedExposureTimeNs <= 0)
+            return 0;
         return std::min(c.requestedExposureTimeNs, kViewfinderShutterMaxNs) / 1'000'000;
     }
     // prewarmOnly: the next lens is brought up and parked, not swapped in (prewarmLens: the zoom nears it).
@@ -760,6 +763,7 @@ struct NativeCameraController::Impl final : CameraEventSink {
         // The lens going out's Rawr AE, when control already holds the incoming lens's (unparkSwitchLocked).
         bool outgoingSet = false, outgoingRawrAe = false;
         std::optional<std::array<int32_t, 2>> outgoingFpsRange;
+        int64_t outgoingManualFrameMs = 0;
         std::optional<std::array<int32_t, 2>> incomingFpsRange;  // what the next lens's request carries
         int64_t outgoingExposureNs = 0;
         int32_t outgoingSensitivity = 0;
@@ -767,7 +771,7 @@ struct NativeCameraController::Impl final : CameraEventSink {
     bool swapInLocked(std::unique_lock<std::mutex>& lock, SwapIn in) {
         const int64_t swapStart = monotonicMs();
         const auto oldFpsRange = in.outgoingSet ? in.outgoingFpsRange : currentFpsRangeLocked();
-        const int64_t oldManualFrameMs = manualFrameMsFor(control);
+        const int64_t oldManualFrameMs = in.outgoingSet ? in.outgoingManualFrameMs : manualFrameMsFor(control);
         const bool oldRawrAe = in.outgoingSet ? in.outgoingRawrAe : control.rawrAeActive;
         const int64_t oldRawrAeExposure = in.outgoingSet ? in.outgoingExposureNs : control.rawrAeExposureTimeNs;
         const int32_t oldRawrAeSensitivity = in.outgoingSet ? in.outgoingSensitivity : control.rawrAeSensitivity;
@@ -1045,6 +1049,7 @@ struct NativeCameraController::Impl final : CameraEventSink {
         in.incomingFpsRange = p->fpsRange;
         in.outgoingSet = true;
         in.outgoingFpsRange = fpsRangeFor(outControl);
+        in.outgoingManualFrameMs = manualFrameMsFor(outControl);
         in.outgoingRawrAe = outRawrAe;
         in.outgoingExposureNs = outExposure;
         in.outgoingSensitivity = outSensitivity;
@@ -1191,6 +1196,8 @@ struct NativeCameraController::Impl final : CameraEventSink {
     // A lens that ran beside one that closed is restarted (closed and opened again): resuming it crashed the 17U's
     // camera provider ~0.2 s later (CamX TrackerNode scene segmentation, Dec 15). `debug.rawr.close_resume 1` resumes.
     bool restartPending = false;
+    // A failed prewarm's restart, put off while recording or shooting (prewarmLens); the tick runs it once idle.
+    bool busyRestartPending = false;
     // The lens in use was paused beside a close and not resumed: its session is idle, so its close must run with the
     // lock let go (its onClosed takes the lock inside ACameraCaptureSession_close).
     bool pausedBeside = false;
@@ -1260,6 +1267,7 @@ struct NativeCameraController::Impl final : CameraEventSink {
         // Rawr 17U fork (Dec 22, power): the app is idle (MainActivity, a minute without a touch or a zoom): the
         // parked lenses stop, through the restart a closing lens needs. Never while recording (a gap in the file).
         if (value != "-idle" && captureBusyLocked()) return;  // never opens a lens during a capture
+        if (value != "-idle" && busyRestartPending) return;  // set-aside lenses close first (tickControls)
         if (value == "-idle") {
             if (!parked.empty() && active && !starting && !shutDown && !cadencePolicy.recording() &&
                 !captureBusyLocked() && monotonicMs() - lastParkedReadyMs >= kParkedMinAgeMs)
@@ -1273,9 +1281,17 @@ struct NativeCameraController::Impl final : CameraEventSink {
                     // Audit 9: a prewarm that failed while recording or shooting does not restart the lens in use (a
                     // hole in the file, a lost photo) when it streams again: the lenses it paused are set aside
                     // (failed: never unparked, closed at the next restart).
+                    // Review: its own flag (restartPending left set restarted the next switch mid-recording); the tick
+                    // restarts once nothing is busy, and no lens opens meanwhile.
                     if ((cadencePolicy.recording() || captureBusyLocked()) && !pausedBeside &&
                         deviceSession->hasSession()) {
-                        for (auto& p : parked) p->failed = true;
+                        for (auto& p : parked) {
+                            if (p->session && p->session->hasSession())
+                                (void)p->session->stopRepeating([this](const std::string& l) { diag(l); });
+                            p->failed = true;
+                        }
+                        restartPending = false;
+                        busyRestartPending = true;
                         diag("CAMERA_PREWARM_RESTART_DEFERRED lens=" + value);
                     } else {
                         restartCurrentLensLocked(lock, "CAMERA_PREWARM_RESTART");
@@ -2513,6 +2529,7 @@ struct NativeCameraController::Impl final : CameraEventSink {
         prepareControlForRouteLocked(route, *deviceSession);
         activeRoute = route;
         restartPending = false;
+        busyRestartPending = false;  // a start drops every parked lens anyway
         const CameraWorkarounds workarounds = effectiveWorkarounds(route);
 
         diag(metadata::describe(*deviceSession->cameraContext()));
@@ -3867,7 +3884,10 @@ struct NativeCameraController::Impl final : CameraEventSink {
         const auto rangeBefore = currentFpsRangeLocked();
         const auto restartsAlone = [&] {
             // Audit 9: also a restart still deferred (the sent range is not the wanted one), or Record was refused.
-            if (parked.empty() || !active || (currentFpsRangeLocked() == rangeBefore && !fpsRestartPending))
+            if (parked.empty() || !active ||
+                (currentFpsRangeLocked() == rangeBefore &&
+                 !(fpsRestartPending && sentFpsGeneration == deviceSession->generation() &&
+                   currentFpsRangeLocked() != sentFpsRange)))
                 return false;
             restartCurrentLensLocked(lock, "CAMERA_PARKED_MODE_RESTART", /*waitBeside=*/true);
             return true;
@@ -4160,6 +4180,13 @@ struct NativeCameraController::Impl final : CameraEventSink {
     }
     void tickControls(int64_t nowMs) {
         std::unique_lock<std::mutex> lock(mutex);
+        if (busyRestartPending && active && !starting && !shutDown && !cadencePolicy.recording() && !captureBusyLocked()) {
+            busyRestartPending = false;
+            if (!parked.empty()) {
+                restartCurrentLensLocked(lock, "CAMERA_PREWARM_RESTART", /*waitBeside=*/true);
+                return;
+            }
+        }
         // Rawr 17U fork (Dec 23 audit): a long exposure on the repeating session clears its tag only on its last
         // paired frame; one frame the pairer dropped left it set for good, and captureBusyLocked() with it (nothing
         // parked, no idle stop, a pending range restart never ran: controls frozen). It expires 3 s past its hold.

@@ -259,8 +259,6 @@ bool RealtimePipeline::configureGeometry(uint64_t generation, uint32_t width, ui
             }
         }
 
-        builtZeroCopy_ = realtime_.experimentalZeroCopy();
-        builtDiagnosticMode_ = realtime_.diagnosticMode();
         preserveHqStillAcrossReconfigure = capturePort_.detachedCaptureActive();
         if (preserveHqStillAcrossReconfigure) {
             emit("STILL_FOREGROUND_CAMERA_RECONFIG_PRESERVE hqStillPreserved=true generation=" +
@@ -460,6 +458,8 @@ bool RealtimePipeline::configureGeometry(uint64_t generation, uint32_t width, ui
         }
 
         configured_ = true;
+        builtZeroCopy_ = realtime_.experimentalZeroCopy();  // review: only once the rebuild is through
+        builtDiagnosticMode_ = realtime_.diagnosticMode();
         realtime_.configure(pipeline::FrameSubmitConfiguration{
             generation_, rawWidth_, rawHeight_, previewWidth_, previewHeight_, cfa_, cfaBlock_, cfaQuality_,
             sensorOrientationDegrees_, realtime_.diagnosticMode(), realtime_.experimentalZeroCopy(),
