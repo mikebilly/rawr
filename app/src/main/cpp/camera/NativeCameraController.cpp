@@ -229,12 +229,15 @@ struct NativeCameraController::Impl final : CameraEventSink {
     // the probe measured all three ready at 2.8 W against 6.7 W for three devices (dual_probe_20261223_210342).
     bool logicalRouteFailed = false;  // camera 0 refused the layout once: direct routes for the rest of the run
     bool logicalSwitching = false;    // a camera 0 switch waits for the new lens's first frame (lock let go)
+    std::map<std::string, int64_t> logicalLeftAtMs;  // when each camera 0 lens last stopped being the lens in use
+    int64_t cameraZeroIdsRetryMs = 0;
     std::optional<std::vector<std::string>> cameraZeroIds;
     bool grouped() const { return deviceSession && deviceSession->grouped(); }
     static bool logicalRouteWanted() { return systemProperty("debug.rawr.logical_route") == "1"; }
     const std::vector<std::string>& cameraZeroPhysicalIds() {
-        if (cameraZeroIds) return *cameraZeroIds;
+        if (cameraZeroIds && (!cameraZeroIds->empty() || monotonicMs() < cameraZeroIdsRetryMs)) return *cameraZeroIds;
         cameraZeroIds.emplace();
+        cameraZeroIdsRetryMs = monotonicMs() + 5000;  // a failed query (provider restarting) is tried again later
         ACameraManager* manager = ACameraManager_create();
         ACameraMetadata* chars = nullptr;
         if (manager && ACameraManager_getCameraCharacteristics(manager, "0", &chars) == ACAMERA_OK && chars) {
@@ -266,8 +269,11 @@ struct NativeCameraController::Impl final : CameraEventSink {
         if (!overlapPlainRoute(r) || r.lensId.rfind("Front", 0) == 0 || r.companionSize ||
             r.preferredStream.format != geometry::RawPixelFormat::Raw16 || r.cameraId.empty() || r.cameraId == "0")
             return false;
+        // Review 10: only keys proven on camera 0 (the tele's optics position). Sensor-mode keys (DCG, DSG, ISZ
+        // current_mode) fail every capture there (5285b441): those lenses open their own camera.
         for (const auto& k : r.vendorKeys)
-            if (k.enabled && k.scope != CameraKeySetting::Scope::Request) return false;
+            if (k.enabled && (k.scope != CameraKeySetting::Scope::Request || k.tag.rfind("xiaomi.zoomRatio.debug.", 0) != 0))
+                return false;
         const auto& ids = cameraZeroPhysicalIds();
         return std::find(ids.begin(), ids.end(), r.cameraId) != ids.end();
     }
@@ -276,12 +282,16 @@ struct NativeCameraController::Impl final : CameraEventSink {
         r.physicalCameraId = r.cameraId;
         r.cameraId = "0";
         r.disableCompanion = true;
+        r.logicalGroup = true;
         return r;
     }
     // Every other lens camera 0 can carry beside `main`: one per physical camera, the profile's first eligible lens.
     std::vector<LensRoute> logicalGroupFor(const LensRoute& main) {
         std::vector<LensRoute> group;
+        // Layouts camera 0 isn't given: RAW video's monitor surface, a forced companion (review 10: they latched the
+        // fallback for the whole run).
         if (!logicalRouteWanted() || logicalRouteFailed || rawrcam::video::pip::enabled() || !preferredCameraId.empty() ||
+            deviceSession->monitorWindow() || systemProperty("debug.rawr.companion_stream") == "1" ||
             !logicalLensEligible(main))
             return group;
         std::set<std::string> cameras{main.cameraId};
@@ -289,6 +299,7 @@ struct NativeCameraController::Impl final : CameraEventSink {
             if (cameras.count(lens.cameraId) || !logicalLensEligible(lens)) continue;
             cameras.insert(lens.cameraId);
             group.push_back(logicalRouteFor(lens));
+            if (group.size() >= 2) break;  // SessionEngine's three reader slots: the lens in use and two more
         }
         return group;
     }
@@ -616,7 +627,7 @@ struct NativeCameraController::Impl final : CameraEventSink {
         // A lens camera 0 carries starts there (the usual switch), not as a device of its own beside this one.
         if (logicalRouteWanted() && !logicalRouteFailed) {
             const auto to = routeForLens(profile, value);
-            if (to && logicalLensEligible(*to)) return skip("camera0_start");
+            if (to && !logicalGroupFor(*to).empty()) return skip("camera0_start");
         }
         if (!callbacks.createStandbyRawWindow || !callbacks.promoteStandbyRawWindow || !callbacks.configurePreview ||
             !callbacks.destroyRawWindow)
@@ -854,8 +865,7 @@ struct NativeCameraController::Impl final : CameraEventSink {
             diag("CAMERA_LOGICAL_SWITCH_SKIP from=" + lensId + " to=" + value + " reason=" + reason);
             return false;
         };
-        const CameraDeviceSession::GroupLens* g = deviceSession->groupLens(value);
-        if (!g) return skip("not_in_group");
+        if (!deviceSession->groupLens(value)) return skip("not_in_group");
         if (!callbacks.configurePreview || !callbacks.promoteStandbyRawWindow || !callbacks.heldRawFrames)
             return skip("callbacks");
         if (!active || starting || shutDown || !deviceSession->hasSession() || !deviceSession->hasDevice() ||
@@ -867,36 +877,52 @@ struct NativeCameraController::Impl final : CameraEventSink {
             return skip("busy");
         const int64_t t0 = monotonicMs();
         const std::string fromLens = lensId;
-        const uint64_t generation = g->generation;
-        const LensRoute route = g->route;
-        const CameraControlState incomingControl = g->control;
         CameraDeviceSession* const session = deviceSession.get();
         const uint64_t sessionGeneration = session->sessionGeneration();
-        const uint64_t heldBefore = callbacks.heldRawFrames(generation);
-        if (!session->setGroupLensTargeted(value, true, diagFn)) return skip("target");
         // The lens in use's frame time (its range's slowest, or a manual shutter's): its request paces both lenses.
         int64_t frameMs = manualFrameMsFor(control);
         if (const auto range = currentFpsRangeLocked(); range && (*range)[0] > 0)
             frameMs = std::max<int64_t>(frameMs, 1000 / (*range)[0]);
         frameMs = std::max<int64_t>(frameMs, 1);
-        logicalSwitching = true;
-        unparkRearming = true;  // no capture starts on the lens in use until the swap
         const auto stillCurrent = [&] {
             return active && !shutDown && lensId == fromLens && deviceSession.get() == session &&
                    session->sessionGeneration() == sessionGeneration;
         };
+        logicalSwitching = true;
+        unparkRearming = true;  // no capture starts on the lens in use until the swap is sent (reviews 10)
+        struct Done {
+            Impl* self;
+            ~Done() {
+                self->logicalSwitching = false;
+                self->unparkRearming = false;
+                self->captureChanged.notify_all();
+            }
+        } done{this};
+        // Just left (A -> B -> A): its own frames still in flight would count as its RAW back. They stop within the
+        // camera's pipeline depth; wait that out first, the lens in use on screen meanwhile.
+        if (const auto left = logicalLeftAtMs.find(value); left != logicalLeftAtMs.end()) {
+            const int64_t until = left->second + 8 * frameMs + 50;
+            while (stillCurrent() && monotonicMs() < until)
+                captureChanged.wait_for(lock, std::chrono::milliseconds(4));
+        }
+        if (!stillCurrent()) return false;  // the usual switch decides (a stop or restart took the session)
+        const CameraDeviceSession::GroupLens* g = session->groupLens(value);
+        if (!g) return skip("not_in_group");
+        const uint64_t generation = g->generation;
+        const LensRoute route = g->route;
+        const CameraControlState incomingControl = g->control;
+        const uint64_t heldBefore = callbacks.heldRawFrames(generation);
+        if (!session->setGroupLensTargeted(value, true, diagFn)) return skip("target");
         const auto arrived = [&] { return callbacks.heldRawFrames(generation) > heldBefore; };
-        const auto wait = std::chrono::milliseconds(std::clamp<int64_t>(8 * frameMs + 50, 300, 1500));
-        const auto deadline = std::chrono::steady_clock::now() + wait;
+        // ~8 of its frames, longer for a slow manual shutter (review 10: 1.5 s was short of a 1/4 s exposure's).
+        const int64_t waitMs = std::clamp<int64_t>(8 * frameMs + 50, 300, std::max<int64_t>(1500, 4 * frameMs + 500));
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(waitMs);
         while (stillCurrent() && !arrived() && std::chrono::steady_clock::now() < deadline)
             captureChanged.wait_for(lock, std::chrono::milliseconds(4));  // results wake it; frames are polled
-        unparkRearming = false;
-        logicalSwitching = false;
-        captureChanged.notify_all();
         const int64_t rearmMs = monotonicMs() - t0;
         if (!stillCurrent()) {
             diag("CAMERA_LOGICAL_SWITCH_SUPERSEDED from=" + fromLens + " to=" + value);
-            return true;  // a stop or restart took the session; it owns what is left
+            return false;  // the usual switch (or nothing, once stopped) brings the lens asked for
         }
         if (!arrived()) {
             (void)session->setGroupLensTargeted(value, false, diagFn);
@@ -910,8 +936,9 @@ struct NativeCameraController::Impl final : CameraEventSink {
             return skip("activate");
         }
         // The lens in use's controls are remembered under its camera; the incoming lens's come back (or start fresh).
-        prepareControlForRouteLocked(route, *session, &incomingControl);
+        // Review 10: the AE seed prepareControlForRouteLocked computes stays (it was reset after it).
         rawrAePending.store(0, std::memory_order_relaxed);
+        prepareControlForRouteLocked(route, *session, &incomingControl);
         activeRoute = route;
         lensId = value;
         stillExposureGuard.setActive(session->generation());
@@ -944,11 +971,13 @@ struct NativeCameraController::Impl final : CameraEventSink {
         lock.lock();
         if (!stillCurrentAfterSwap(session, sessionGeneration, value)) {
             diag("CAMERA_LOGICAL_SWITCH_SUPERSEDED from=" + fromLens + " to=" + value + " stage=promote");
-            return true;
+            return true;  // lensId is the new lens already: whatever took the session starts it
         }
         // The lens left behind stops: its RAW off the request, which goes out once with the new lens's controls.
         (void)session->setGroupLensTargeted(fromLens, false, diagFn, /*resubmit=*/false);
+        logicalLeftAtMs[fromLens] = monotonicMs();
         if (opticalZoomCode) (void)session->applyOpticalZoomCode(diagFn);
+        unparkRearming = false;  // submitRepeatingLocked sends what a capture would copy from now on
         const bool submitted = submitRepeatingLocked();
         diag("CAMERA_LOGICAL_SWITCH_DONE from=" + fromLens + " to=" + value + " generation=" +
              std::to_string(newGeneration) + " rearmMs=" + std::to_string(rearmMs) + " swapMs=" +
@@ -1446,7 +1475,17 @@ struct NativeCameraController::Impl final : CameraEventSink {
         const bool approach = !asked.empty() && asked[0] == '+';
         const std::string value = approach ? asked.substr(1) : asked;
         std::unique_lock<std::mutex> lock(mutex);
-        if (grouped()) return;  // camera 0 has every lens ready in its session already
+        if (grouped()) {
+            // Camera 0 has every lens ready in its session; only its recording stage may be missing (review 10: the
+            // start's prebuild runs before video processing exists after a cold start).
+            const auto* g = deviceSession->groupLens(value);
+            if (!g || !g->context || !callbacks.prepareParkedLens) return;
+            const uint64_t generation = g->generation;
+            const auto context = g->context;
+            lock.unlock();
+            callbacks.prepareParkedLens(generation, *context);
+            return;
+        }
         // The Lens switch setting lowered (Classic, or two lenses after all): the lenses over the new limit stop now,
         // not at the next switch. The lens in use restarts alone (a lens closing beside it crashed the provider).
         // Review 3: a lens that failed to go RAW-less is paused (failed) and no longer counts against the limit: counted,
@@ -1611,6 +1650,13 @@ struct NativeCameraController::Impl final : CameraEventSink {
             return false;
         }
         const auto before = routeForLens(profile, lensId);
+        // Camera 0's other lenses run the routes they started with (review 10): a changed one re-forms the group.
+        std::vector<std::string> groupRoutesBefore;
+        if (grouped())
+            for (const auto& g : deviceSession->groupLenses()) {
+                const auto route = routeForLens(profile, g.route.lensId);
+                groupRoutesBefore.push_back(route ? describeRoute(*route) : std::string());
+            }
         std::vector<std::string> parkedRoutesBefore;
         for (const auto& p : parked) {
             const auto route = routeForLens(profile, p->lens);
@@ -1628,6 +1674,18 @@ struct NativeCameraController::Impl final : CameraEventSink {
         // One line per lens (logcat truncates long lines): enough to rebuild
         // the profile JSON from a diagnostics bundle or `adb logcat`.
         for (const auto& lens : profile.lenses) diag("CAMERA_PROFILE_LENS " + describeRoute(lens));
+        if (!routeChanged && active && grouped()) {
+            const auto& lenses = deviceSession->groupLenses();
+            bool changed = lenses.size() != groupRoutesBefore.size();
+            for (size_t i = 0; !changed && i < lenses.size(); ++i) {
+                const auto route = routeForLens(profile, lenses[i].route.lensId);
+                changed = !route || describeRoute(*route) != groupRoutesBefore[i] || !logicalLensEligible(*route);
+            }
+            if (changed) {
+                restartCurrentLensLocked(lock, "CAMERA_LOGICAL_PROFILE_RESTART");
+                return true;
+            }
+        }
         if (!routeChanged && active) {
             // Parked lenses run their old routes (keys, size): a changed one restarts without them.
             for (size_t i = 0; i < parked.size() && i < parkedRoutesBefore.size(); ++i) {
@@ -2702,15 +2760,20 @@ struct NativeCameraController::Impl final : CameraEventSink {
             diag("CAMERA_API_OVERRIDE lens=" + requestedRoute.lensId + " " + outcome);
         // Camera 0 route: the other lenses first (their characteristics only); any refused, the lens starts direct.
         std::vector<CameraDeviceSession::GroupLens> group;
-        for (const auto& want : logicalGroupFor(requestedRoute)) {
-            CameraDeviceSession probe;
-            const auto chosen = probe.select(want, [this](const std::string& line) { diag(line); }, /*retry=*/true);
-            if (!chosen) {
-                diag("CAMERA_LOGICAL_GROUP_REFUSED lens=" + want.lensId + " reason=select");
-                group.clear();
-                break;
+        try {
+            for (const auto& want : logicalGroupFor(requestedRoute)) {
+                CameraDeviceSession probe;
+                const auto chosen = probe.select(want, [this](const std::string& line) { diag(line); }, /*retry=*/true);
+                if (!chosen) {
+                    diag("CAMERA_LOGICAL_GROUP_REFUSED lens=" + want.lensId + " reason=select");
+                    group.clear();
+                    break;
+                }
+                group.push_back(probe.takeSelectedAsGroupLens(*chosen));
             }
-            group.push_back(probe.takeSelectedAsGroupLens(*chosen));
+        } catch (...) {
+            diag("CAMERA_LOGICAL_GROUP_REFUSED lens=" + requestedRoute.lensId + " reason=exception");
+            group.clear();
         }
         const bool logicalStart = !group.empty();
         if (logicalStart) requestedRoute = logicalRouteFor(requestedRoute);
@@ -2927,10 +2990,10 @@ struct NativeCameraController::Impl final : CameraEventSink {
                 lock.lock();
             }
         }
-        if (!sessionCreated && logicalStart) {
+        if (!sessionCreated && logicalStart && opened) {
             // Camera 0 refused the layout: direct routes from here on (the usual switch, parked lenses).
             logicalRouteFailed = true;
-            diag("CAMERA_LOGICAL_FALLBACK lens=" + lensId + " reason=" + (opened ? "session" : "open"));
+            diag("CAMERA_LOGICAL_FALLBACK lens=" + lensId + " reason=session");
             rollbackCameraStartLocked(lock, "logical_session_rejected");
             if (shutDown) return;
             active = true;
@@ -3090,8 +3153,8 @@ struct NativeCameraController::Impl final : CameraEventSink {
         lock.unlock();
         if (retired.destroy && callbacks.destroyRawWindow) callbacks.destroyRawWindow(retired.generation);
         if (retired.destroy && callbacks.destroyCaptureWindow) callbacks.destroyCaptureWindow(retired.generation);
-        for (const auto other : retired.others)  // camera 0's other lenses' readers
-            if (callbacks.destroyRawWindow) callbacks.destroyRawWindow(other);
+        for (const auto other : retired.others)  // camera 0's other lenses' readers (none after a forced close)
+            if (retired.destroy && callbacks.destroyRawWindow) callbacks.destroyRawWindow(other);
         lock.lock();
         finishDeferredParkedDropLocked(lock);
     }

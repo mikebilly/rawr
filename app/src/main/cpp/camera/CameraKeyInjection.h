@@ -27,6 +27,12 @@ CameraKeyInjectionResult applyCameraKeySettings(CameraRequest* request, const AC
                                                 CameraKeySetting::Scope scope, const char* origin,
                                                 const std::function<void(const std::string&)>& diag);
 
+// Takes each enabled key of `scope` off the request (count 0), except tags `keep` sets: the camera 0 route's shared
+// request, when the lens that set them is no longer the lens in use. Returns how many were cleared.
+int clearCameraKeySettings(CameraRequest* request, const ACameraMetadata* characteristics,
+                           const std::vector<CameraKeySetting>& keys, const std::vector<CameraKeySetting>& keep,
+                           const char* cameraId, CameraKeySetting::Scope scope);
+
 // Logs, per enabled key, whether the session parameters and the repeating request carry it
 // ("CAMERA_KEY_CARRIED tag=... session=yes repeating=no"), so a vendor key that seems to do
 // nothing can be told apart from one the HAL never receives (diagnostics only).

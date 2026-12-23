@@ -412,7 +412,9 @@ std::optional<LensRoute> CameraDeviceSession::select(const LensRoute& requested,
     }
 
     std::string metadataError;
-    auto parsed = metadata::readCameraContextMetadata(sensorChars, route.cameraId, route.lensId, generation_,
+    auto parsed = metadata::readCameraContextMetadata(sensorChars,
+                                                      route.logicalGroup ? route.physicalCameraId : route.cameraId,
+                                                      route.lensId, generation_,
                                                       route.stream.width, route.stream.height, &metadataError);
     releaseSensorChars();
     if (!parsed) {
@@ -548,7 +550,9 @@ CameraControlState CameraDeviceSession::initialControls(const LensRoute& route) 
 }
 CameraControlState CameraDeviceSession::physicalInitialControls(const LensRoute& route) const {
     CameraControlState state = readInitialCameraControlState(characteristics_, route, generation_);
-    if (route.physicalCameraId.empty() || !manager_) return state;
+    if (route.physicalCameraId.empty()) return state;
+    state.capabilities.cameraId = route.physicalCameraId;  // its controls are remembered per lens, not per camera 0
+    if (!manager_) return state;
     ACameraMetadata* physical = nullptr;
     if (!ok(ACameraManager_getCameraCharacteristics(manager_, route.physicalCameraId.c_str(), &physical)) || !physical)
         return state;
@@ -558,18 +562,19 @@ CameraControlState CameraDeviceSession::physicalInitialControls(const LensRoute&
     ACameraMetadata_free(physical);
     auto& c = state.capabilities;
     const auto& o = own.capabilities;
-    c.cameraId = route.physicalCameraId;  // its controls are remembered per lens, not per logical camera
-    if (o.sensitivityMax > 0) {
-        c.sensitivityMin = o.sensitivityMin;
-        c.sensitivityMax = o.sensitivityMax;
-        c.advertisedSensitivityMax = o.advertisedSensitivityMax;
+    // The request goes to camera 0, which checks it against its own ranges: the lens's limits within those.
+    if (o.sensitivityMax > 0 && std::max(c.sensitivityMin, o.sensitivityMin) <= std::min(c.sensitivityMax, o.sensitivityMax)) {
+        c.sensitivityMin = std::max(c.sensitivityMin, o.sensitivityMin);
+        c.sensitivityMax = std::min(c.sensitivityMax, o.sensitivityMax);
+        c.advertisedSensitivityMax = std::min(c.advertisedSensitivityMax, o.advertisedSensitivityMax);
     }
-    if (o.exposureTimeMaxNs > 0) {
-        c.exposureTimeMinNs = o.exposureTimeMinNs;
-        c.exposureTimeMaxNs = o.exposureTimeMaxNs;
-        c.advertisedExposureTimeMaxNs = o.advertisedExposureTimeMaxNs;
+    if (o.exposureTimeMaxNs > 0 &&
+        std::max(c.exposureTimeMinNs, o.exposureTimeMinNs) <= std::min(c.exposureTimeMaxNs, o.exposureTimeMaxNs)) {
+        c.exposureTimeMinNs = std::max(c.exposureTimeMinNs, o.exposureTimeMinNs);
+        c.exposureTimeMaxNs = std::min(c.exposureTimeMaxNs, o.exposureTimeMaxNs);
+        c.advertisedExposureTimeMaxNs = std::min(c.advertisedExposureTimeMaxNs, o.advertisedExposureTimeMaxNs);
     }
-    if (o.maxFrameDurationNs > 0) c.maxFrameDurationNs = o.maxFrameDurationNs;
+    if (o.maxFrameDurationNs > 0) c.maxFrameDurationNs = std::min(c.maxFrameDurationNs, o.maxFrameDurationNs);
     if (o.aperture > 0.0f) c.aperture = o.aperture;
     c.minimumFocusDistance = o.minimumFocusDistance;
     c.hyperfocalDistance = o.hyperfocalDistance;
@@ -626,7 +631,9 @@ std::optional<LensRoute> CameraDeviceSession::activateGroupLens(const std::strin
     out.window = rawWindow_;
     out.staticLevels = staticLevels_;
     out.captureStaticLevels = captureStaticLevels_;
-    out.control = physicalInitialControls(out.route);  // its own limits (generation_ is still its own here)
+    // Its own limits: known from its last activation, else read now (generation_ is still its own here).
+    out.control = activeLensControl_ ? *activeLensControl_ : physicalInitialControls(out.route);
+    activeLensControl_ = it->control;
     GroupLens in = std::move(*it);
     *it = std::move(out);
     const LensRoute leaving = it->route;
@@ -639,9 +646,13 @@ std::optional<LensRoute> CameraDeviceSession::activateGroupLens(const std::strin
     captureStaticLevels_ = in.captureStaticLevels;
     if (sessionContext_) sessionContext_->lensGeneration.store(generation_, std::memory_order_release);
     if (deviceContext_) deviceContext_->generation.store(generation_, std::memory_order_release);
-    // Its request-scope keys (the tele's optics position) on the request; the next submit sends them.
+    // Its request-scope keys (the tele's optics position) on the request, the lens left's off it (one request for
+    // every lens: the tele's zoom code stayed on the 1x's frames); the next submit sends them.
     if (request_) {
         const auto keys = keysForLens(in.route);
+        const int cleared = clearCameraKeySettings(request_.get(), characteristics_, resultKeys_, keys,
+                                                   in.route.cameraId.c_str(), CameraKeySetting::Scope::Request);
+        if (cleared > 0) diag("CAMERA_LOGICAL_KEYS_CLEARED lens=" + leaving.lensId + " count=" + std::to_string(cleared));
         (void)applyCameraKeySettings(request_.get(), characteristics_, keys, in.route.cameraId.c_str(),
                                      CameraKeySetting::Scope::Request, "lens", diag);
         resultKeys_ = keys;
@@ -1471,8 +1482,11 @@ CameraReaderRetirement CameraDeviceSession::release(const Diagnostic& diag) {
     releaseCharacteristics();
     cameraContext_.reset();
     auto reader = CameraReaderRetirement{readerGeneration_, !minimal, {}};
-    for (const auto& g : groupLenses_) reader.others.push_back(g.generation);
+    // A forced close may still write to them: the next start's stale-slot sweep frees those (as the main reader's).
+    if (!minimal)
+        for (const auto& g : groupLenses_) reader.others.push_back(g.generation);
     groupLenses_.clear();
+    activeLensControl_.reset();
     sessionGeneration_ = 0;
     rawWindow_ = nullptr;
     diag("CAMERA_NDK_STOP generation=" + std::to_string(generation_));

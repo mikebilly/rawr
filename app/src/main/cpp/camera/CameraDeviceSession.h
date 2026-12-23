@@ -209,6 +209,7 @@ class CameraDeviceSession final {
     std::vector<CameraKeySetting> keysForLens(const LensRoute& route) const;
     std::optional<double> opticalZoomCode_;
     std::vector<GroupLens> groupLenses_;
+    std::optional<CameraControlState> activeLensControl_;  // the lens in use's initial controls, after a switch
     uint64_t sessionGeneration_ = 0;
     void releaseRequestOutputs(bool orphan) noexcept;
     // After the viewfinder session has closed for a photo session: its requests and the outputs only it uses
