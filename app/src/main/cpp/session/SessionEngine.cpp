@@ -268,15 +268,17 @@ SessionEngine::SessionEngine(std::string filesDir) : filesDir_(std::move(filesDi
     };
     callbacks.prepareParkedLens = [this](uint64_t generation, const rawrcam::metadata::CameraContextMetadata& metadata) {
         uint32_t width = 0, height = 0;
-        rawrcam::video::VideoKeptArea kept{};
+        rawrcam::video::VideoKeptArea kept{}, keptHighFps{};
         {
             std::lock_guard<std::mutex> lock(mu_);
             if (otherSlotOf(generation) < 0) return;
             width = metadata.geometry.rawBufferWidth;
             height = metadata.geometry.rawBufferHeight;
-            kept = rawrcam::video::contextKeptArea(width, height, metadata, videoHighFps_);
+            kept = rawrcam::video::contextKeptArea(width, height, metadata, false);
+            keptHighFps = rawrcam::video::contextKeptArea(width, height, metadata, true);
+            videoSession_.setStagesHighFps(videoHighFps_);
         }
-        videoSession_.prebuildLens(width, height, kept);
+        videoSession_.prebuildLens(width, height, kept, keptHighFps);
     };
     callbacks.unparkRawWindow = [this](uint64_t generation) {
         std::lock_guard<std::mutex> lock(mu_);
@@ -500,6 +502,7 @@ void SessionEngine::setVideoHighFps(bool high) {
     if (videoHighFps_ == high) return;
     videoHighFps_ = high;
     realtime_.coordinator().setVideoHighFps(high);
+    videoSession_.setStagesHighFps(high);  // audit 12: the other lenses' stages take this fps's image area
     if (!lastCameraContext_) return;
     const auto kept = videoKeptAreaLocked(*lastCameraContext_);
     LOGI("VIDEO_KEPT_AREA highFps=%d kept=%u,%u %ux%u", high ? 1 : 0, kept.x, kept.y, kept.width, kept.height);

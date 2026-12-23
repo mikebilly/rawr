@@ -244,6 +244,8 @@ void VideoProcessingResources::prebuildRaw(uint32_t rawWidth, uint32_t rawHeight
             if (c.rawWidth == rawWidth && c.rawHeight == rawHeight && c.kept == kept && c.width == width &&
                 c.height == height && c.zoom == zoom)
                 return;
+        // Audit 12: a full cache would drop it after the build (~250 MB built for nothing): pruneRaw makes room.
+        if (rawCache_.size() >= kRawCacheSize) return;
     }
     std::unique_ptr<VideoDemosaic> built;
     try {
@@ -268,8 +270,32 @@ void VideoProcessingResources::prebuildRaw(uint32_t rawWidth, uint32_t rawHeight
             c.height == height && c.zoom == zoom)
             return;
     rawCache_.push_back({rawWidth, rawHeight, kept, width, height, zoom, std::move(built)});
-    __android_log_print(ANDROID_LOG_INFO, "RawrNativeVideo", "VIDEO_RAW_STAGE_PREBUILT raw=%ux%u out=%ux%u", rawWidth,
-                        rawHeight, width, height);
+    __android_log_print(ANDROID_LOG_INFO, "RawrNativeVideo", "VIDEO_RAW_STAGE_PREBUILT raw=%ux%u out=%ux%u kept=%u,%u %ux%u",
+                        rawWidth, rawHeight, width, height, kept.x, kept.y, kept.width, kept.height);
+}
+void VideoProcessingResources::pruneRaw(const std::vector<RawStageWant>& wanted) {
+    std::vector<std::unique_ptr<VideoDemosaic>> dropped;
+    {
+        std::lock_guard<std::mutex> lock(rawCacheMutex_);
+        for (auto it = rawCache_.begin(); it != rawCache_.end();) {
+            bool keep = it->width == processingKey_.width && it->height == processingKey_.height &&
+                        it->zoom == processingKey_.zoom;
+            if (keep) {
+                keep = false;
+                for (const auto& w : wanted)
+                    if (w.rawWidth == it->rawWidth && w.rawHeight == it->rawHeight && w.kept == it->kept) keep = true;
+            }
+            if (keep) {
+                ++it;
+            } else {
+                dropped.push_back(std::move(it->demosaic));
+                it = rawCache_.erase(it);
+            }
+        }
+    }
+    if (dropped.empty()) return;
+    (void)context_.waitIdle();  // a stage just switched away from may still be read
+    __android_log_print(ANDROID_LOG_INFO, "RawrNativeVideo", "VIDEO_RAW_STAGE_PRUNED count=%zu", dropped.size());
 }
 VideoProcessingResources::Prepared VideoProcessingResources::prepare(rawrcam::vulkan::VulkanContext& context,
                                                                      const ProcessingKey& key,

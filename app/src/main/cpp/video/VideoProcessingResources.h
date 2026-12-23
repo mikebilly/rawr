@@ -109,6 +109,14 @@ class VideoProcessingResources final {
     // so the switch to it only swaps stages: rebuilding it there took ~260 ms at 4K60, every frame of it dropped.
     // Any thread; no lock held while it builds.
     void prebuildRaw(uint32_t rawWidth, uint32_t rawHeight, const VideoKeptArea& kept);
+    // Rawr 17U fork (audit 12): the cached stages none of `wanted` names are dropped (a stage built for another fps's
+    // image area, or a lens no longer asked for), so prebuildRaw has room for the right ones. Idles the GPU when it
+    // drops any: not while recording.
+    struct RawStageWant {
+        uint32_t rawWidth = 0, rawHeight = 0;
+        VideoKeptArea kept{};
+    };
+    void pruneRaw(const std::vector<RawStageWant>& wanted);
     const char* rawStageMethod() const noexcept { return demosaic_ ? demosaic_->method() : "none"; }
     VkImageView monitorView(uint32_t slot) const noexcept { return monitor_[slot].view; }
     VkImage monitorImage(uint32_t slot) const noexcept { return monitor_[slot].image; }

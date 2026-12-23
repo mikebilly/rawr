@@ -128,6 +128,7 @@ bool VideoSession::start(JNIEnv* env, jobject javaSurface, uint32_t width, uint3
         if (!reused) {
             resources_.release();
             resources_.install(prepare(context_, key, activeConfig_, renderLut));
+            requestStageReplay();  // audit 12: the rebuild emptied the other lenses' stages
         }
         resources_.beginRecording();
         __android_log_print(ANDROID_LOG_INFO, "RawrNativeVideo",
@@ -282,23 +283,51 @@ void VideoSession::waitForVideoPrewarmIdle() {
 void VideoSession::videoPrewarmLoop() {
     for (;;) {
         uint32_t width = 0, height = 0, bitDepth = 10;
+        bool doPrewarm = false;
         {
             std::unique_lock<std::mutex> lock(prewarmMutex_);
-            prewarmCv_.wait(lock, [this] { return prewarmStop_ || (prewarmWanted_ && prewarmDirty_); });
+            prewarmCv_.wait(lock, [this] {
+                return prewarmStop_ || (prewarmWanted_ && prewarmDirty_) || replayWanted_;
+            });
             if (prewarmStop_) return;
-            prewarmDirty_ = false;
-            prewarmBusy_ = true;
+            doPrewarm = prewarmWanted_ && prewarmDirty_;
+            if (doPrewarm) {
+                prewarmDirty_ = false;
+                prewarmBusy_ = true;
+            }
+            replayWanted_ = false;
             width = prewarmWidth_;
             height = prewarmHeight_;
             bitDepth = prewarmBitDepth_;
         }
-        if (prewarmVideo(width, height, bitDepth)) replayLensStages();  // no-ops for stages already built
-        {
-            std::lock_guard<std::mutex> lock(prewarmMutex_);
-            prewarmBusy_ = false;
+        const bool prewarmed = doPrewarm && prewarmVideo(width, height, bitDepth);
+        if (doPrewarm) {
+            // Audit 12: busy ends before the stages build (a record tap waits on busy, not on them).
+            {
+                std::lock_guard<std::mutex> lock(prewarmMutex_);
+                prewarmBusy_ = false;
+            }
+            prewarmCv_.notify_all();
         }
-        prewarmCv_.notify_all();
+        // The other lenses' stages, after a prewarm or when asked (no-ops for stages already built; prebuildRaw does
+        // nothing before the processing exists, and the next prewarm replays them).
+        if (prewarmed || !doPrewarm) replayLensStages();
     }
+}
+void VideoSession::replayLensStages() {
+    std::vector<LensStage> stages;
+    {
+        std::lock_guard<std::mutex> lock(lensStagesMutex_);
+        stages = lensStages_;
+    }
+    const bool high = stagesHighFps_.load();
+    std::vector<VideoProcessingResources::RawStageWant> wanted;
+    for (const auto& s : stages) wanted.push_back({s.rawWidth, s.rawHeight, high ? s.keptHighFps : s.kept});
+    {
+        std::lock_guard<std::mutex> lock(transitionMutex_);
+        if (!ready()) resources_.pruneRaw(wanted);  // a recording keeps what it has (its cache was just rebuilt)
+    }
+    for (const auto& w : wanted) resources_.prebuildRaw(w.rawWidth, w.rawHeight, w.kept);
 }
 void VideoSession::releaseVideoProcessing() {
     {

@@ -6,6 +6,7 @@
 #include <vulkan/vulkan.h>
 
 #include <array>
+#include <atomic>
 #include <condition_variable>
 #include <cstdint>
 #include <functional>
@@ -143,28 +144,34 @@ class VideoSession final {
     // Lens12 phone test (Dec 23): camera 0 asks at its start, which after a cold start in Video comes before the video
     // processing exists, so the request did nothing and the first Tele switch while recording built its stage then
     // (283 ms of frames lost). The request is kept, and replayed once the prewarm has built the processing.
-    void prebuildLens(uint32_t rawWidth, uint32_t rawHeight, const VideoKeptArea& kept) {
+    // Audit 12: both image areas are kept (the high-fps one crops the padded rows), the one used follows
+    // setStagesHighFps, so an fps change after the ask still builds the right stage.
+    void prebuildLens(uint32_t rawWidth, uint32_t rawHeight, const VideoKeptArea& kept, const VideoKeptArea& keptHighFps) {
         {
             std::lock_guard<std::mutex> lock(lensStagesMutex_);
             for (auto it = lensStages_.begin(); it != lensStages_.end(); ++it)
-                if (it->rawWidth == rawWidth && it->rawHeight == rawHeight && it->kept == kept) {
+                if (it->rawWidth == rawWidth && it->rawHeight == rawHeight) {
                     lensStages_.erase(it);
                     break;
                 }
-            lensStages_.push_back({rawWidth, rawHeight, kept});
+            lensStages_.push_back({rawWidth, rawHeight, kept, keptHighFps});
             // The RAW stage cache holds two (VideoProcessingResources kRawCacheSize): only the latest asks are kept.
             if (lensStages_.size() > 2) lensStages_.erase(lensStages_.begin());
         }
-        resources_.prebuildRaw(rawWidth, rawHeight, kept);  // once the video processing exists (prewarm or recording)
+        requestStageReplay();  // prunes stale stages first, then builds: once the video processing exists
     }
-    void replayLensStages() {
-        std::vector<LensStage> stages;
+    // The recording's fps decides which image area the other lenses' stages use.
+    void setStagesHighFps(bool high) {
+        if (stagesHighFps_.exchange(high) != high) requestStageReplay();
+    }
+    void requestStageReplay() {
         {
-            std::lock_guard<std::mutex> lock(lensStagesMutex_);
-            stages = lensStages_;
+            std::lock_guard<std::mutex> lock(prewarmMutex_);
+            replayWanted_ = true;
         }
-        for (const auto& s : stages) resources_.prebuildRaw(s.rawWidth, s.rawHeight, s.kept);
+        prewarmCv_.notify_all();
     }
+    void replayLensStages();
     // Aspect crop (num:den, 0:0 = none) and the 2x halving the prewarm applies
     // to its base size, resolved when it runs so a lens change never leaves a
     // stale size. Same rule as SessionEngine::videoFrameLocked. Transition mutex.
@@ -238,8 +245,10 @@ class VideoSession final {
     std::mutex prewarmMutex_;
     struct LensStage {
         uint32_t rawWidth = 0, rawHeight = 0;
-        VideoKeptArea kept{};
+        VideoKeptArea kept{}, keptHighFps{};
     };
+    std::atomic<bool> stagesHighFps_{false};
+    bool replayWanted_ = false;  // prewarmMutex_: replayLensStages on the prewarm thread
     std::mutex lensStagesMutex_;
     std::vector<LensStage> lensStages_;  // the other lenses' RAW stages asked for (prebuildLens), newest last
     std::condition_variable prewarmCv_;
