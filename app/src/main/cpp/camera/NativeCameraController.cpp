@@ -170,6 +170,10 @@ struct NativeCameraController::Impl final : CameraEventSink {
         std::optional<std::array<int32_t, 2>> fpsRange;
         // RAW-less parking: its request targets only the companion (CameraDeviceSession::setRawTargeted).
         bool rawless = false;
+        // When it went RAW-less, and its held RAW count then: RAW requests already in the camera keep landing for up to
+        // a pipeline's depth after (review 3: a swap right behind the prewarm that parked it took them for RAW back).
+        int64_t rawlessAtMs = 0;
+        uint64_t rawlessHeld = 0;
     };
     std::vector<std::unique_ptr<ParkedLens>> parked;
     std::optional<double> opticalZoomCode;  // the tele's optics position, for every session of it
@@ -202,6 +206,10 @@ struct NativeCameraController::Impl final : CameraEventSink {
         const auto diagFn = [this](const std::string& line) { diag(line); };
         // The limit holds whatever the property says now (it may flip between admission and here: review 2).
         p.rawless = rawlessParkEnabled() && p.session->canParkRawless() && p.session->setRawTargeted(false, diagFn);
+        if (p.rawless) {
+            p.rawlessAtMs = monotonicMs();
+            p.rawlessHeld = callbacks.heldRawFrames ? callbacks.heldRawFrames(p.session->generation()) : 0;
+        }
         if (p.rawless || parked.size() <= maxParked(false)) return;
         diag("CAMERA_PARKED_RAWLESS_FAILED lens=" + p.lens + " action=pause");
         (void)p.session->stopRepeating(diagFn);
@@ -292,16 +300,6 @@ struct NativeCameraController::Impl final : CameraEventSink {
     static constexpr int64_t kParkedMinAgeMs = 1000;
     int64_t lastParkedRestartMs = 0;
     int64_t lastParkedReadyMs = 0;
-    bool fpsRangeSettledLocked() const {
-        const bool eligible = rawrAeEligibleLocked();
-        auto expected = control;
-        expected.rawrAeActive = eligible;
-        if (eligible) {
-            expected.rawrAeExposureTimeNs = std::max<int64_t>(expected.rawrAeExposureTimeNs, 1);
-            expected.rawrAeSensitivity = std::max<int32_t>(expected.rawrAeSensitivity, 1);
-        }
-        return fpsRangeFor(expected) == fpsRangeFor(control);
-    }
     ParkedLens* parkedLens(const std::string& lens) {
         for (auto& p : parked)
             if (p->lens == lens) return p.get();
@@ -504,6 +502,15 @@ struct NativeCameraController::Impl final : CameraEventSink {
     // RAW-less parking: the longest a swap waits for a parked lens's RAW to come back (~4-7 frames: 70-120 ms at
     // 60 fps, 130-230 ms at 30); past it the swap goes on (the viewfinder then waits for that lens's first frame).
     static constexpr std::chrono::milliseconds kRearmMaxWait{300};
+    // RAW frames that may still land after a lens goes RAW-less (the camera's pipeline depth; 8 is the usual maximum).
+    static constexpr uint64_t kTrailingRawFrames = 8;
+    // The slowest frame a parked lens may run: its range's floor, or its own rawr AE exposure (AE off: the frame lasts
+    // the exposure, up to 1/5 s, whatever the range says).
+    static int64_t parkedFrameMs(const ParkedLens& p) {
+        int64_t ms = p.fpsRange ? 1000 / std::max<int32_t>((*p.fpsRange)[0], 1) : 33;
+        if (p.rawrAeActive) ms = std::max<int64_t>(ms, p.rawrAeExposureTimeNs / 1'000'000);
+        return std::max<int64_t>(ms, 33);
+    }
     // prewarmOnly: the next lens is brought up and parked, not swapped in (prewarmLens: the zoom nears it).
     // swapParked: a prewarm from the zoom nearing this lens (MainActivity sends it with a '+'): in Video, where one
     // lens parks, it may replace the parked one.
@@ -532,7 +539,6 @@ struct NativeCameraController::Impl final : CameraEventSink {
         if (fpsRestartPending) return skip("fps_pending");
         // Rawr 17U fork (Dec 23): a prewarm beside a range about to move, or soon after a restart that dropped parked
         // lenses, fed a restart loop (kParkedRestartCooldownMs). A switch the user asked for still overlaps.
-        if (prewarmOnly && !fpsRangeSettledLocked()) return skip("ae_settling");
         if (prewarmOnly && lastParkedRestartMs != 0 && monotonicMs() - lastParkedRestartMs < kParkedRestartCooldownMs)
             return skip("restart_cooldown");
         const std::string forcedFormat = systemProperty("debug.rawr.raw_format");
@@ -887,9 +893,41 @@ struct NativeCameraController::Impl final : CameraEventSink {
         // incoming lens's: the lock is let go here, and anything submitting meanwhile must send the lens in use's.
         const auto diagFn = [this](const std::string& line) { diag(line); };
         std::string rearmTiming;
+        // Its range with today's controls, decided before RAW goes back on (review 3: refused after the re-arm wait,
+        // the switch waited up to 1.2 s for nothing, and RAW went on and off beside the streaming lens).
+        if (p->rawless) {
+            const CameraControlState savedControl = control;
+            const bool savedShutter = halShutterPriority, savedIso = halIsoPriority;
+            const auto savedCadence = cadencePolicy;
+            const uint64_t livePending = rawrAePending.load(std::memory_order_relaxed);
+            prepareControlForRouteLocked(p->route, *p->session);
+            rawrAePending.store(livePending, std::memory_order_relaxed);
+            if (p->rawrAeActive && p->rawrAeExposureTimeNs > 0 && p->rawrAeSensitivity > 0 &&
+                control.exposureMode != ExposureControlMode::Manual) {
+                control.rawrAeActive = true;
+                control.rawrAeExposureTimeNs = p->rawrAeExposureTimeNs;
+                control.rawrAeSensitivity = p->rawrAeSensitivity;
+            }
+            const bool rangeOk = currentFpsRangeLocked() == p->fpsRange;
+            control = savedControl;
+            halShutterPriority = savedShutter;
+            halIsoPriority = savedIso;
+            cadencePolicy = savedCadence;
+            publishProfileLocked();  // the lens in use's again (prepareControlForRouteLocked published the incoming's)
+            if (!rangeOk) {
+                diag("CAMERA_UNPARK_REFUSED lens=" + value + " reason=fps_range rearm=0");
+                parked.push_back(std::move(p));  // still RAW-less; its reader stays marked (the usual switch frees it)
+                return false;
+            }
+        }
         if (p->rawless) {
             const int64_t r0 = monotonicMs();
-            const uint64_t heldBefore = callbacks.heldRawFrames ? callbacks.heldRawFrames(generation) : 0;
+            uint64_t heldBefore = callbacks.heldRawFrames ? callbacks.heldRawFrames(generation) : 0;
+            // Only frames past the RAW asked before it went RAW-less count (review 3).
+            const int64_t frameMs = parkedFrameMs(*p);
+            const bool trailing =
+                monotonicMs() - p->rawlessAtMs < int64_t(kTrailingRawFrames) * frameMs + 50;
+            if (trailing) heldBefore = std::max(heldBefore, p->rawlessHeld + kTrailingRawFrames);
             if (!p->session->setRawTargeted(true, diagFn)) {
                 diag("CAMERA_UNPARK_REFUSED lens=" + value + " reason=raw_target");
                 p->failed = true;  // its request is unknown now: the usual switch closes it
@@ -897,6 +935,7 @@ struct NativeCameraController::Impl final : CameraEventSink {
                 return false;
             }
             p->rawless = false;
+            unparkRearming = true;  // no capture starts on the lens in use until the swap (review 3)
             CameraDeviceSession* const rearming = p->session.get();
             standbySession = rearming;  // a device failure (cameraDeviceFailed) and its results reach it as a standby's
             standbyFailed = false;
@@ -909,12 +948,13 @@ struct NativeCameraController::Impl final : CameraEventSink {
             };
             // ~8 frames of this lens's own range (its slowest frame), never under kRearmMaxWait (review 2: a 1/7 s
             // parked lens in Photo's low light never made 300 ms).
-            const int32_t rearmMinFps = p->fpsRange ? std::max<int32_t>((*p->fpsRange)[0], 1) : 30;
+            // (review 3: and its own rawr AE exposure, which can outlast the range's floor.)
             const auto rearmWait = std::chrono::milliseconds(
-                std::clamp<int64_t>(8 * 1000 / rearmMinFps + 50, kRearmMaxWait.count(), 1200));
+                std::clamp<int64_t>(8 * frameMs + 50, kRearmMaxWait.count(), 1500));
             const auto deadline = std::chrono::steady_clock::now() + rearmWait;
             while (stillCurrent() && !rawBack() && std::chrono::steady_clock::now() < deadline)
                 captureChanged.wait_for(lock, std::chrono::milliseconds(4));  // results wake it; frames are polled
+            unparkRearming = false;
             const bool back = rawBack();
             const bool current = stillCurrent();
             const int rearmResults = standbyResults;
@@ -928,7 +968,7 @@ struct NativeCameraController::Impl final : CameraEventSink {
                 return false;
             }
             rearmTiming = " rearmMs=" + std::to_string(monotonicMs() - r0) + " rawBack=" + (back ? "1" : "0") +
-                          " rearmResults=" + std::to_string(rearmResults);
+                          " rearmResults=" + std::to_string(rearmResults) + " trailing=" + (trailing ? "1" : "0");
         }
         const bool outRawrAe = control.rawrAeActive;
         const int64_t outExposure = control.rawrAeExposureTimeNs;
@@ -959,6 +999,7 @@ struct NativeCameraController::Impl final : CameraEventSink {
             halShutterPriority = outHalShutter;
             halIsoPriority = outHalIso;
             cadencePolicy = outCadence;
+            publishProfileLocked();  // the lens in use's again
             parked.push_back(std::move(p));  // its reader stays marked: the usual switch frees it with the lens
             if (!rearmTiming.empty()) parkRawlessLocked(*parked.back());  // RAW off again until the usual switch
             return false;
@@ -1021,10 +1062,11 @@ struct NativeCameraController::Impl final : CameraEventSink {
         // frames crashed the provider).
         if (pause || !parked.empty() || !alsoDrain.empty()) {
             if (other->hasSession()) (void)other->stopRepeating(diagFn);
-            std::vector<uint64_t> drain{other->hasSession() ? otherGeneration : 0};
+            // A failed device never reports idle (review 3: the drain ran to its timeout, the worker blocked).
+            std::vector<uint64_t> drain{other->hasSession() && !failed ? otherGeneration : 0};
             if (pause && deviceSession->hasSession()) drain.push_back(deviceSession->generation());
             for (const auto& p : parked)
-                if (p->session && p->session->hasSession()) drain.push_back(p->session->generation());
+                if (p->session && p->session->hasSession() && !p->deviceFailed) drain.push_back(p->session->generation());
             drain.insert(drain.end(), alsoDrain.begin(), alsoDrain.end());  // parked lenses still to close after
             drainBeforeCloseLocked(lock, drain, prefix);
         }
@@ -1033,7 +1075,6 @@ struct NativeCameraController::Impl final : CameraEventSink {
         const auto retired = other->release(diagFn);
         if (otherRequests) otherRequests->retire();
         retiringSession = nullptr;
-        --closingBeside;
         lock.unlock();
         if (callbacks.destroyRawWindow && retired.destroy) callbacks.destroyRawWindow(retired.generation);
         const bool closed = CameraDeviceSession::waitForDetachedCloses(std::chrono::seconds(3));
@@ -1043,6 +1084,9 @@ struct NativeCameraController::Impl final : CameraEventSink {
         if (callbacks.destroyRawWindow && closed && (!retired.destroy || retired.generation != otherGeneration))
             callbacks.destroyRawWindow(otherGeneration);
         lock.lock();
+        // Review 3: only now, its device closed too (the close runs on a detached thread after release()): a capture
+        // or a resubmit while it was still closing put frames in flight beside a closing camera.
+        --closingBeside;
         if (pause) pausedBeside = true;  // until it streams again (submitRepeatingLocked) or retires
         const bool resumed = pause && resume && active && !shutDown && deviceSession->hasSession() &&
                              submitRepeatingLocked();
@@ -1056,25 +1100,28 @@ struct NativeCameraController::Impl final : CameraEventSink {
     // frame in flight (a 1/7 s viewfinder shutter drained in 651 ms). `debug.rawr.close_drain 0` skips it (test).
     void drainBeforeCloseLocked(std::unique_lock<std::mutex>& lock, const std::vector<uint64_t>& generations,
                                 const char* prefix) {
-        if (generations.size() < 2 || systemProperty("debug.rawr.close_drain") == "0") return;
-        // Longest frame any draining camera may run (M/S shutter, rawr AE's, the HAL's AE floor; parked lenses run
-        // their own AE): a generous cap costs nothing, waitAll returns as soon as all are idle.
-        int64_t frameNs = std::max<int64_t>({control.requestedExposureTimeNs, control.rawrAeExposureTimeNs,
-                                             int64_t(33'333'333)});
-        if (control.autoMinFps >= 1) frameNs = std::max<int64_t>(frameNs, 1'000'000'000LL / control.autoMinFps);
-        const auto timeout =
-            std::chrono::milliseconds(std::clamp<int64_t>(6 * (frameNs / 1000000) + 300, 1000, 2500));
+        size_t sessions = 0;
+        for (const auto g : generations) sessions += g != 0;
+        if (sessions < 2 || systemProperty("debug.rawr.close_drain") == "0") return;
+        // A generous cap costs nothing (waitAll returns as soon as all are idle). Review 3: it was sized from the lens
+        // in use, but parked lenses run their own AE (one in M at 1/5 s outran the 1 s floor) and those being dropped
+        // are no longer in `parked`: always the cap. A failed device is never in the list (it never goes idle).
+        const auto timeout = std::chrono::milliseconds(2500);
         const int64_t t0 = monotonicMs();
         lock.unlock();
         const bool idle = SessionIdle::waitAll(generations, timeout, kCloseDrainMarginMs);
         lock.lock();
         diag(std::string(prefix) + "_CLOSE_DRAIN idle=" + (idle ? "1" : "timeout") + " sessions=" +
-             std::to_string(generations.size()) + " ms=" + std::to_string(monotonicMs() - t0));
+             std::to_string(sessions) + " ms=" + std::to_string(monotonicMs() - t0));
     }
     static constexpr int64_t kCloseDrainMarginMs = 100;
     // > 0 while a camera closes beside the paused lens in use (closeBesideLocked, the tele-first retire): the lens in
     // use must stay idle meanwhile (callbacks resubmitting it during the drain defeated it: review 2).
     int closingBeside = 0;
+    // A RAW-less parked lens getting RAW back before its swap (unparkSwitchLocked; review 3: a capture started in that
+    // wait was reset under it by the swap).
+    bool unparkRearming = false;
+    bool captureBlockedLocked() const { return closingBeside > 0 || unparkRearming; }
 
     // Closes the parked lenses (closeBesideLocked); resume: the lens in use is not being retired. Every parked lens
     // stops streaming before any closes (a camera closing while another streamed crashed the 17U's provider).
@@ -1092,7 +1139,8 @@ struct NativeCameraController::Impl final : CameraEventSink {
             // The parked lenses closing after this one drain with it (review 2: they were out of the list).
             std::vector<uint64_t> rest;
             for (size_t j = i + 1; j < all.size(); ++j)
-                if (all[j]->session && all[j]->session->hasSession()) rest.push_back(all[j]->session->generation());
+                if (all[j]->session && all[j]->session->hasSession() && !all[j]->deviceFailed)
+                    rest.push_back(all[j]->session->generation());
             diag(std::string("CAMERA_PARKED_DROP lens=") + p->lens + " reason=" + reason +
                  " generation=" + std::to_string(p->session->generation()));
             closeBesideLocked(lock, std::move(p->session), std::move(p->requests), "CAMERA_PARKED",
@@ -1158,9 +1206,14 @@ struct NativeCameraController::Impl final : CameraEventSink {
         std::unique_lock<std::mutex> lock(mutex);
         // The Lens switch setting lowered (Classic, or two lenses after all): the lenses over the new limit stop now,
         // not at the next switch. The lens in use restarts alone (a lens closing beside it crashed the provider).
+        // Review 3: a lens that failed to go RAW-less is paused (failed) and no longer counts against the limit: counted,
+        // it restarted the lens in use at every prewarm (each second) until the idle stop.
+        size_t streamingParked = 0;
+        for (const auto& p : parked) streamingParked += !p->failed;
+        const size_t overLimit = lensSwitchMode() >= 2 ? streamingParked : parked.size();
         if (!parked.empty() && active && !starting && !shutDown && !cadencePolicy.recording() && !captureBusyLocked() &&
-            parked.size() > (lensSwitchMode() >= 2 ? maxParked() : 0)) {
-            restartCurrentLensLocked(lock, "CAMERA_PARKED_MODE_TRIM");
+            overLimit > (lensSwitchMode() >= 2 ? maxParked() : 0)) {
+            restartCurrentLensLocked(lock, "CAMERA_PARKED_MODE_TRIM", /*waitBeside=*/true);
             return;
         }
         if (value.empty()) return;  // only the trim (the Lens switch setting changed)
@@ -1169,7 +1222,7 @@ struct NativeCameraController::Impl final : CameraEventSink {
         if (value != "-idle" && captureBusyLocked()) return;  // never opens a lens during a capture
         if (value == "-idle") {
             if (!parked.empty() && active && !starting && !shutDown && !cadencePolicy.recording() &&
-                !captureBusyLocked())
+                !captureBusyLocked() && monotonicMs() - lastParkedReadyMs >= kParkedMinAgeMs)
                 restartCurrentLensLocked(lock, "CAMERA_PARKED_IDLE");
             return;
         }
@@ -1452,7 +1505,7 @@ struct NativeCameraController::Impl final : CameraEventSink {
     // Full-size stills of a capture-stream route at the viewfinder's exposure.
     bool captureFullSize(uint64_t requestId, uint32_t count, bool retainFocus, bool moreExposures) {
         std::unique_lock<std::mutex> lock(mutex);
-        if (closingBeside > 0) return false;  // the lens in use stays idle while a camera closes beside it
+        if (captureBlockedLocked()) return false;  // the lens in use stays idle while a camera closes beside it
         // Queue the whole burst as one sequence. Only an unrelated capture is
         // blocked while that sequence remains unresolved.
         if (requestId == 0 || count == 0 || count > capture::kMaxBurstFrames || fullSizeSequence.busy() || fullSizeSequence.failed() ||
@@ -1665,7 +1718,7 @@ struct NativeCameraController::Impl final : CameraEventSink {
 
     bool captureLongExposure(uint64_t requestId, NativeCameraController::LongExposure* submitted, uint32_t count) {
         std::lock_guard<std::mutex> lock(mutex);
-        if (closingBeside > 0) return false;  // the lens in use stays idle while a camera closes beside it
+        if (captureBlockedLocked()) return false;  // the lens in use stays idle while a camera closes beside it
         const auto pair = deferredCaptureExposureLocked();
         if (!pair || requestId == 0 || count == 0 || count > capture::kMaxBurstFrames || !deviceSession->request())
             return false;
@@ -1757,15 +1810,13 @@ struct NativeCameraController::Impl final : CameraEventSink {
     // (up to 1.5 s), then a still-intent copy of the repeating request; the camera sets the exposure and fires.
     // Runs on the capture worker; the lock is not held across the wait.
     bool captureFlash(uint64_t requestId, uint32_t count) {
-        {
-            std::lock_guard<std::mutex> lock(mutex);
-            if (closingBeside > 0) return false;  // the lens in use stays idle while a camera closes beside it
-        }
         count = std::clamp<uint32_t>(count, 1u, 30u);
         bool manual = false;
         {
             std::lock_guard<std::mutex> lock(mutex);
-            if (!deviceSession->session() || !deviceSession->request() || requestId == 0) return false;
+            // Checked in the scope that submits (review 3: a close starting between two scopes went unseen).
+            if (captureBlockedLocked() || !deviceSession->session() || !deviceSession->request() || requestId == 0)
+                return false;
             manual = control.exposureMode == ExposureControlMode::Manual;
             if (manual) {
                 const auto& caps = control.capabilities;
@@ -1817,8 +1868,9 @@ struct NativeCameraController::Impl final : CameraEventSink {
         }
         const auto waitedMs = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - start).count();
         std::lock_guard<std::mutex> lock(mutex);
-        if (!deviceSession->session() || !deviceSession->request()) {
+        if (captureBlockedLocked() || !deviceSession->session() || !deviceSession->request()) {
             control.flashSequence = false;
+            (void)submitRepeatingLocked();  // the flash AE off the repeating request again (refused while closing)
             return false;
         }
         // A merged burst keeps the camera's flash exposure but caps the frame time through the frame rate range: its
@@ -1860,7 +1912,7 @@ struct NativeCameraController::Impl final : CameraEventSink {
         std::lock_guard<std::mutex> lock(mutex);
         const auto& context = deviceSession->cameraContext();
         const auto& caps = control.capabilities;
-        if (!requestId || count == 0u || count > capture::multiframe::kMaxRextureLongFrames ||
+        if (captureBlockedLocked() || !requestId || count == 0u || count > capture::multiframe::kMaxRextureLongFrames ||
             !active || control.videoMode || !deviceSession->session() || !deviceSession->request() ||
             deviceSession->hasCaptureStream() || !caps.manualExposureSupported || !context || !base.cameraContext ||
             context->cameraContextGeneration != base.cameraContext->cameraContextGeneration ||
@@ -1897,6 +1949,10 @@ struct NativeCameraController::Impl final : CameraEventSink {
     bool captureExposureBracket(uint64_t requestId, int64_t baseExposureTimeNs, int32_t baseReportedSensitivity,
                                 const std::vector<float>& evOffsets) {
         std::lock_guard<std::mutex> lock(mutex);
+        if (captureBlockedLocked()) {
+            diag("CAMERA_BRACKET_REJECTED reason=closing_beside");
+            return false;
+        }
         if (!deviceSession->hasSession() || !deviceSession->request() || !control.capabilities.manualExposureSupported ||
             baseExposureTimeNs <= 0 || baseReportedSensitivity <= 0 || evOffsets.empty()) {
             diag("CAMERA_BRACKET_REJECTED session=" + std::to_string(deviceSession->hasSession() ? 1 : 0) +
@@ -2606,14 +2662,16 @@ struct NativeCameraController::Impl final : CameraEventSink {
         // The lens in use paused beside a close (closeBesideLocked, not resumed) is idle too: same deadlock.
         const bool closeUnlocked = !parked.empty() || pausedBeside;
         pausedBeside = false;
-        if (!parked.empty() && closesFirst(lensId)) {
+        const bool teleFirst = !parked.empty() && closesFirst(lensId);
+        if (teleFirst) ++closingBeside;  // as closeBesideLocked: nothing lands on a camera beside this close
+        if (teleFirst) {
             // The lens in use closes first (closesFirst): the parked lenses stop streaming now and close once its
             // device has (teardownCameraResourcesLocked, finishDeferredParkedDropLocked).
             std::vector<uint64_t> drain;
             for (auto& p : parked)
                 if (p->session && p->session->hasSession()) {
                     (void)p->session->stopRepeating([this](const std::string& l) { diag(l); });
-                    drain.push_back(p->session->generation());
+                    if (!p->deviceFailed) drain.push_back(p->session->generation());  // never idle
                 }
             parkedDropAfterTeardown = prefix;
             // Every camera idle before the lens in use closes (SessionIdle).
@@ -2634,8 +2692,10 @@ struct NativeCameraController::Impl final : CameraEventSink {
                  std::to_string(failedDeviceGeneration));
             timeout = std::min(timeout.value_or(kFailedDeviceCloseWait), kFailedDeviceCloseWait);
         }
-        return deviceSession->retire(lock, timeout, prefix, [this](const std::string& line) { diag(line); },
-                                     closeUnlocked);
+        const bool retired = deviceSession->retire(lock, timeout, prefix,
+                                                   [this](const std::string& line) { diag(line); }, closeUnlocked);
+        if (teleFirst) --closingBeside;
+        return retired;
     }
 
     // Last-resort recovery when onClosed never arrives (observed after
@@ -4057,8 +4117,10 @@ struct NativeCameraController::Impl final : CameraEventSink {
             longExposureStartMs.store(-1, std::memory_order_relaxed);
             longExposureSubmitMs.store(-1, std::memory_order_relaxed);
         }
+        // Recording too (review 3): pending means the sent range is not the wanted one (it clears when the range comes
+        // back), so the file would run at the wrong rate; a gap at its start is the lesser harm.
         if (fpsRestartPending && !captureBusyLocked() && !standbySession && !retiringSession &&
-            !cadencePolicy.recording() && monotonicMs() - lastParkedReadyMs >= kParkedMinAgeMs) {
+            monotonicMs() - lastParkedReadyMs >= kParkedMinAgeMs) {
             fpsRestartPending = false;
             if (!parked.empty() && active && !starting && !shutDown) {
                 restartCurrentLensLocked(lock, "CAMERA_PARKED_FPS_RESTART", /*waitBeside=*/false,

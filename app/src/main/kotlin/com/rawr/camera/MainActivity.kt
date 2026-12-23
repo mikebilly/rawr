@@ -280,7 +280,10 @@ class MainActivity : ComponentActivity() {
                         val shooting = com.rawr.camera.burst.BurstDrive.run.value != null ||
                             autoTriggerJob?.isActive == true || state.selfTimerRemainingMs != null ||
                             state.pendingCaptures.isNotEmpty()
-                        if (!recording && !shooting && now - lastActive > PARKED_IDLE_MS) {
+                        // Review 3: not while a hand is on the screen (the stop restarts the lens in use: a freeze,
+                        // the focus point and rawr AE reset, a shutter press refused); a pause of a few seconds does.
+                        val touching = now - lastInteractionAt < PARKED_IDLE_TOUCH_GRACE_MS
+                        if (!recording && !shooting && !touching && now - lastActive > PARKED_IDLE_MS) {
                             // Every second: native refuses it while busy (nothing parked: a no-op).
                             captureViewModel.controller.dispatch(com.rawr.camera.architecture.PrewarmLens(PARKED_IDLE_LENS))
                             kotlinx.coroutines.delay(1000)
@@ -1347,6 +1350,7 @@ class MainActivity : ComponentActivity() {
         const val STOCK_ZOOM_CLICK = 1.06
         // Parked lenses stop after this long without a touch or a zoom (not while recording).
         const val PARKED_IDLE_MS = 20_000L
+        const val PARKED_IDLE_TOUCH_GRACE_MS = 3_000L
         const val STOCK_ZOOM_RESET_WINDOW_MS = 10_000L
         const val PARKED_IDLE_LENS = "-idle"  // native NativeCameraController.prewarmLens: stop the parked lenses
         const val EXTRA_CAMERA_ROUTE = "camera_route"
