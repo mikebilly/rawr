@@ -246,6 +246,27 @@ struct NativeCameraController::Impl final : CameraEventSink {
     std::optional<std::array<int32_t, 2>> sentFpsRange;
     bool fpsRestartPending = false;
     std::optional<std::array<int32_t, 2>> currentFpsRangeLocked() const { return fpsRangeFor(control); }
+    // Rawr 17U fork (Dec 23, lens6 log): dialing the exposure in S/I flips the priority AE (the camera's or rawr AE's,
+    // which engages only once it has a pair), and each flip moves the range: with lenses parked, a restart. The
+    // restart reset rawr AE, the lenses parked again, rawr AE engaged, another restart: a loop every ~2 s, each one
+    // closing a tele parked ~0.1 s before, and the provider crashed (scene segmentation) 3 times in a minute.
+    // No prewarm while the range is about to move (rawr AE about to engage or leave), none for a while after a
+    // restart that dropped parked lenses, and the tick's restart waits for a lens just parked to have run a moment.
+    static constexpr int64_t kParkedRestartCooldownMs = 4000;
+    static constexpr int64_t kParkedMinAgeMs = 1000;
+    int64_t lastParkedRestartMs = 0;
+    int64_t lastParkedReadyMs = 0;
+    bool fpsRangeSettledLocked() const {
+        const bool eligible = rawrAeEligibleLocked();
+        if (eligible == control.rawrAeActive) return true;
+        auto expected = control;
+        expected.rawrAeActive = eligible;
+        if (eligible) {
+            expected.rawrAeExposureTimeNs = std::max<int64_t>(expected.rawrAeExposureTimeNs, 1);
+            expected.rawrAeSensitivity = std::max<int32_t>(expected.rawrAeSensitivity, 1);
+        }
+        return fpsRangeFor(expected) == fpsRangeFor(control);
+    }
     ParkedLens* parkedLens(const std::string& lens) {
         for (auto& p : parked)
             if (p->lens == lens) return p.get();
@@ -470,6 +491,11 @@ struct NativeCameraController::Impl final : CameraEventSink {
         // A frame-rate change held back for the tick's restart: the lens going out would park with a range its
         // request never carried (and the swap would drop the restart). The usual switch instead.
         if (fpsRestartPending) return skip("fps_pending");
+        // Rawr 17U fork (Dec 23): a prewarm beside a range about to move, or soon after a restart that dropped parked
+        // lenses, fed a restart loop (kParkedRestartCooldownMs). A switch the user asked for still overlaps.
+        if (prewarmOnly && !fpsRangeSettledLocked()) return skip("ae_settling");
+        if (prewarmOnly && lastParkedRestartMs != 0 && monotonicMs() - lastParkedRestartMs < kParkedRestartCooldownMs)
+            return skip("restart_cooldown");
         const std::string forcedFormat = systemProperty("debug.rawr.raw_format");
         if (!forcedFormat.empty()) return skip("raw_format_prop");
         const auto from = routeForLens(profile, lensId);
@@ -628,6 +654,7 @@ struct NativeCameraController::Impl final : CameraEventSink {
             parked.push_back(std::move(p));
             standbySession = nullptr;
             publishProfileLocked();  // the lens in use's again
+            lastParkedReadyMs = monotonicMs();
             diag("CAMERA_PREWARM_DONE lens=" + value + " openMs=" + std::to_string(opened - t0) + " configureMs=" +
                  std::to_string(configuredAt - opened) + " warmMs=" + std::to_string(warmAt - configuredAt));
             return true;
@@ -940,6 +967,7 @@ struct NativeCameraController::Impl final : CameraEventSink {
     void restartCurrentLensLocked(std::unique_lock<std::mutex>& lock, const char* prefix) {
         restartPending = false;
         if (!active || shutDown) return;
+        if (!parked.empty()) lastParkedRestartMs = monotonicMs();
         diag(std::string(prefix) + " lens=" + lensId);
         active = false;
         if (!retireSessionLocked(lock, std::chrono::seconds(3), prefix)) forceRetireSessionLocked(lock, prefix);
@@ -3003,9 +3031,6 @@ struct NativeCameraController::Impl final : CameraEventSink {
 
     bool setExposureModeValue(ExposureControlMode mode) {
         std::unique_lock<std::mutex> lock(mutex);
-        // Auto <-> S/I changes the frame-rate range in Photo: beside a parked lens that crashed the 17U's provider
-        // (setVideoModeValue), so the lens in use then restarts alone.
-        const auto rangeBefore = currentFpsRangeLocked();
         if (mode == ExposureControlMode::Manual && !control.capabilities.manualExposureSupported) {
             diag("CAMERA_CONTROL_REQUEST exposureMode=M rejected=unsupported");
             return false;
@@ -3069,10 +3094,9 @@ struct NativeCameraController::Impl final : CameraEventSink {
                                : mode == ExposureControlMode::IsoPriority     ? "I"
                                                                               : "A";
         diag(std::string("CAMERA_CONTROL_REQUEST exposureMode=") + modeName);
-        if (!parked.empty() && active && currentFpsRangeLocked() != rangeBefore) {
-            restartCurrentLensLocked(lock, "CAMERA_PARKED_MODE_RESTART");
-            return true;
-        }
+        // Auto <-> S/I moves the frame-rate range in Photo, which beside a parked lens crashed the 17U's provider:
+        // submitRepeatingLocked holds it back and the tick restarts the lens alone (CAMERA_PARKED_FPS_RESTART), once a
+        // lens just parked has run a moment (a restart here at once closed a tele parked ~0.1 s before: a crash).
         submitRepeatingLocked();
         return true;
     }
@@ -3824,7 +3848,8 @@ struct NativeCameraController::Impl final : CameraEventSink {
     }
     void tickControls(int64_t nowMs) {
         std::unique_lock<std::mutex> lock(mutex);
-        if (fpsRestartPending && !captureBusyLocked() && !standbySession && !retiringSession) {
+        if (fpsRestartPending && !captureBusyLocked() && !standbySession && !retiringSession &&
+            monotonicMs() - lastParkedReadyMs >= kParkedMinAgeMs) {
             fpsRestartPending = false;
             if (!parked.empty() && active && !starting && !shutDown) {
                 restartCurrentLensLocked(lock, "CAMERA_PARKED_FPS_RESTART");
