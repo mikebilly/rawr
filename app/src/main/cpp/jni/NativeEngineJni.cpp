@@ -245,6 +245,23 @@ extern "C" JNIEXPORT void JNICALL Java_com_rawr_camera_integration_NativePreview
                                                                                                       jobject) {
     rawrcam::camera::snapDigitalZoom();
 }
+// Rawr 17U fork (Dec 23, audit 10): the zoom per lens (camera/DigitalZoom.h zoomPerLens). Thread-safe.
+extern "C" JNIEXPORT jboolean JNICALL Java_com_rawr_camera_integration_NativePreviewEngine_zoomPerLens(JNIEnv*,
+                                                                                                  jobject) {
+    return rawrcam::camera::zoomPerLens() ? JNI_TRUE : JNI_FALSE;
+}
+extern "C" JNIEXPORT void JNICALL Java_com_rawr_camera_integration_NativePreviewEngine_setDigitalZoomForLens(
+    JNIEnv* env, jobject, jstring lens, jfloat zoom) {
+    rawrcam::camera::setDigitalZoomForLens(jString(env, lens), zoom);
+}
+extern "C" JNIEXPORT void JNICALL Java_com_rawr_camera_integration_NativePreviewEngine_snapDigitalZoomAllLenses(
+    JNIEnv*, jobject) {
+    rawrcam::camera::snapDigitalZoomAllLenses();
+}
+extern "C" JNIEXPORT jboolean JNICALL Java_com_rawr_camera_integration_NativePreviewEngine_digitalZoomLensDrawn(
+    JNIEnv* env, jobject, jstring lens) {
+    return rawrcam::camera::digitalZoomLensDrawn(jString(env, lens)) ? JNI_TRUE : JNI_FALSE;
+}
 // Rawr 17U fork: recordings follow the digital zoom live (camera/DigitalZoom.h videoLiveZoom). Thread-safe.
 extern "C" JNIEXPORT void JNICALL Java_com_rawr_camera_integration_NativePreviewEngine_setVideoLiveZoom(JNIEnv*, jobject,
                                                                                                        jboolean on) {

@@ -65,6 +65,12 @@ class NativePreviewEngine {
 
     /** Rawr 17U fork: holds the frames' zoom until the lens picked is switched in (camera/DigitalZoom.h). */
     external fun holdDigitalZoom()
+    /** Rawr 17U fork (Dec 23, audit 10): each frame takes its own lens's zoom (debug.rawr.zoom_per_lens, read once). */
+    external fun zoomPerLens(): Boolean
+    external fun setDigitalZoomForLens(lensId: String, zoom: Float)
+    external fun snapDigitalZoomAllLenses()
+    /** Whether a frame of this lens was drawn in the last 150 ms (viewfinder or recording). */
+    external fun digitalZoomLensDrawn(lensId: String): Boolean
     /** Rawr 17U fork: HEVC / APV recordings follow the digital zoom live (the grip's zoom while recording). */
     external fun setVideoLiveZoom(on: Boolean)
     /** JPEG output primaries for the next shutters: false = sRGB, true = Display P3. Thread-safe. */

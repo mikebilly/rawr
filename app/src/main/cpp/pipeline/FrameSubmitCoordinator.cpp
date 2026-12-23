@@ -163,7 +163,7 @@ void markStabilizerFrame(const rawrcam::metadata::FrameMetadataSnapshot& metadat
         f.rawWidth = rawWidth;
         f.rawHeight = rawHeight;
         f.ois = rawrcam::geometry::stabilizerOisReported().load(std::memory_order_relaxed);
-        f.zoom = rawrcam::camera::currentDigitalZoom();
+        f.zoom = rawrcam::camera::frameDigitalZoom(c ? c->lensId : std::string(), rawrcam::camera::ZoomReader::Peek);
         f.iso = int(metadata.sensitivity);
         diag.frame(f);
     }
@@ -1113,6 +1113,12 @@ void FrameSubmitCoordinator::submitSplitVideoAndMonitor(const SubmitParams& para
         videoOutput_->setDcpProfile(renderMeta.cameraContext ? renderMeta.cameraContext->dcpProfile : nullptr,
                                     delayed && delayed->colorState ? delayed->colorState->calibrationWeight1
                                                                    : params.colorState->calibrationWeight1);
+        // Rawr 17U fork (Dec 23, audit 10): the zoom of the rendered frame's own lens (camera/DigitalZoom.h), so the
+        // old lens's frames the look-ahead hands back after a switch keep its zoom. Off: the one zoom, as before.
+        if (rawrcam::camera::zoomPerLens())
+            videoOutput_->setFrameZoom(rawrcam::camera::frameDigitalZoom(
+                renderMeta.cameraContext ? renderMeta.cameraContext->lensId : std::string(),
+                rawrcam::camera::ZoomReader::Video));
         std::function<void(VkCommandBuffer, VkImageView, uint32_t, uint32_t)> sceneMeter;
         if (diagnosticsPort_.sceneKeyMeteringEnabled()) {
             const auto outExtent = videoOutput_->extent();
@@ -1573,6 +1579,10 @@ FrameSubmitCoordinator::RecordedSubmit FrameSubmitCoordinator::recordSubmitComma
             videoOutput_->setLensMirror(metadata.cameraContext ? metadata.cameraContext->profileMirror : 0u);
             videoOutput_->setDcpProfile(metadata.cameraContext ? metadata.cameraContext->dcpProfile : nullptr,
                                         params.colorState->calibrationWeight1);
+            if (rawrcam::camera::zoomPerLens())  // audit 10: this frame's own lens's zoom (see the look-ahead path)
+                videoOutput_->setFrameZoom(rawrcam::camera::frameDigitalZoom(
+                    metadata.cameraContext ? metadata.cameraContext->lensId : std::string(),
+                    rawrcam::camera::ZoomReader::Video));
             markStabilizerFrame(metadata, params.timestampNs, config_.rawWidth, config_.rawHeight);
             videoOutput_->record(slot->command, slotIndex, *acquired.videoIndex, config_.rawWidth, config_.rawHeight,
                                  videoFrame, cameraToAp1, frameTonemapParams, performanceTracker_);

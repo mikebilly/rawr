@@ -981,9 +981,13 @@ RawDevelopRecordResult RawDevelopRecorder::record(const RawDevelopRecordInput& i
                                                                in.previewHeight);
         }
     }
+    // Rawr 17U fork (Dec 23, audit 10): the zoom of this frame's own lens (DigitalZoom.h frameDigitalZoom), read once.
+    const float frameZoom = rawrcam::camera::frameDigitalZoom(
+        in.metadata.cameraContext ? in.metadata.cameraContext->lensId : std::string(),
+        rawrcam::camera::ZoomReader::Viewfinder);
     // Rawr 17U fork: digital zoom (camera/DigitalZoom.h): the centre 1/zoom of whatever the screen would show.
     if (in.diagnosticMode == 0u && in.previewWidth >= 2 && in.previewHeight >= 2) {
-        const float zoom = rawrcam::camera::currentDigitalZoom();
+        const float zoom = frameZoom;
         if (zoom > 1.0f) {
             auto base = previewCrop;
             if (base.width == 0) {
@@ -1034,7 +1038,8 @@ RawDevelopRecordResult RawDevelopRecorder::record(const RawDevelopRecordInput& i
     auto& stab = rawrcam::geometry::presentStabilizerWarp();
     stab.active = false;
     if (in.idleVideoStabilize && recordWindow.width != 0 && !presented.lensWarp &&
-        presented.lensMirror == 0u && !(rawrcam::camera::currentDigitalZoom() > 1.0f)) {
+        presented.lensMirror == 0u &&
+        !((rawrcam::camera::zoomPerLens() ? frameZoom : rawrcam::camera::currentDigitalZoom()) > 1.0f)) {
         (void)idleStabilizerWarp(in.rawWidth, in.rawHeight, recordKept, recordWindow, in.videoCropOutWidth,
                                  in.videoCropOutHeight, stab, in.stabilizeOwnsEngine);
     }

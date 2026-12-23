@@ -222,8 +222,11 @@ class MainActivity : ComponentActivity() {
                     stockZoomResetLens = null
                     // Only the switch it waited for (a burst lasts seconds): a lens change much later is another one
                     // (Dec 23 audit: a refused switch left it set, and any later change reset that optic to 1x).
-                    if (android.os.SystemClock.uptimeMillis() - stockZoomResetAt < STOCK_ZOOM_RESET_WINDOW_MS)
-                        com.rawr.camera.settings.model.DigitalZoomSettings.set(left, 1f)
+                    if (android.os.SystemClock.uptimeMillis() - stockZoomResetAt < STOCK_ZOOM_RESET_WINDOW_MS) {
+                        // Dec 23 (audit 10, zoom per lens): once none of its frames is drawn (leaveLens).
+                        if (captureViewModel.previewCoordinator.zoomPerLens) leaveLens(left)
+                        else com.rawr.camera.settings.model.DigitalZoomSettings.set(left, 1f)
+                    }
                 }
             }
         }
@@ -986,6 +989,29 @@ class MainActivity : ComponentActivity() {
     private var stockZoomSwitchAt = 0L
     private var stockZoomPrewarm: String? = null
     private var stockZoomPrewarmAt = 0L
+    // Rawr 17U fork (Dec 23, audit 10, zoom per lens): optics a switch left, and when; each goes back to 1x once none
+    // of its frames is drawn (the viewfinder, the recording, its look-ahead), not at the tap.
+    private val stockZoomLeftLenses = LinkedHashMap<String, Long>()
+    private var stockZoomLeftJob: kotlinx.coroutines.Job? = null
+    private fun leaveLens(id: String) {
+        stockZoomLeftLenses[id] = android.os.SystemClock.uptimeMillis()
+        if (stockZoomLeftJob?.isActive == true) return
+        stockZoomLeftJob = lifecycleScope.launch {
+            while (stockZoomLeftLenses.isNotEmpty()) {
+                kotlinx.coroutines.delay(50)
+                val selected = captureViewModel.controller.state.value.selectedLensId
+                val now = android.os.SystemClock.uptimeMillis()
+                stockZoomLeftLenses.entries.toList().forEach { (left, at) ->
+                    if (left == selected) {
+                        stockZoomLeftLenses.remove(left)  // back in use: its zoom stays
+                    } else if (now - at > 10_000L || !captureViewModel.previewCoordinator.digitalZoomLensDrawn(left)) {
+                        stockZoomLeftLenses.remove(left)
+                        com.rawr.camera.settings.model.DigitalZoomSettings.set(left, 1f)
+                    }
+                }
+            }
+        }
+    }
 
     private class ZoomOptic(val base: Double, val lens: com.rawr.camera.model.LensCapability, val movable: Boolean) {
         val top: Double get() = if (movable) {
@@ -1107,11 +1133,26 @@ class MainActivity : ComponentActivity() {
         val low = if (pinned) current.base else optics.first().base
         val high = (if (pinned) current.top else optics.last().top) *
             (if (digital) com.rawr.camera.settings.model.DigitalZoomSettings.MAX.toDouble() else 1.0)
-        val zoom = (from * factor).coerceIn(low, high)
+        var zoom = (from * factor).coerceIn(low, high)
+        var target = if (pinned) current else optics.lastOrNull { it.base <= zoom * 1.0001 } ?: optics.first()
+        // Rawr 17U fork (Dec 23, audit 10, zoom per lens): the lens whose frames are on screen - one a switch left,
+        // still drawn, else the lens in use - cannot show wider than its base. Until it is gone the dial waits just
+        // past that boundary (video-freeze.md 5.2-A): the cut then lands on the field of view the old lens last
+        // showed. Zooming in needs no wait: the old lens zooms digitally past its range until the next one is drawn.
+        val perLens = digital && captureViewModel.previewCoordinator.zoomPerLens
+        val leaving = if (!perLens || pinned) null else optics.firstOrNull {
+            it.lens.id != current.lens.id && it.lens.id in stockZoomLeftLenses &&
+                captureViewModel.previewCoordinator.digitalZoomLensDrawn(it.lens.id)
+        }
+        val onScreen = leaving ?: current
+        val sticky = perLens && !pinned && target.base < onScreen.base && zoom < onScreen.base
+        if (sticky) {
+            zoom = onScreen.base * 0.9998  // just past it: the target stays the wider lens (base <= zoom * 1.0001)
+            target = optics.lastOrNull { it.base <= zoom * 1.0001 } ?: optics.first()
+        }
         stockZoom = zoom
         stockZoomAt = now
         if (factor != 1.0) stockZoomDirection = if (factor > 1.0) 1 else -1
-        val target = if (pinned) current else optics.lastOrNull { it.base <= zoom * 1.0001 } ?: optics.first()
         var rest = zoom / target.base
         if (target.movable) {
             val mm = Math.round(com.rawr.camera.model.TeleOpticalZoom.MIN_MM * rest).toInt()
@@ -1146,7 +1187,11 @@ class MainActivity : ComponentActivity() {
             // frames don't glide back to 1x before the switch holds them; and only once the switch is taken (a
             // deferred one, during a burst, or a refused one would show that glide on the lens still in use).
             if (captureViewModel.controller.state.value.selectedLensId == target.lens.id) {
-                if (digital) com.rawr.camera.settings.model.DigitalZoomSettings.set(current.lens.id, 1f)
+                if (digital) {
+                    // Dec 23 (audit 10, zoom per lens): back to 1x only once its frames are gone (leaveLens).
+                    if (perLens) leaveLens(current.lens.id)
+                    else com.rawr.camera.settings.model.DigitalZoomSettings.set(current.lens.id, 1f)
+                }
             } else {
                 // Not taken yet (deferred while a burst runs, or refused): the lever keeps driving the lens in use,
                 // and the one left goes back to 1x when the switch does happen (collector above).
@@ -1160,10 +1205,20 @@ class MainActivity : ComponentActivity() {
             stockZoomSwitchTo = null
         }
         if (digital) com.rawr.camera.settings.model.DigitalZoomSettings.set(target.lens.id, rest.toFloat())
+        // Rawr 17U fork (Dec 23, audit 10): the lens still on screen (left by this switch or an earlier one) follows
+        // the dial too, so its last frames match it (1x at its base: the sticky boundary above). The movable tele
+        // sits at 75 mm there, so it is left alone.
+        if (perLens) {
+            val old = leaving ?: current.takeIf { it.lens.id != target.lens.id }
+            if (old != null && old.lens.id != target.lens.id && !old.movable)
+                com.rawr.camera.settings.model.DigitalZoomSettings.set(old.lens.id, (zoom / old.base).toFloat())
+            stockZoomLeftLenses.remove(target.lens.id)  // picked again: not reset
+        }
         android.util.Log.i(
-            "RawrGrip", "STOCK_ZOOM zoom=%.2f lens=%s digital=%.2f switch=%b rec=%b mode=%s codec=%s".format(
+            "RawrGrip",
+            "STOCK_ZOOM zoom=%.2f lens=%s digital=%.2f switch=%b rec=%b mode=%s codec=%s sticky=%b onScreen=%s".format(
                 java.util.Locale.ROOT, zoom, target.lens.id, if (digital) rest else 1.0, target.lens.id != current.lens.id, recording,
-                state.captureMode, com.rawr.camera.video.VideoCodecSettings.codec
+                state.captureMode, com.rawr.camera.video.VideoCodecSettings.codec, sticky, onScreen.lens.id
             )
         )
     }

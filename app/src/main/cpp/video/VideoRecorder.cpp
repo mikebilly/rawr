@@ -580,7 +580,10 @@ void VideoRecorder::record(VkCommandBuffer command, uint32_t frameSlot, uint32_t
          !videoRawUnderfits(rawWidth, rawHeight, output_.extent_.width, output_.extent_.height)))
         throw std::runtime_error("video output unavailable or RAW geometry invalid");
     // Rawr 17U fork: a recording built to follow the zoom takes this frame's (before anything reads its geometry).
-    resources_.demosaic_->setLiveZoom(rawrcam::camera::currentDigitalZoom());
+    // Dec 23 (audit 10): the rendered frame's own lens's zoom when the caller gave it (setFrameZoom), taken once.
+    const float frameZoom = frameZoom_;
+    frameZoom_ = -1.0f;
+    resources_.demosaic_->setLiveZoom(frameZoom > 0.0f ? frameZoom : rawrcam::camera::currentDigitalZoom());
     std::array<VkImageMemoryBarrier, 4> begins{};
     uint32_t beginCount = 0;
     auto addBegin = [&](VkImage image, VkImageLayout oldLayout, VkAccessFlags access) {

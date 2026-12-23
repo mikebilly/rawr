@@ -439,6 +439,34 @@ class CaptureViewModel(application: Application) : AndroidViewModel(application)
             }
         }
         viewModelScope.launch {
+            // Rawr 17U fork (Dec 23, audit 10, debug.rawr.zoom_per_lens): every lens's zoom, so each frame takes its
+            // own lens's whatever lens is selected (camera/DigitalZoom.h). A lens change does not snap: each lens
+            // eases on its own. The one zoom above still feeds frames that name no lens.
+            if (!previewCoordinator.zoomPerLens) return@launch
+            val sent = HashMap<String, Float>()
+            var lastKey: List<Any?>? = null
+            kotlinx.coroutines.flow.combine(
+                controller.state.map { it.captureMode }.distinctUntilChanged(),
+                com.rawr.camera.settings.model.DigitalZoomSettings.zooms,
+                com.rawr.camera.settings.model.DigitalZoomSettings.enabled,
+                androidx.compose.runtime.snapshotFlow { com.rawr.camera.video.VideoCodecSettings.codec }
+            ) { mode, zooms, on, codec ->
+                val rawVideo = mode == com.rawr.camera.model.CaptureMode.Video &&
+                    codec == com.rawr.camera.video.VideoCodecSettings.Codec.Raw
+                Triple(listOf(mode, on, rawVideo), zooms, on && !rawVideo)
+            }.collect { (key, zooms, applied) ->
+                for (id in zooms.keys + sent.keys) {
+                    val z = if (applied) zooms[id] ?: 1f else 1f
+                    if (sent[id] != z) {
+                        previewCoordinator.setDigitalZoomForLens(id, z)
+                        sent[id] = z
+                    }
+                }
+                if (key != lastKey) previewCoordinator.snapDigitalZoomAllLenses()
+                lastKey = key
+            }
+        }
+        viewModelScope.launch {
             // Rawr 17U fork: the codec can change from the capture screen's top bar (not only Settings): the video
             // prewarm follows it (an APV or HEVC encoder, none for RAW).
             androidx.compose.runtime.snapshotFlow { com.rawr.camera.video.VideoCodecSettings.codec }

@@ -67,6 +67,11 @@ class RawPreviewCoordinator(application: Application) : AutoCloseable {
     fun setTapFocusHold(holdMs: Int) = native.setTapFocusHold(holdMs)
     fun setDigitalZoom(zoom: Float) = native.setDigitalZoom(zoom)
     fun snapDigitalZoom() = native.snapDigitalZoom()
+    /** Rawr 17U fork (Dec 23, audit 10): the zoom per lens (camera/DigitalZoom.h zoomPerLens); native decides. */
+    val zoomPerLens: Boolean by lazy { native.zoomPerLens() }
+    fun setDigitalZoomForLens(lensId: String, zoom: Float) = native.setDigitalZoomForLens(lensId, zoom)
+    fun snapDigitalZoomAllLenses() = native.snapDigitalZoomAllLenses()
+    fun digitalZoomLensDrawn(lensId: String): Boolean = native.digitalZoomLensDrawn(lensId)
     fun setVideoLiveZoom(on: Boolean) = native.setVideoLiveZoom(on)
 
     /** Rawr 17U fork: Open Gate's stabilisation crop (video/VideoStabCrop): the viewfinder and the prewarm follow it. */

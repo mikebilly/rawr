@@ -5,6 +5,11 @@
 #include <cstdint>
 #include <ctime>
 #include <mutex>
+#include <string>
+#include <vector>
+
+#include <android/log.h>
+#include <sys/system_properties.h>
 
 namespace rawrcam::camera {
 // Rawr 17U fork: digital zoom, GCam style - a pinch on the viewfinder crops the lens in use, 1x to 16x. The app
@@ -62,9 +67,115 @@ inline std::int64_t digitalZoomNowNs() {
     clock_gettime(CLOCK_MONOTONIC, &now);
     return std::int64_t(now.tv_sec) * 1'000'000'000 + now.tv_nsec;
 }
+// Rawr 17U fork (Dec 23, audit 10): the zoom per lens (`debug.rawr.zoom_per_lens`, on unless "0"; read once). Each
+// frame takes the zoom of the lens that made it (its context's lensId), each lens easing on its own, so the old lens's
+// frames (viewfinder, recording, look-ahead) keep its zoom to the last one and the new lens's first frame starts on its
+// own. No hold: the app keeps a left lens's zoom until none of its frames is drawn (MainActivity leaveLens). Off: the
+// one zoom and the tap hold below, as before.
+inline bool zoomPerLens() {
+    static const bool on = [] {
+        char v[PROP_VALUE_MAX]{};
+        return !(__system_property_get("debug.rawr.zoom_per_lens", v) > 0 && v[0] == '0');
+    }();
+    return on;
+}
+enum class ZoomReader : int { Viewfinder = 0, Video = 1, Peek = 2 };  // Peek: no ease step, not "drawn"
+inline constexpr std::int64_t kLensZoomIdleNs = 150'000'000;          // no frame for this long: off screen (re-primed)
+struct LensZoom {
+    std::string lens;
+    float target = 1.0f;
+    double value = 0.0, velocity = 0.0;  // log2 zoom, per second
+    std::int64_t lastNs = 0;             // the last frame drawn with it
+    bool primed = false, snap = false;
+};
+struct LensZoomTable {
+    std::mutex mutex;
+    std::vector<LensZoom> lenses;
+    std::string shown[2];  // per reader (Viewfinder, Video): the lens of its last frame
+    int logFrames[2]{};
+};
+inline LensZoomTable& lensZoomTable() {
+    static LensZoomTable t;
+    return t;
+}
+inline LensZoom* findLensZoomLocked(LensZoomTable& t, const std::string& lens) {
+    for (auto& z : t.lenses)
+        if (z.lens == lens) return &z;
+    return nullptr;
+}
+inline LensZoom& lensZoomLocked(LensZoomTable& t, const std::string& lens) {
+    if (auto* z = findLensZoomLocked(t, lens)) return *z;
+    t.lenses.emplace_back();
+    t.lenses.back().lens = lens;
+    return t.lenses.back();
+}
+inline float lensZoomShown(const LensZoom& z) {
+    const float v = z.primed ? float(std::exp2(z.value)) : z.target;
+    return v > 1.001f ? std::min(v, kDigitalZoomMax) : 1.0f;
+}
+inline void setDigitalZoomForLens(const std::string& lens, float zoom) {
+    auto& t = lensZoomTable();
+    std::lock_guard<std::mutex> guard(t.mutex);
+    lensZoomLocked(t, lens).target = std::isfinite(zoom) ? std::clamp(zoom, 1.0f, kDigitalZoomMax) : 1.0f;
+}
+inline void snapDigitalZoomAllLenses() {
+    auto& t = lensZoomTable();
+    std::lock_guard<std::mutex> guard(t.mutex);
+    for (auto& z : t.lenses) z.snap = true;
+}
+// Whether a frame of this lens was drawn lately (viewfinder or recording): the app's "still on screen".
+inline bool digitalZoomLensDrawn(const std::string& lens) {
+    auto& t = lensZoomTable();
+    const std::int64_t ns = digitalZoomNowNs();
+    std::lock_guard<std::mutex> guard(t.mutex);
+    const auto* z = findLensZoomLocked(t, lens);
+    return z && z->lastNs != 0 && ns - z->lastNs < kLensZoomIdleNs;
+}
+inline float digitalZoomForLens(const std::string& lens, ZoomReader reader) {
+    auto& t = lensZoomTable();
+    const std::int64_t ns = digitalZoomNowNs();
+    std::lock_guard<std::mutex> guard(t.mutex);
+    auto& z = lensZoomLocked(t, lens);
+    if (reader == ZoomReader::Peek) return lensZoomShown(z);
+    const double target = std::log2(double(z.target));
+    if (!z.primed || z.snap || ns - z.lastNs > kLensZoomIdleNs) {
+        z.value = target;  // first frame of this lens (again): its own zoom, no glide from another's
+        z.velocity = 0.0;
+        z.primed = true;
+        z.snap = false;
+    } else if (ns > z.lastNs) {  // same critically damped step as currentDigitalZoom
+        const double dt = double(ns - z.lastNs) * 1e-9, w = 1.0 / kDigitalZoomEaseSec;
+        const double y = z.value - target, c = z.velocity + w * y, decay = std::exp(-w * dt);
+        z.value = target + (y + c * dt) * decay;
+        z.velocity = (c - w * (y + c * dt)) * decay;
+        if (std::abs(z.value - target) < 1e-4 && std::abs(z.velocity) < 1e-3) {
+            z.value = target;
+            z.velocity = 0.0;
+        }
+    }
+    z.lastNs = std::max(z.lastNs, ns);
+    const float out = lensZoomShown(z);
+    const std::size_t r = reader == ZoomReader::Viewfinder ? 0u : 1u;
+    const char* name = r == 0u ? "vf" : "video";
+    if (t.shown[r] != lens) {
+        const LensZoom* from = t.shown[r].empty() ? nullptr : findLensZoomLocked(t, t.shown[r]);
+        const double zoomFrom = from ? double(lensZoomShown(*from)) : 0.0;
+        __android_log_print(ANDROID_LOG_INFO, "RawrZoom",
+                            "ZOOM_LENS_CHANGE reader=%s from=%s to=%s zoomFrom=%.3f zoomTo=%.3f", name,
+                            t.shown[r].c_str(), lens.c_str(), zoomFrom, double(out));
+        t.shown[r] = lens;
+        t.logFrames[r] = 8;
+    } else if (t.logFrames[r] > 0) {
+        --t.logFrames[r];
+        __android_log_print(ANDROID_LOG_INFO, "RawrZoom", "ZOOM_FRAME reader=%s lens=%s zoom=%.3f", name, lens.c_str(),
+                            double(out));
+    }
+    return out;
+}
 inline float currentDigitalZoom();
 inline std::uint32_t digitalZoomHoldTaps() { return digitalZoomHold().taps.load(std::memory_order_acquire); }
 inline void holdDigitalZoom() {
+    if (zoomPerLens()) return;  // per lens: nothing to hold (each frame takes its own lens's zoom)
     auto& h = digitalZoomHold();
     std::lock_guard<std::mutex> guard(h.mutex);
     const float z = currentDigitalZoom();  // the held one while held
@@ -76,6 +187,7 @@ inline void holdDigitalZoom() {
 }
 // tap: digitalZoomHoldTaps() as the switch began.
 inline void releaseDigitalZoomHold(std::uint32_t tap) {
+    if (zoomPerLens()) return;  // per lens: nothing to hold (each frame takes its own lens's zoom)
     auto& h = digitalZoomHold();
     std::lock_guard<std::mutex> guard(h.mutex);
     const std::uint32_t now = h.taps.load(std::memory_order_acquire);
@@ -90,6 +202,17 @@ inline void releaseDigitalZoomHold(std::uint32_t tap) {
     if (h.zoom.exchange(0.0f, std::memory_order_acq_rel) > 0.0f) snapDigitalZoom();
 }
 inline float currentDigitalZoom() {
+    // Per lens: the zoom of the lens the viewfinder (else the recording) last drew - stills, DNG / JPEG, the
+    // recording's zoom key, frames that name no lens. None drawn yet: the one zoom below.
+    if (zoomPerLens()) {
+        std::string lens;
+        {
+            auto& t = lensZoomTable();
+            std::lock_guard<std::mutex> guard(t.mutex);
+            lens = !t.shown[0].empty() ? t.shown[0] : t.shown[1];
+        }
+        if (!lens.empty()) return digitalZoomForLens(lens, ZoomReader::Peek);
+    }
     if (const float held = digitalZoomHold().zoom.load(std::memory_order_acquire);
         held > 0.0f && digitalZoomNowNs() - digitalZoomHold().sinceNs.load(std::memory_order_relaxed) < 2'500'000'000)
         return held;
@@ -120,6 +243,10 @@ inline float currentDigitalZoom() {
     e.lastNs = std::max(e.lastNs, ns);
     const float z = float(std::exp2(e.value));
     return z > 1.001f ? std::min(z, kDigitalZoomMax) : 1.0f;
+}
+// The zoom for a frame of `lens` (its context's lensId); the one zoom when per-lens is off or the frame names no lens.
+inline float frameDigitalZoom(const std::string& lens, ZoomReader reader) {
+    return zoomPerLens() && !lens.empty() ? digitalZoomForLens(lens, reader) : currentDigitalZoom();
 }
 // Rawr 17U fork: zoom while recording (the Photography Kit's stock-camera zoom). On, an HEVC / APV recording is
 // built to follow the digital zoom frame by frame (video_pipeline VideoDemosaic live zoom: the record area is
