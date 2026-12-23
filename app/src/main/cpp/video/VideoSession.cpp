@@ -220,6 +220,19 @@ bool VideoSession::prewarmVideo(uint32_t width, uint32_t height, uint32_t bitDep
             videoPrewarmStatus_ = "cached " + key.describe();
             return true;
         }
+        if (resources_.differsOnlyInRaw(key)) {
+            // Another lens, same video settings (the Tele's 4080-wide RAW): swap the RAW stage only, so the stages
+            // prebuilt for the other lenses survive and a switch back while recording stays a swap.
+            try {
+                resources_.switchRaw(rawWidth, rawHeight, kept_);
+                if (hasProcessing(key)) {
+                    videoPrewarmStatus_ = "raw swap " + key.describe();
+                    return true;
+                }
+            } catch (const std::exception& error) {
+                LOGE("VIDEO_PREWARM_RAW_SWAP_FAIL %s", error.what());
+            }
+        }
         config = desiredProcessingConfig();
         renderLut = renderLut_();
         lutGeneration = videoLutGeneration_;

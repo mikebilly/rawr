@@ -90,6 +90,16 @@ class VideoProcessingResources final {
         return requestedLook_;
     }
     bool hasProcessing(const ProcessingKey& key) const noexcept { return tonemap_ && processingKey_ == key; }
+    // Rawr 17U fork: processing that matches the key in all but the RAW size and image area (another lens of the same
+    // video settings): switchRaw serves it and keeps the other lenses' prebuilt stages, which a full rebuild drops.
+    bool differsOnlyInRaw(const ProcessingKey& key) const noexcept {
+        if (!tonemap_ || !demosaic_) return false;
+        auto same = key;
+        same.rawWidth = processingKey_.rawWidth;
+        same.rawHeight = processingKey_.rawHeight;
+        same.kept = processingKey_.kept;
+        return processingKey_ == same;
+    }
     void beginRecording();
     // Rawr 17U fork, lens switch while recording: rebuilds only the RAW stage for the new lens's RAW size and image
     // area (same output size, zoom and the rest); a no-op when they match. Throws if the new RAW cannot fill the

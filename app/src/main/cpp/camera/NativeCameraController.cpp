@@ -4876,6 +4876,14 @@ struct NativeCameraController::Impl final : CameraEventSink {
                 return;
             }
         }
+        // Rawr 17U fork (Dec 23, audit 11): front PIP/DUAL turned on while camera 0 runs. The front camera opens ~1.2 s
+        // later beside it; the back goes to its own camera first (logicalGroupFor refuses camera 0 while PIP is on).
+        if (rawrcam::video::pip::enabled() && deviceSession->grouped() && active && !starting && !shutDown &&
+            !cadencePolicy.recording() && !captureBusyLocked() && !logicalSwitching) {
+            diag("CAMERA_LOGICAL_PIP lens=" + lensId);
+            restartCurrentLensLocked(lock, "CAMERA_LOGICAL_PIP");
+            return;
+        }
         if (const auto watched = ladderGeneration.load(std::memory_order_acquire);
             watched != 0 && watched == deviceSession->generation() &&
             noteLadderOutcomeLocked(startLadder.tick(watched, nowMs), "no_first_frame")) {
